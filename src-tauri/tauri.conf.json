@@ -79,9 +79,9 @@
     },
     "updater": {
       "endpoints": [
-        "https://github.com/TrapstarKS/TrapSpoofer/releases/latest/download/latest.json"
+        "https://gitlab.com/api/v4/projects/87841054/packages/generic/trapspoofer/latest/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwQTg0QjVCRjE5RDUwRApSV1FOMVJtL3RZUUtBUkdGTUQ0UFU2alNtWUx1Tm0rV04rTW4vRWd4Q1FRVEZRNEl1Q2ViSllOZAo="
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVBNDcxQjUxNDI5MTkxODYKUldTR2taRkNVUnRINm9Jc3B4UDd4S2sySnR1bHlsTlMyQTJLV2RYT0FJVjBJTzFLcnlDZjRsaWkK"
     }
   }
 }

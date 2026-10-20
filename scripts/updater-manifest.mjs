@@ -10,9 +10,12 @@ const PLATFORMS = [
 ];
 const REQUIRED = ['windows-x86_64', 'darwin-aarch64', 'linux-x86_64'];
 
-export function buildUpdaterManifest(tag, dir, repo = 'TrapstarKS/TrapSpoofer') {
+// Release files live in the GitLab generic package registry under the version
+const REGISTRY = 'https://gitlab.com/api/v4/projects/87841054/packages/generic/trapspoofer';
+
+export function buildUpdaterManifest(tag, dir, baseUrl = `${REGISTRY}/${tag.replace(/^v/, '')}`) {
   if (!/^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(tag)) throw new Error('Invalid release tag');
-  if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo)) throw new Error('Invalid repository');
+  if (!/^https:\/\/[^\s]+[^/]$/.test(baseUrl)) throw new Error('Invalid base URL');
   const platforms = {};
   for (const file of readdirSync(dir).sort()) {
     const platform = PLATFORMS.find((candidate) => candidate.match.test(file));
@@ -23,7 +26,7 @@ export function buildUpdaterManifest(tag, dir, repo = 'TrapstarKS/TrapSpoofer') 
       throw new Error(`Missing or malformed signature: ${file}`);
     platforms[platform.key] = {
       signature,
-      url: `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(file.slice(0, -4))}`,
+      url: `${baseUrl}/${encodeURIComponent(file.slice(0, -4))}`,
     };
   }
   const missing = REQUIRED.filter((platform) => !platforms[platform]);
@@ -41,7 +44,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const [tag, dir] = process.argv.slice(2);
     if (!tag || !dir) throw new Error('usage: updater-manifest.mjs <tag> <sig-dir>');
     process.stdout.write(
-      `${JSON.stringify(buildUpdaterManifest(tag, dir, process.env.GITHUB_REPOSITORY), null, 2)}\n`,
+      `${JSON.stringify(buildUpdaterManifest(tag, dir, process.env.UPDATER_BASE_URL || undefined), null, 2)}\n`,
     );
   } catch (error) {
     console.error(error.message);

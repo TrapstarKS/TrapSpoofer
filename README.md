@@ -24,9 +24,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TrapstarKS/TrapSpoofer/releases/latest"><strong>Download</strong></a>
+  <a href="https://gitlab.com/NotTrap/TrapSpoofer/-/releases/permalink/latest"><strong>Download</strong></a>
   ·
-  <a href="https://github.com/TrapstarKS/TrapSpoofer/issues/new/choose">Report a bug</a>
+  <a href="https://gitlab.com/NotTrap/TrapSpoofer/-/issues/new">Report a bug</a>
 </p>
 
 <br>
@@ -70,7 +70,7 @@ Also included: ownership detection (skips assets you already own), pause / resum
 
 ## Install
 
-Grab the latest version from the [releases page](https://github.com/TrapstarKS/TrapSpoofer/releases/latest).
+Grab the latest version from the [releases page](https://gitlab.com/NotTrap/TrapSpoofer/-/releases/permalink/latest).
 
 | Platform              | Package                            |
 | --------------------- | ---------------------------------- |
@@ -142,7 +142,7 @@ On Linux, Tauri also needs: `libwebkit2gtk-4.1-dev`, `libssl-dev`, `libayatana-a
 ### Run
 
 ```bash
-git clone https://github.com/TrapstarKS/TrapSpoofer.git
+git clone https://gitlab.com/NotTrap/TrapSpoofer.git
 cd TrapSpoofer
 
 bun install
