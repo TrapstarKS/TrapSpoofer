@@ -8,7 +8,7 @@ const PLATFORMS = [
   { key: 'darwin-x86_64', match: /(?:x64|x86_64)\.app\.tar\.gz\.sig$/i },
   { key: 'linux-x86_64', match: /\.AppImage\.sig$/i },
 ];
-const REQUIRED = ['windows-x86_64', 'darwin-aarch64', 'linux-x86_64'];
+const REQUIRED = ['windows-x86_64', 'darwin-aarch64'];
 
 // Release files live in the GitLab generic package registry under the version
 const REGISTRY = 'https://gitlab.com/api/v4/projects/87841054/packages/generic/trapspoofer';

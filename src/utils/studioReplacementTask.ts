@@ -4,19 +4,25 @@ import { listen } from '@tauri-apps/api/event';
 import { useSpooferStore } from '../stores/spooferStore';
 import { queueStudioReplacements, type ReplacementOptions } from './studioBridge';
 
-interface PatchResult {
+export interface PatchResult {
   sessionId?: string;
   operationId?: string;
   succeeded?: number;
   failed?: number;
   total?: number;
   error?: string;
+  code?: string;
+  released?: boolean;
+  cancelled?: boolean;
+  meshesSwapped?: number;
+  texturesPreserved?: number;
+  texturesLost?: number;
 }
 
 export async function performStudioReplacement(
   replacements: Record<string, string>,
   targetPathsMap: Record<string, string[]>,
-  options: ReplacementOptions & { sessionId: string; operationId: string },
+  options: ReplacementOptions & { sessionId: string; operationId: string; timeoutMs?: number },
 ): Promise<PatchResult> {
   let unlisten: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -35,7 +41,8 @@ export async function performStudioReplacement(
       }
     });
     await queueStudioReplacements(replacements, targetPathsMap, options);
-    let progressAt = Date.now();
+    const startedAt = Date.now();
+    let progressAt = startedAt;
     let progressKey = '';
     const connection = new Promise<never>((_, reject) => {
       const check = async () => {
@@ -54,6 +61,13 @@ export async function performStudioReplacement(
           if (key !== progressKey) {
             progressKey = key;
             progressAt = Date.now();
+          }
+          if (options.timeoutMs && Date.now() - startedAt >= options.timeoutMs) {
+            // Releases the lock; the resulting patch-results event resolves this call.
+            await invoke('cancel_studio_operation', { sessionId: options.sessionId });
+            throw new Error(
+              `STUDIO_TIMEOUT: Replacement exceeded ${Math.round(options.timeoutMs / 1000)}s; the Studio lock was released.`,
+            );
           }
           if (Date.now() - progressAt >= 300_000)
             throw new Error(

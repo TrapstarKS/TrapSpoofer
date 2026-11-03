@@ -3,8 +3,10 @@
 
 use super::{MCP_PORT_END, MCP_PORT_START};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
 
 async fn find_port(client: &reqwest::Client) -> Option<u16> {
     for port in MCP_PORT_START..=MCP_PORT_END {
@@ -48,60 +50,102 @@ pub fn run() {
     };
     runtime.block_on(async {
         let client = reqwest::Client::builder().no_proxy().build().unwrap_or_default();
-        let mut port: Option<u16> = None;
+        let port: Arc<Mutex<Option<u16>>> = Arc::default();
+        let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        let mut stdout = tokio::io::stdout();
 
+        // Each request runs on its own task so a long call (replace_ids) never blocks
+        // get_status or cancel_studio_operation.
         while let Ok(Some(line)) = lines.next_line().await {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(message) = serde_json::from_str::<Value>(line) else {
+            let line = line.trim().to_string();
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-
-            if port.is_none() {
-                port = ensure_app(&client).await;
-            }
-            let reply = match port {
-                None => {
-                    error_reply(&message, "TrapSpoofer is not running and could not be started.")
-                }
-                Some(p) => {
-                    let url = format!("http://127.0.0.1:{p}/mcp");
-                    match client
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .header("accept", "application/json, text/event-stream")
-                        .body(line.to_string())
-                        .timeout(Duration::from_secs(1000))
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status() == reqwest::StatusCode::ACCEPTED => None,
-                        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
-                        Ok(resp) => {
-                            let status = resp.status();
-                            let text = resp.text().await.unwrap_or_default();
-                            error_reply(&message, &format!("TrapSpoofer returned {status}: {text}"))
+            let (client, port, stdout) = (client.clone(), Arc::clone(&port), Arc::clone(&stdout));
+            tokio::spawn(async move {
+                let current = {
+                    let mut port = port.lock().await;
+                    if port.is_none() {
+                        *port = ensure_app(&client).await;
+                    }
+                    *port
+                };
+                let Some(p) = current else {
+                    write(
+                        &stdout,
+                        error_reply(
+                            &message,
+                            "TrapSpoofer is not running and could not be started.",
+                        ),
+                    )
+                    .await;
+                    return;
+                };
+                let response = client
+                    .post(format!("http://127.0.0.1:{p}/mcp"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(line)
+                    .timeout(Duration::from_secs(3700))
+                    .send()
+                    .await;
+                match response {
+                    Ok(resp) if resp.status() == reqwest::StatusCode::ACCEPTED => {}
+                    Ok(mut resp) if resp.status().is_success() => {
+                        let sse = resp
+                            .headers()
+                            .get("content-type")
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| value.starts_with("text/event-stream"));
+                        if !sse {
+                            write(&stdout, resp.json::<Value>().await.ok()).await;
+                            return;
                         }
-                        Err(err) => {
-                            port = None;
-                            error_reply(&message, &format!("Lost connection to TrapSpoofer: {err}"))
+                        let mut buffer = String::new();
+                        while let Ok(Some(chunk)) = resp.chunk().await {
+                            buffer.push_str(&String::from_utf8_lossy(&chunk));
+                            while let Some(end) = buffer.find('\n') {
+                                let event_line: String = buffer.drain(..=end).collect();
+                                if let Some(data) = event_line.trim_end().strip_prefix("data:") {
+                                    write(&stdout, serde_json::from_str(data.trim()).ok()).await;
+                                }
+                            }
                         }
                     }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        write(
+                            &stdout,
+                            error_reply(
+                                &message,
+                                &format!("TrapSpoofer returned {status}: {text}"),
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        *port.lock().await = None;
+                        write(
+                            &stdout,
+                            error_reply(
+                                &message,
+                                &format!("Lost connection to TrapSpoofer: {err}"),
+                            ),
+                        )
+                        .await;
+                    }
                 }
-            };
-
-            if let Some(reply) = reply {
-                let mut out = serde_json::to_string(&reply).unwrap_or_default();
-                out.push('\n');
-                if stdout.write_all(out.as_bytes()).await.is_err() {
-                    break;
-                }
-                let _ = stdout.flush().await;
-            }
+            });
         }
     });
+}
+
+async fn write(stdout: &Mutex<tokio::io::Stdout>, reply: Option<Value>) {
+    let Some(reply) = reply else { return };
+    let mut out = serde_json::to_string(&reply).unwrap_or_default();
+    out.push('\n');
+    let mut stdout = stdout.lock().await;
+    let _ = stdout.write_all(out.as_bytes()).await;
+    let _ = stdout.flush().await;
 }

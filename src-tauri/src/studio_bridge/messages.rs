@@ -42,6 +42,13 @@ pub struct AssetServerStateData {
     pub requested_scan_id: Option<String>,
     pub pending_patch_id: Option<String>,
     pub completed_patch_id: Option<String>,
+    /// When the current replacement lock was taken and last showed life (progress/heartbeat).
+    pub pending_patch_since: Option<Instant>,
+    pub patch_heartbeat: Option<Instant>,
+    pub patch_delivered: bool,
+    pub patch_progress: Value,
+    /// Operation the plugin must abort, delivered once through `/poll-replacements`.
+    pub cancel_operation_id: Option<String>,
     pub pending_mesh_apply: Option<super::mesh::PendingMeshApply>,
     pub completed_mesh_apply_id: Option<String>,
     pub supports_mesh_apply: bool,
@@ -86,6 +93,11 @@ impl Default for AssetServerStateData {
             requested_scan_id: None,
             pending_patch_id: None,
             completed_patch_id: None,
+            pending_patch_since: None,
+            patch_heartbeat: None,
+            patch_delivered: false,
+            patch_progress: Value::Null,
+            cancel_operation_id: None,
             pending_mesh_apply: None,
             completed_mesh_apply_id: None,
             supports_mesh_apply: false,
@@ -1040,6 +1052,100 @@ fn path_matches_target(target: &str, record_full_name: &str) -> bool {
     false
 }
 
+/// Read-only replacement preview: what `plan_patches` would touch, without queueing anything.
+#[must_use]
+pub fn preview_patches(records: &[StudioRecord], mappings: &[Value], batch_size: usize) -> Value {
+    static DIGITS: OnceLock<Regex> = OnceLock::new();
+    #[allow(clippy::unwrap_used)]
+    let digits = DIGITS.get_or_init(|| Regex::new(r"\d+").unwrap());
+    let ids: Vec<&str> = mappings.iter().filter_map(|m| m.get("originalId")?.as_str()).collect();
+    let wanted: HashSet<&str> = ids.iter().copied().collect();
+    let mut hits: HashSet<&str> = HashSet::new();
+    let mut textured: HashSet<&str> = HashSet::new();
+    for record in records {
+        if record.class_name == "MeshPart"
+            && matches!(record.property.as_str(), "TextureID" | "TextureId")
+            && !record.value.is_empty()
+        {
+            textured.insert(record.token.as_str());
+        }
+        if matches!(
+            record.property.as_str(),
+            "Source" | "__Tags__" | "__Emotes__" | "__Accessories__"
+        ) {
+            for found in digits.find_iter(&record.value) {
+                if let Some(id) = wanted.get(found.as_str()) {
+                    hits.insert(id);
+                }
+            }
+            for found in super::local_references::local_uri_pattern().find_iter(&record.value) {
+                if let Some(id) = wanted.get(found.as_str()) {
+                    hits.insert(id);
+                }
+            }
+        } else if let Some(id) = normalize_asset_id(&record.value)
+            .or(Some(record.value.as_str()))
+            .and_then(|id| wanted.get(id))
+        {
+            hits.insert(id);
+        }
+    }
+    let patches = plan_patches(records, mappings);
+    let mut by_property: HashMap<String, usize> = HashMap::new();
+    let mut instances: Vec<&str> = Vec::new();
+    let (mut mesh_swaps, mut textures_to_preserve) = (0, 0);
+    for patch in &patches {
+        let mut bump = |key: &str| *by_property.entry(key.to_string()).or_default() += 1;
+        match patch["action"].as_str().unwrap_or_default() {
+            "replaceMeshPart" => {
+                if patch.get("meshId").is_some() {
+                    bump("MeshId");
+                    mesh_swaps += 1;
+                    if patch.get("textureId").is_none()
+                        && patch["token"].as_str().is_some_and(|t| textured.contains(t))
+                    {
+                        textures_to_preserve += 1;
+                    }
+                }
+                if patch.get("textureId").is_some() {
+                    bump("TextureID");
+                }
+            }
+            "setProperty" => bump(patch["property"].as_str().unwrap_or("Unknown")),
+            "replaceAttribute" => bump("Attribute"),
+            "replaceScriptSource" => bump("ScriptSource"),
+            "replaceTags" => bump("Tags"),
+            "replaceEmotes" => bump("Emotes"),
+            "replaceAccessories" => bump("Accessories"),
+            other => bump(other),
+        }
+        if let Some(path) = patch["fullName"].as_str() {
+            instances.push(path);
+        }
+    }
+    instances.sort_unstable();
+    instances.dedup();
+    let batch_size = batch_size.max(1);
+    let batches = ids.len().div_ceil(batch_size);
+    let unused: Vec<&str> = ids.iter().copied().filter(|id| !hits.contains(id)).collect();
+    json!({
+        "dry_run": true,
+        "totalMappings": ids.len(),
+        "mappingsWithOccurrences": ids.len() - unused.len(),
+        "mappingsWithoutOccurrences": unused,
+        "patches": patches.len(),
+        "byProperty": by_property,
+        "affectedInstances": instances.len(),
+        "samplePaths": instances.iter().take(10).collect::<Vec<_>>(),
+        "meshSwaps": mesh_swaps,
+        "meshTexturesToPreserve": textures_to_preserve,
+        "batchSize": batch_size,
+        "batches": batches,
+        // ponytail: rough constants measured by feel; replace with recorded timings if needed.
+        "estimatedSeconds": batches * 3 + patches.len() / 40 + mesh_swaps * 2,
+    })
+}
+
 #[must_use]
 pub fn plan_patches(records: &[StudioRecord], mappings: &[Value]) -> Vec<Value> {
     let mapping_map: HashMap<&str, &str> = mappings
@@ -1355,6 +1461,38 @@ mod tests {
             property: property.into(),
             value: value.into(),
         }
+    }
+
+    #[test]
+    fn preview_counts_occurrences_meshes_and_textures_without_side_effects() {
+        let mesh = |property: &str, value: &str| StudioRecord {
+            token: "m".into(),
+            class_name: "MeshPart".into(),
+            name: "Body".into(),
+            full_name: "Workspace.Body".into(),
+            property: property.into(),
+            value: value.into(),
+        };
+        let records = vec![
+            mesh("MeshId", "rbxassetid://111"),
+            mesh("TextureID", "rbxassetid://999"),
+            record("AnimationId", "rbxassetid://222"),
+            record("Source", "local id = 333"),
+        ];
+        let mappings: Vec<Value> = [("111", "1"), ("222", "2"), ("333", "3"), ("444", "4")]
+            .iter()
+            .map(|(from, to)| json!({"originalId": from, "newId": to}))
+            .collect();
+        let preview = preview_patches(&records, &mappings, 2);
+        assert_eq!(preview["totalMappings"], 4);
+        assert_eq!(preview["mappingsWithOccurrences"], 3);
+        assert_eq!(preview["mappingsWithoutOccurrences"], json!(["444"]));
+        assert_eq!(preview["byProperty"]["MeshId"], 1);
+        assert_eq!(preview["byProperty"]["AnimationId"], 1);
+        assert_eq!(preview["meshSwaps"], 1);
+        assert_eq!(preview["meshTexturesToPreserve"], 1);
+        assert_eq!(preview["batches"], 2);
+        assert_eq!(preview["affectedInstances"], 2);
     }
 
     #[test]

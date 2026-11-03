@@ -439,31 +439,35 @@ pub async fn handle_poll_replacements(StudioSession(state): StudioSession) -> Js
             let has_mappings = !guard.stored_mappings.is_empty();
             let has_patches = !guard.stored_patches.is_empty();
             let batch_size = guard.batch_size;
+            let cancel = guard.cancel_operation_id.take();
 
             if has_patches {
                 let mappings = std::mem::take(&mut guard.stored_mappings);
                 let patches = std::mem::take(&mut guard.stored_patches);
+                guard.patch_delivered = true;
+                guard.patch_heartbeat = Some(Instant::now());
                 return Json(serde_json::json!({
                     "mappings": mappings,
                     "patches": patches,
-                    "batchSize": batch_size
+                    "batchSize": batch_size,
+                    "cancelOperationId": cancel
                 }));
             } else if has_mappings {
                 let mappings = guard.stored_mappings.clone();
                 return Json(serde_json::json!({
                     "mappings": mappings,
                     "patches": [],
-                    "batchSize": batch_size
+                    "batchSize": batch_size,
+                    "cancelOperationId": cancel
+                }));
+            } else if cancel.is_some() || start.elapsed() > timeout {
+                return Json(serde_json::json!({
+                    "mappings": [],
+                    "patches": [],
+                    "batchSize": batch_size,
+                    "cancelOperationId": cancel
                 }));
             }
-        }
-        if start.elapsed() > timeout {
-            let batch_size = state.data.read().await.batch_size;
-            return Json(serde_json::json!({
-                "mappings": [],
-                "patches": [],
-                "batchSize": batch_size
-            }));
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         let wait = remaining.min(heartbeat_interval);
@@ -475,11 +479,18 @@ pub async fn handle_patch_progress(
     StudioSession(state): StudioSession,
     Json(mut payload): Json<Value>,
 ) -> Json<Value> {
-    let guard = state.data.read().await;
+    let mut guard = state.data.write().await;
     if payload.get("operationId").and_then(Value::as_str) != guard.pending_patch_id.as_deref()
         || guard.pending_patch_id.is_none()
     {
         return Json(serde_json::json!({"success": false, "error": "Stale replacement operation"}));
+    }
+    guard.patch_delivered = true;
+    guard.patch_heartbeat = Some(Instant::now());
+    guard.patch_progress =
+        serde_json::json!({"current": payload.get("current"), "total": payload.get("total")});
+    if payload.get("heartbeat").and_then(Value::as_bool) == Some(true) {
+        return Json(serde_json::json!({"success": true}));
     }
     payload["sessionId"] = serde_json::json!(state.session_id);
     let _ = state.app_handle.emit("patch-progress", &payload);
@@ -528,6 +539,10 @@ pub async fn handle_patch_results(
     }
     payload["sessionId"] = serde_json::json!(state.session_id);
     guard.completed_patch_id = guard.pending_patch_id.take();
+    guard.pending_patch_since = None;
+    guard.patch_heartbeat = None;
+    guard.patch_delivered = false;
+    guard.patch_progress = Value::Null;
     let _ = state.app_handle.emit("patch-results", &payload);
     Json(serde_json::json!({"success": true}))
 }
@@ -542,13 +557,14 @@ pub async fn request_scan(
             serde_json::json!({"success": false, "error": "Update the Studio plugin to select windows and scan safely."}),
         );
     }
+    super::release_if_stale(&mut guard, &state.session_id);
     if guard.active_scan_id.is_some()
         || guard.requested_scan_id.is_some()
         || guard.pending_patch_id.is_some()
         || guard.pending_mesh_apply.is_some()
     {
         return Json(
-            serde_json::json!({"success": false, "error": "The selected Studio window is busy."}),
+            serde_json::json!({"success": false, "error": "STUDIO_BUSY: The selected Studio window is busy."}),
         );
     }
     let scan_id = uuid::Uuid::new_v4().to_string();

@@ -105,10 +105,11 @@ pub async fn apply_mesh_to_studio(
         preserve_size,
     )?;
     let operation_id = request.operation_id.clone();
-    let (_, data) =
+    let (session_id, data) =
         crate::studio_bridge::sessions::registry().resolve(session_id.as_deref(), true).await?;
     let receiver = {
         let mut guard = data.write().await;
+        crate::studio_bridge::release_if_stale(&mut guard, &session_id);
         crate::studio_bridge::mesh::queue_mesh_apply(&mut guard, request)?
     };
     match tokio::time::timeout(std::time::Duration::from_secs(90), receiver).await {

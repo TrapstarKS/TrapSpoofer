@@ -6,11 +6,7 @@ import { test } from 'node:test';
 
 import { buildUpdaterManifest } from './updater-manifest.mjs';
 
-const files = [
-  'TrapSpoofer_3.0.1_x64-setup.exe.sig',
-  'TrapSpoofer_aarch64.app.tar.gz.sig',
-  'TrapSpoofer_amd64.AppImage.sig',
-];
+const files = ['TrapSpoofer_3.0.1_x64-setup.exe.sig', 'TrapSpoofer_aarch64.app.tar.gz.sig'];
 function signatures(context) {
   const directory = mkdtempSync(join(tmpdir(), 'trapspoofer-updates-'));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -21,7 +17,7 @@ function signatures(context) {
 test('builds a complete manifest for the release matrix', (context) => {
   const manifest = buildUpdaterManifest('v3.0.1', signatures(context));
   assert.equal(manifest.version, '3.0.1');
-  assert.equal(Object.keys(manifest.platforms).length, 3);
+  assert.equal(Object.keys(manifest.platforms).length, 2);
   assert.ok(manifest.platforms['windows-x86_64'].url.endsWith('TrapSpoofer_3.0.1_x64-setup.exe'));
 });
 

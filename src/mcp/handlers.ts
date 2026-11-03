@@ -18,6 +18,7 @@ import { useSpooferStore } from '../stores/spooferStore';
 import { useStudioSessionsStore } from '../stores/studioSessionsStore';
 import type { SpooferAssetResult } from '../types/tauriEvents';
 import { loadCachedGroups } from '../utils/robloxProfiles';
+import { classifyError, McpError } from './errors';
 import { historicalJob, historyResponse, jobResponse } from './jobs';
 import {
   configuredPermissions,
@@ -28,7 +29,10 @@ import {
 } from './settings';
 
 type Args = Record<string, unknown>;
-export type ToolHandler = (args: Args) => Promise<unknown>;
+export interface ToolContext {
+  progress?: (current: number, total?: number, message?: string) => void;
+}
+export type ToolHandler = (args: Args, ctx?: ToolContext) => Promise<unknown>;
 
 const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
 const num = (v: unknown, fallback: number) =>
@@ -85,7 +89,139 @@ async function studioStatus() {
         placeId: session.studioPlaceId,
         owner: { type: session.studioCreatorType ?? null, id: session.studioCreatorId ?? null },
         scanning: Boolean((session.scanStatus as { scanning?: boolean } | null)?.scanning),
+        busy: session.pendingPatchId
+          ? { operation: 'replace', forSeconds: session.busyForSeconds }
+          : session.meshApplyPending
+            ? { operation: 'mesh_apply' }
+            : undefined,
       })),
+  };
+}
+
+/** Explicit session, else the preferred (job) one while still connected, else the selected one. */
+async function resolveStudioTarget(explicit?: string, preferred?: string | null) {
+  const status = await studioStatus();
+  const connected = new Set(status.sessions.map((session) => session.sessionId as string));
+  if (explicit) {
+    if (!connected.has(explicit))
+      throw new McpError('STUDIO_TARGET_GONE', `Studio session ${explicit} is not connected.`);
+    selectStudioSession(explicit);
+    return explicit;
+  }
+  if (preferred && connected.has(preferred)) return preferred;
+  const selected = useStudioSessionsStore.getState().selectedSessionId;
+  if (selected && connected.has(selected)) return selected;
+  if (connected.size === 1) return [...connected][0]!;
+  throw new McpError(
+    'STUDIO_TARGET_GONE',
+    connected.size
+      ? 'Several Studio windows are open; pass studioSessionId.'
+      : 'No Studio window is connected.',
+  );
+}
+
+const replaceInputSchema = z
+  .object({
+    mappings: z.record(z.string(), z.unknown()).optional(),
+    batchSize: z.number().int().min(1).max(500).optional(),
+    timeoutSeconds: z.number().int().min(10).max(3600).optional(),
+    studioSessionId: z.string().min(1).optional(),
+    resume: z.boolean().optional(),
+    dry_run: z.boolean().optional(),
+  })
+  .strict();
+
+/** Mappings left by the last failed/timed-out batch run, for `replace_ids({resume:true})`. */
+let pendingReplacement: {
+  mappings: Record<string, string>;
+  sessionId: string;
+  animationMode?: spoofer.AnimationMode;
+} | null = null;
+
+async function replaceInBatches(
+  mappings: Record<string, string>,
+  options: {
+    sessionId: string;
+    batchSize?: number;
+    timeoutSeconds?: number;
+    animationMode?: spoofer.AnimationMode;
+  },
+  ctx?: ToolContext,
+) {
+  const advanced = useConfigStore.getState().config.advanced;
+  const size = options.batchSize ?? advanced.replaceBatchSize;
+  const deadline = Date.now() + (options.timeoutSeconds ?? advanced.replaceTimeoutSeconds) * 1000;
+  const entries = Object.entries(mappings);
+  const batches: Array<Array<[string, string]>> = [];
+  for (let i = 0; i < entries.length; i += size) batches.push(entries.slice(i, i + size));
+  const totals = {
+    succeeded: 0,
+    failed: 0,
+    meshesSwapped: 0,
+    texturesPreserved: 0,
+    texturesLost: 0,
+  };
+  const report: Array<Record<string, unknown>> = [];
+  let completed = 0;
+  let error: ReturnType<typeof classifyError> | undefined;
+  for (const [index, batch] of batches.entries()) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      error = classifyError(
+        new McpError('STUDIO_TIMEOUT', 'Replacement timeout reached before every batch ran.'),
+      );
+      break;
+    }
+    ctx?.progress?.(index, batches.length, `Batch ${index + 1}/${batches.length}`);
+    try {
+      const result = await spoofer.applyStudioBatch(
+        Object.fromEntries(batch),
+        options.sessionId,
+        options.animationMode,
+        remaining,
+      );
+      for (const key of Object.keys(totals) as Array<keyof typeof totals>)
+        totals[key] += Number(result?.[key] ?? 0);
+      report.push({ batch: index + 1, mappings: batch.length, patches: result?.succeeded ?? 0 });
+    } catch (caught) {
+      if (/No matching assets were found/.test(String(caught))) {
+        report.push({ batch: index + 1, mappings: batch.length, noOccurrence: true });
+      } else {
+        error = classifyError(caught);
+        if (Date.now() >= deadline) error = { ...error, code: 'STUDIO_TIMEOUT', retryable: true };
+        if (error.code !== 'STUDIO_BUSY')
+          await invoke('cancel_studio_operation', { sessionId: options.sessionId }).catch(
+            () => undefined,
+          );
+        report.push({ batch: index + 1, mappings: batch.length, failed: true, code: error.code });
+        break;
+      }
+    }
+    completed++;
+  }
+  ctx?.progress?.(completed, batches.length, `${completed}/${batches.length} batches done`);
+  const pending = Object.fromEntries(entries.slice(completed * size));
+  pendingReplacement = Object.keys(pending).length
+    ? { mappings: pending, sessionId: options.sessionId, animationMode: options.animationMode }
+    : null;
+  return {
+    done: !error,
+    sessionId: options.sessionId,
+    totalMappings: entries.length,
+    appliedMappings: Math.min(entries.length, completed * size),
+    totalBatches: batches.length,
+    completedBatches: completed,
+    patchesApplied: totals.succeeded,
+    patchesFailed: totals.failed,
+    meshesSwapped: totals.meshesSwapped,
+    texturesPreserved: totals.texturesPreserved,
+    texturesLost: totals.texturesLost,
+    batches: report,
+    error,
+    pendingMappings: error ? pending : undefined,
+    next: error
+      ? 'Fix the cause, then call replace_ids({resume:true}).'
+      : 'Save the place in Studio.',
   };
 }
 
@@ -188,10 +324,36 @@ async function publishAssets(input: z.infer<typeof publishSchema>) {
 }
 
 export const handlers: Record<string, ToolHandler> = {
-  async get_status() {
+  async get_status(args) {
+    const input = z.object({ summary: z.boolean().optional() }).strict().parse(args);
     const target = spoofer.getActiveTarget();
+    const studio = await studioStatus();
+    const job = spoofer.jobSnapshot();
+    if (input.summary ?? true) {
+      const selected = studio.sessions.find(
+        (session) => session.sessionId === studio.selectedSessionId,
+      );
+      return {
+        profile: target.accountName,
+        uploadTarget:
+          target.groupId === 'none'
+            ? 'user'
+            : `group ${target.groupName ?? ''} (${target.groupId})`.replace('  ', ' '),
+        studio: selected
+          ? {
+              sessionId: selected.sessionId,
+              place: selected.place,
+              busy: selected.busy,
+              scanning: selected.scanning,
+            }
+          : `${studio.sessions.length} connected, none selected`,
+        job: job.running
+          ? { jobId: job.jobId, status: job.status, progress: `${job.current}/${job.total}` }
+          : undefined,
+      };
+    }
     return {
-      studio: await studioStatus(),
+      studio,
       profile: {
         userId: target.userId === 'none' ? null : target.userId,
         name: target.accountName,
@@ -202,7 +364,7 @@ export const handlers: Record<string, ToolHandler> = {
         hasApiKey: target.apiKey.length >= 20,
       },
       lastScan: scanSummary(),
-      job: spoofer.jobSnapshot(),
+      job,
     };
   },
 
@@ -586,12 +748,13 @@ export const handlers: Record<string, ToolHandler> = {
       .object({
         jobId: z.string().uuid().optional(),
         waitSeconds: z.number().finite().optional(),
+        waitUntilDone: z.boolean().optional(),
         includeMappings: z.boolean().optional(),
         summary: z.boolean().optional(),
       })
       .strict()
       .parse(args);
-    const wait = Math.max(0, Math.min(100, input.waitSeconds ?? 0));
+    const wait = input.waitUntilDone ? 3600 : Math.max(0, Math.min(600, input.waitSeconds ?? 0));
     const jobId = input.jobId;
     if (jobId && jobId !== spoofer.jobSnapshot().jobId) {
       const jobs = await invoke<Array<Record<string, unknown>>>('get_jobs');
@@ -615,24 +778,76 @@ export const handlers: Record<string, ToolHandler> = {
     return { cancelled: await spoofer.cancelJob() };
   },
 
-  async push_to_studio() {
-    const count = await spoofer.pushToStudio();
+  async push_to_studio(args, ctx) {
+    const input = z
+      .object({
+        studioSessionId: z.string().min(1).optional(),
+        jobId: z.string().uuid().optional(),
+        batchSize: z.number().int().min(1).max(500).optional(),
+        timeoutSeconds: z.number().int().min(10).max(3600).optional(),
+      })
+      .strict()
+      .parse(args);
+    let mappings: Record<string, string>;
+    let preferred: string | null | undefined;
+    let animationMode: spoofer.AnimationMode | undefined;
+    if (input.jobId && input.jobId !== spoofer.jobSnapshot().jobId) {
+      const jobs = await invoke<Array<Record<string, unknown>>>('get_jobs');
+      const job = jobs.find((item) => item.id === input.jobId);
+      if (!job) throw new McpError('NOT_FOUND', 'Job not found');
+      mappings =
+        (
+          jobResponse(historicalJob(job), { includeMappings: true }) as {
+            mappings?: Record<string, string>;
+          }
+        ).mappings ?? {};
+    } else {
+      const target = useSpooferStore.getState().lastJobTarget;
+      mappings = spoofer.currentReplacements();
+      preferred = target?.studioSessionId;
+      animationMode = target?.animationMode;
+    }
+    if (!Object.keys(mappings).length)
+      throw new McpError('NOT_FOUND', 'That job has no mappings to apply.');
+    const sessionId = await resolveStudioTarget(input.studioSessionId, preferred);
     return {
-      queued: count,
-      note: 'The Studio plugin applies them within a few seconds. Remember to save the place.',
+      ...(await replaceInBatches(mappings, { ...input, sessionId, animationMode }, ctx)),
+      targetChanged: Boolean(preferred && preferred !== sessionId),
     };
   },
 
-  async replace_ids(args) {
-    const raw = args.mappings;
-    if (!raw || typeof raw !== 'object')
-      throw new Error('mappings must be an object oldId -> newId');
-    const mappings: Record<string, string> = {};
-    for (const [from, to] of Object.entries(raw as Record<string, unknown>)) {
+  async replace_ids(args, ctx) {
+    const input = replaceInputSchema.parse(args);
+    let mappings: Record<string, string> = {};
+    let animationMode: spoofer.AnimationMode | undefined;
+    let preferred: string | undefined;
+    if (input.resume) {
+      if (!pendingReplacement) throw new McpError('NOT_FOUND', 'No pending replacement to resume.');
+      ({ mappings, animationMode, sessionId: preferred } = pendingReplacement);
+    }
+    for (const [from, to] of Object.entries(input.mappings ?? {})) {
       if (/^\d+$/.test(from) && /^\d+$/.test(String(to))) mappings[from] = String(to);
     }
-    const count = await spoofer.pushToStudio(mappings);
-    return { queued: count };
+    if (!Object.keys(mappings).length)
+      throw new McpError('INVALID_INPUT', 'mappings must be an object of numeric oldId -> newId');
+    const sessionId = await resolveStudioTarget(input.studioSessionId, preferred);
+    if (input.dry_run)
+      return invoke('preview_studio_replacements', {
+        mappings,
+        sessionId,
+        batchSize: input.batchSize ?? useConfigStore.getState().config.advanced.replaceBatchSize,
+      });
+    return replaceInBatches(mappings, { ...input, sessionId, animationMode }, ctx);
+  },
+
+  async cancel_studio_operation(args) {
+    const input = z
+      .object({ studioSessionId: z.string().min(1).optional() })
+      .strict()
+      .parse(args);
+    return invoke('cancel_studio_operation', {
+      sessionId: input.studioSessionId ?? useStudioSessionsStore.getState().selectedSessionId,
+    });
   },
 
   async list_profiles() {
@@ -674,7 +889,7 @@ export const handlers: Record<string, ToolHandler> = {
     return jobs
       .filter((job) => !input.jobId || job.id === input.jobId)
       .slice(0, input.limit ?? 10)
-      .map((job) => historyResponse(job, input.summary));
+      .map((job) => historyResponse(job, input.summary ?? true));
   },
 
   async write_spoofed_file(args) {

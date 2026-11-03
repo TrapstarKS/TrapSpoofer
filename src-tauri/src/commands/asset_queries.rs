@@ -211,6 +211,15 @@ fn access_result(
     owner_matches: Option<bool>,
     ownership_reason: Option<&str>,
 ) -> Value {
+    let denied = !result.success
+        && result.reason.as_deref().is_some_and(|reason| {
+            let reason = reason.to_ascii_lowercase();
+            reason.contains("does not have permission") || reason.contains("forbidden")
+        });
+    if owner_matches != Some(true) && (denied || owner_matches == Some(false) && !result.success) {
+        // Third-party asset: permissions cannot be read by a non-owner; this is a normal result.
+        return json!({"assetId":result.asset_id,"owned":false,"checkable":false,"reason":"NOT_OWNER"});
+    }
     let granted = permission_granted(&result, target_type, target_id);
     let can_use = (granted == Some(true) || owner_matches == Some(true)).then_some(true);
     let mut value = json!({
@@ -218,7 +227,7 @@ fn access_result(
         "granted":granted,"permissionGranted":granted,"canUse":can_use,
         "status":if can_use.is_some(){"granted"}else{"unknown"},
         "permissionStatus":match granted {Some(true)=>"granted",Some(false)=>"not_granted",None=>"unknown"},
-        "ownerMatches":owner_matches,
+        "ownerMatches":owner_matches,"owned":owner_matches,
         "accessSource":if granted==Some(true){Some("permission")}else if owner_matches==Some(true){Some("ownership")}else{None},
     });
     if let Some(reason) = result.reason {
@@ -526,6 +535,25 @@ mod tests {
         );
         assert_eq!(unknown["granted"], Value::Null);
         assert_eq!(unknown["status"], "unknown");
+        let third_party = access_result(
+            AssetPermissionsResult {
+                asset_id: "100".into(),
+                success: false,
+                permissions: vec![],
+                reason: Some(
+                    "Requester does not have permission to GetGrantedAssetPermissionsByAsset"
+                        .into(),
+                ),
+            },
+            "Group",
+            "7",
+            None,
+            None,
+        );
+        assert_eq!(
+            third_party,
+            json!({"assetId":"100","owned":false,"checkable":false,"reason":"NOT_OWNER"})
+        );
     }
 
     #[tokio::test]

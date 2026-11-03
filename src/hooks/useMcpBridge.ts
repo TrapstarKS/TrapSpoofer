@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect } from 'react';
 
+import { classifyError, compact } from '../mcp/errors';
 import { handlers } from '../mcp/handlers';
 import { currentSecrets, sanitizeMcp } from '../mcp/sanitize';
 import { useConfigStore } from '../stores/configStore';
@@ -44,12 +45,25 @@ export function useMcpBridge() {
       let payload: unknown;
       try {
         if (!handler) throw new Error(`Tool not implemented: ${tool}`);
-        payload = (await handler(args ?? {})) ?? { ok: true };
+        const progress = (current: number, total?: number, message?: string) =>
+          void invoke('mcp_progress', {
+            requestId,
+            progress: current,
+            total: total ?? null,
+            message: message
+              ? String(sanitizeMcp(message, [...requestSecrets, ...currentSecrets()]))
+              : null,
+          }).catch(() => undefined);
+        payload = compact((await handler(args ?? {}, { progress })) ?? { ok: true });
       } catch (error) {
         isError = true;
-        payload = error instanceof Error ? error.message : String(error);
-        payload = sanitizeMcp(payload, [...requestSecrets, ...currentSecrets()]);
-        logIsm('warn', `MCP ${tool}: ${String(payload)}`, false);
+        const details = classifyError(error);
+        payload = sanitizeMcp({ error: details }, [...requestSecrets, ...currentSecrets()]);
+        logIsm(
+          'warn',
+          `MCP ${tool}: ${details.code} ${String((payload as { error: { message: string } }).error.message)}`,
+          false,
+        );
       }
       payload = sanitizeMcp(payload, [...requestSecrets, ...currentSecrets()]);
       useSessionStore

@@ -638,9 +638,15 @@ fn moderation_from_value(value: &Value) -> &'static str {
     }
 }
 
-async fn wait_for_moderation(asset_id: &str, cookie: &str, api_key: &str, csrf: &str) -> String {
+/// Moderation state plus Roblox's raw moderation result when the asset was rejected.
+async fn wait_for_moderation(
+    asset_id: &str,
+    cookie: &str,
+    api_key: &str,
+    csrf: &str,
+) -> (String, Option<String>) {
     let Ok(auth) = UploadAuth::new(Some(api_key), cookie, csrf) else {
-        return "pending".into();
+        return ("pending".into(), None);
     };
     let client = crate::utils::get_http_client();
     let prefix = if api_key.trim().is_empty() {
@@ -669,11 +675,14 @@ async fn wait_for_moderation(asset_id: &str, cookie: &str, api_key: &str, csrf: 
         if let Ok(value) = response.json::<Value>().await {
             let state = moderation_from_value(&value);
             if state != "pending" {
-                return state.into();
+                let raw = (state == "rejected")
+                    .then(|| value.get("moderationResult").map(Value::to_string))
+                    .flatten();
+                return (state.into(), raw);
             }
         }
     }
-    "pending".into()
+    ("pending".into(), None)
 }
 
 struct JobGuard(String);
@@ -1066,7 +1075,7 @@ async fn publish_one(
         }
     }
     let actual_id = if kind == "Mesh" { receipt.mesh_id.clone() } else { Some(asset_id.clone()) };
-    let moderation = wait_for_moderation(&asset_id, cookie, api_key, csrf).await;
+    let (moderation, moderation_text) = wait_for_moderation(&asset_id, cookie, api_key, csrf).await;
     let permission = match (&data.grant_permissions, actual_id.as_deref()) {
         (Some(grant), Some(id)) => permission_status(app, id, grant, cookie, api_key).await,
         (Some(grant), None) if grant.enabled => {
@@ -1089,7 +1098,7 @@ async fn publish_one(
         })
     });
     Ok(
-        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":mesh_warnings,"meshMetadataError":mesh_metadata_error}),
+        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"moderationText":moderation_text,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":mesh_warnings,"meshMetadataError":mesh_metadata_error}),
     )
 }
 

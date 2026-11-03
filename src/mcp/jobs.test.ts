@@ -77,9 +77,10 @@ it('summary returns state, counts and failures without any asset payload', async
       cancelled: 0,
       pending: 0,
       moderation: { approved: 1, pending: 0, rejected: 0 },
-      permission: { granted: 1, failed: 0, not_requested: 0 },
+      permission: { granted: 1, failed: 0, rate_limited: 0, not_requested: 0 },
     },
     failures: [],
+    rejected: [],
   });
 });
 
@@ -96,7 +97,7 @@ it('caps the effective wait and returns partial results with done false on timeo
     },
   });
   const pending = handlers.get_job({ jobId, waitSeconds: 600 });
-  await vi.advanceTimersByTimeAsync(100_000);
+  await vi.advanceTimersByTimeAsync(600_000);
   await expect(pending).resolves.toMatchObject({
     done: false,
     running: true,
@@ -152,15 +153,15 @@ it('historical jobs have the same scoped response and compact history supports f
     mappings: { '12345': '22222' },
     failures: [{ id: '67890', reason: 'Denied' }],
   });
-  const history = (await handlers.get_history({ jobId: olderId })) as Record<string, unknown>[];
+  const history = (await handlers.get_history({ jobId: olderId, summary: false })) as Record<
+    string,
+    unknown
+  >[];
   expect(history).toHaveLength(1);
   expect(history[0]).toMatchObject({ id: olderId, counts: { total: 2 } });
   expect(history[0]).not.toHaveProperty('assetResults');
   expect(history[0]).not.toHaveProperty('config');
-  const summary = (await handlers.get_history({ jobId: olderId, summary: true })) as Record<
-    string,
-    unknown
-  >[];
+  const summary = (await handlers.get_history({ jobId: olderId })) as Record<string, unknown>[];
   expect(summary[0]).not.toHaveProperty('account');
   expect(summary[0]).not.toHaveProperty('startTime');
 });
@@ -251,4 +252,56 @@ it('retains normalization when retrying a historical mesh so it reuses its cache
   expect(run).toHaveBeenCalledWith(
     expect.objectContaining({ files: [{ path: '/part.obj' }], normalizeCenter: true }),
   );
+});
+
+it('lists moderation rejections with source file, hash and Roblox text', async () => {
+  const { jobRejections } = await import('./jobs');
+  expect(
+    jobRejections([
+      {
+        id: '/a.png',
+        path: '/a.png',
+        type: 'image',
+        assetId: '9',
+        sha256: 'abc',
+        moderation: 'rejected',
+        moderationText: '{"moderationState":"MODERATION_STATE_REJECTED"}',
+      },
+      { id: '123', success: false, type: 'audio', errorReason: 'Asset was moderated' },
+      { id: '456', success: true, moderation: 'approved' },
+    ]),
+  ).toEqual([
+    {
+      assetId: '9',
+      type: 'image',
+      source: '/a.png',
+      sha256: 'abc',
+      code: 'MODERATION_REJECTED',
+      robloxText: '{"moderationState":"MODERATION_STATE_REJECTED"}',
+    },
+    {
+      originalId: '123',
+      type: 'audio',
+      code: 'MODERATION_REJECTED',
+      robloxText: 'Asset was moderated',
+    },
+  ]);
+});
+
+it('classifies errors into the standard shape and compacts responses', async () => {
+  const { classifyError, compact } = await import('./errors');
+  expect(
+    classifyError(
+      new Error('RATE_LIMITED: Roblox rate-limited permission requests; retryAfterSeconds=12'),
+    ),
+  ).toMatchObject({ code: 'RATE_LIMITED', retryable: true, retryAfterSeconds: 12 });
+  expect(classifyError('STUDIO_BUSY: The selected Studio window is busy.')).toMatchObject({
+    code: 'STUDIO_BUSY',
+    message: 'The selected Studio window is busy.',
+  });
+  expect(compact({ a: null, b: [], c: {}, d: false, done: false, owned: false, e: 0 })).toEqual({
+    done: false,
+    owned: false,
+    e: 0,
+  });
 });

@@ -47,6 +47,15 @@ export function getSettings() {
     animationMode: config.spoofing.animationMode,
     enableArchiveRecovery: config.advanced.enableArchiveRecovery,
     autoPush: config.general.autoApplyResults,
+    permissionRateLimit: {
+      maxAttempts: config.advanced.permissionMaxAttempts,
+      concurrency: config.advanced.permissionConcurrency,
+      requestsPerSecond: config.advanced.permissionRequestsPerSecond,
+    },
+    replace: {
+      batchSize: config.advanced.replaceBatchSize,
+      timeoutSeconds: config.advanced.replaceTimeoutSeconds,
+    },
   };
 }
 
@@ -67,6 +76,21 @@ const settingsPatchSchema = z
       .optional(),
     enableArchiveRecovery: z.boolean().optional(),
     autoPush: z.boolean().optional(),
+    permissionRateLimit: z
+      .object({
+        maxAttempts: z.number().int().min(1).max(10).optional(),
+        concurrency: z.number().int().min(1).max(16).optional(),
+        requestsPerSecond: z.number().min(0.2).max(20).optional(),
+      })
+      .strict()
+      .optional(),
+    replace: z
+      .object({
+        batchSize: z.number().int().min(1).max(500).optional(),
+        timeoutSeconds: z.number().int().min(10).max(3600).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -86,5 +110,16 @@ export function updateSettings(args: unknown) {
     store.updateConfig('advanced', 'enableArchiveRecovery', patch.enableArchiveRecovery);
   if (patch.autoPush !== undefined)
     store.updateConfig('general', 'autoApplyResults', patch.autoPush);
+  const limit = patch.permissionRateLimit;
+  if (limit?.maxAttempts !== undefined)
+    store.updateConfig('advanced', 'permissionMaxAttempts', limit.maxAttempts);
+  if (limit?.concurrency !== undefined)
+    store.updateConfig('advanced', 'permissionConcurrency', limit.concurrency);
+  if (limit?.requestsPerSecond !== undefined)
+    store.updateConfig('advanced', 'permissionRequestsPerSecond', limit.requestsPerSecond);
+  if (patch.replace?.batchSize !== undefined)
+    store.updateConfig('advanced', 'replaceBatchSize', patch.replace.batchSize);
+  if (patch.replace?.timeoutSeconds !== undefined)
+    store.updateConfig('advanced', 'replaceTimeoutSeconds', patch.replace.timeoutSeconds);
   return getSettings();
 }

@@ -52,6 +52,17 @@ export function useAppInitialization() {
     void invoke('set_proxy_url', { url: proxyUrl || null }).catch(console.warn);
   }, [proxyUrl]);
 
+  const { permissionMaxAttempts, permissionConcurrency, permissionRequestsPerSecond } =
+    useConfigStore((s) => s.config.advanced);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void invoke('set_permission_rate_limit', {
+      maxAttempts: permissionMaxAttempts,
+      concurrency: permissionConcurrency,
+      requestsPerSecond: permissionRequestsPerSecond,
+    }).catch(console.warn);
+  }, [permissionMaxAttempts, permissionConcurrency, permissionRequestsPerSecond]);
+
   useEffect(() => {
     const preventDrag = (e: Event) => e.preventDefault();
     window.addEventListener('dragover', preventDrag);

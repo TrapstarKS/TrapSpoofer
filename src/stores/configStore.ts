@@ -33,6 +33,11 @@ export const AppConfigSchema = z.object({
     batchSize: z.number().min(10).max(500).catch(250).default(250),
     enableArchiveRecovery: z.boolean().default(false),
     proxyUrl: z.string().default(''),
+    permissionMaxAttempts: z.number().int().min(1).max(10).catch(6).default(6),
+    permissionConcurrency: z.number().int().min(1).max(16).catch(2).default(2),
+    permissionRequestsPerSecond: z.number().min(0.2).max(20).catch(3).default(3),
+    replaceBatchSize: z.number().int().min(1).max(500).catch(40).default(40),
+    replaceTimeoutSeconds: z.number().int().min(10).max(3600).catch(600).default(600),
   }),
   debug: z.object({
     debugMode: z.boolean().default(false),
@@ -129,6 +134,11 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     batchSize: 250,
     enableArchiveRecovery: false,
     proxyUrl: '',
+    permissionMaxAttempts: 6,
+    permissionConcurrency: 2,
+    permissionRequestsPerSecond: 3,
+    replaceBatchSize: 40,
+    replaceTimeoutSeconds: 600,
   },
   debug: {
     debugMode: false,

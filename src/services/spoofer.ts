@@ -864,7 +864,7 @@ export function waitForJob(
         unsubscribe();
         resolve(false);
       },
-      Math.min(100_000, Math.max(0, timeoutMs)),
+      Math.min(3_600_000, Math.max(0, timeoutMs)),
     );
     const unsubscribe = useSpooferStore.subscribe((state) => {
       if (
@@ -975,7 +975,7 @@ async function retryFailedAssets(recovery: boolean): Promise<RunResult> {
 /* Applying results                                                    */
 /* ------------------------------------------------------------------ */
 
-function currentReplacements() {
+export function currentReplacements() {
   const state = useSpooferStore.getState();
   return jobReplacements(
     state.lastAssetResults,
@@ -999,6 +999,18 @@ export async function pushToStudio(
     await applyReplacements(map, true, target.studioSessionId, target.animationMode);
   }
   return Object.keys(map).length;
+}
+
+export type AnimationMode = NonNullable<Parameters<typeof applyReplacements>[3]>;
+
+/** One replacement batch on a specific Studio window; resolves with the plugin's counts. */
+export function applyStudioBatch(
+  mappings: Record<string, string>,
+  sessionId: string,
+  animationMode?: Parameters<typeof applyReplacements>[3],
+  timeoutMs?: number,
+) {
+  return applyReplacements(mappings, true, sessionId, animationMode, timeoutMs);
 }
 
 export async function writeSpoofedFile(options: {

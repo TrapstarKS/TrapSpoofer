@@ -432,6 +432,19 @@ function startPolling(): ()
 						end
 						local patches = decoded.patches
 						local mappings = decoded.mappings
+						if type(decoded.cancelOperationId) == "string" then
+							cancelledPatchOperationId = decoded.cancelOperationId
+							for i = #deferredPatchBatches, 1, -1 do
+								local batch = deferredPatchBatches[i]
+								if
+									batch[1]
+									and batch[1].operationId == decoded.cancelOperationId
+								then
+									table.remove(deferredPatchBatches, i)
+								end
+							end
+							logToPlugin("[TrapSpoofer] Replacement operation cancelled by the app")
+						end
 
 						if type(patches) == "table" and #patches > 0 then
 							if operationBusy() then

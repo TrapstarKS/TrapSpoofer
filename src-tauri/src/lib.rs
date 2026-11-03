@@ -81,6 +81,9 @@ macro_rules! specta_commands {
             crate::commands::spoofer::permissions::patch_asset_permissions,
             crate::commands::spoofer::permissions::batch_grant_asset_permissions,
             crate::commands::spoofer::permissions::set_asset_privacy,
+            crate::commands::spoofer::permissions::set_permission_rate_limit,
+            crate::studio_bridge::cancel_studio_operation,
+            crate::studio_bridge::preview_studio_replacements,
             crate::commands::spoofer::place::get_place_id_from_creator,
             crate::commands::spoofer::place::get_multiple_place_ids,
             crate::commands::spoofer::place::discover_asset_place_id,
@@ -102,6 +105,7 @@ macro_rules! specta_commands {
             crate::commands::place_file::scan_place_file_assets,
             crate::commands::place_file::write_spoofed_place_file,
             crate::mcp::mcp_respond,
+            crate::mcp::mcp_progress,
             crate::mcp::mcp_set_frontend_ready,
             crate::mcp::mcp_set_enabled,
             crate::mcp::mcp_get_info

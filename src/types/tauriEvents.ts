@@ -38,6 +38,8 @@ export type SpooferAssetResult = {
   meshId?: string;
   imageId?: string;
   moderation?: 'approved' | 'pending' | 'rejected';
+  moderationText?: string | null;
+  sha256?: string;
   cacheHit?: boolean;
   bounds?: MeshBounds | null;
   sourceBounds?: MeshBounds | null;
@@ -45,7 +47,12 @@ export type SpooferAssetResult = {
   normalizeCenter?: boolean;
   meshMetadataError?: string | null;
   warnings?: string[];
-  permission?: { status: 'granted' | 'failed' | 'not_requested'; reason?: string };
+  permission?: {
+    status: 'granted' | 'failed' | 'not_requested';
+    reason?: string;
+    code?: string;
+    retryAfterSeconds?: number;
+  };
   reason?: string;
 };
 

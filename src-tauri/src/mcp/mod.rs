@@ -1,7 +1,8 @@
 //! Local MCP (Model Context Protocol) server.
 //!
 //! Speaks JSON-RPC 2.0 over the "Streamable HTTP" transport on
-//! `http://127.0.0.1:<port>/mcp` (plain JSON responses, no SSE). Tool calls are
+//! `http://127.0.0.1:<port>/mcp` (plain JSON responses; a `tools/call` carrying a
+//! progressToken from a client that accepts SSE gets progress notifications over SSE). Tool calls are
 //! relayed to the frontend through the `mcp://request` event and answered with
 //! the `mcp_respond` command, so AI agents drive exactly the same code paths as
 //! the UI (profiles, credentials, scan state, job pipeline).
@@ -16,7 +17,10 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
@@ -27,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 pub const MCP_PORT_START: u16 = 14380;
 pub const MCP_PORT_END: u16 = 14389;
@@ -43,6 +47,13 @@ type Pending = DashMap<String, oneshot::Sender<ToolReply>>;
 struct ToolReply {
     is_error: bool,
     payload: Value,
+}
+
+type ProgressSink = mpsc::UnboundedSender<Value>;
+
+fn progress_sinks() -> &'static DashMap<String, (Value, ProgressSink)> {
+    static SINKS: OnceLock<DashMap<String, (Value, ProgressSink)>> = OnceLock::new();
+    SINKS.get_or_init(DashMap::new)
 }
 
 fn pending() -> &'static Pending {
@@ -140,10 +151,34 @@ async fn handle_post(State(state): State<McpState>, headers: HeaderMap, body: By
         }
     };
 
+    let accepts_sse = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"));
+    if accepts_sse
+        && parsed.get("method").and_then(Value::as_str) == Some("tools/call")
+        && parsed.pointer("/params/_meta/progressToken").is_some()
+    {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            if let Some(reply) = dispatch(&state, parsed, Some(tx.clone())).await {
+                let _ = tx.send(reply);
+            }
+        });
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            let message = rx.recv().await?;
+            Some((
+                Ok::<_, std::convert::Infallible>(Event::default().data(message.to_string())),
+                rx,
+            ))
+        });
+        return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    }
+
     if let Value::Array(batch) = parsed {
         let mut replies = Vec::new();
         for message in batch {
-            if let Some(reply) = dispatch(&state, message).await {
+            if let Some(reply) = dispatch(&state, message, None).await {
                 replies.push(reply);
             }
         }
@@ -153,7 +188,7 @@ async fn handle_post(State(state): State<McpState>, headers: HeaderMap, body: By
         return Json(Value::Array(replies)).into_response();
     }
 
-    match dispatch(&state, parsed).await {
+    match dispatch(&state, parsed, None).await {
         Some(reply) => {
             let mut response = Json(reply).into_response();
             if let Ok(value) = "trapspoofer".parse() {
@@ -174,7 +209,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// Returns `None` for notifications (no `id`).
-async fn dispatch(state: &McpState, message: Value) -> Option<Value> {
+async fn dispatch(state: &McpState, message: Value, sink: Option<ProgressSink>) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
     let id = message.get("id").cloned();
     let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -196,7 +231,7 @@ async fn dispatch(state: &McpState, message: Value) -> Option<Value> {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "trapspoofer", "title": "TrapSpoofer", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "TrapSpoofer uses one shared job pipeline for spoofing existing assets, publishing local files, and granting Use permissions. First get_status and compare the upload profile/group with the target Studio game owner. get_settings/update_settings read and patch the UI settings; omitted fields stay unchanged. Example update_settings: {\"grantPermissions\":{\"enabled\":true,\"subjectType\":\"Group\",\"ids\":[\"764544807\"]}}. spoof_assets accepts per-call grantPermissions/skipOwned/keepNameAndDescription and dry_run. scan_studio lists local references and resolved disk paths. Example publish_assets: {\"files\":[{\"path\":\"/absolute/texture.png\"},{\"path\":\"/absolute/body.mesh\"}],\"pushToStudio\":true,\"studioPathMap\":{\"/absolute/texture.png\":\"rbxasset://textures/example.png\"}}. publish_folder accepts dir, recursive and glob. Mesh uploads create Model assets: use returned meshId in the game, not the model assetId. get_job(jobId,waitSeconds) returns only that job assets, a queued/running/finished/failed status and done flag. Waits cap at 100 seconds and return partial progress with done:false on timeout. summary:true returns counts and failures; includeMappings:true adds job-scoped mappings. get_history supports jobId and summary with compact entries. Mesh results include Roblox-space bounds and axisConversion; publish_assets/publish_folder accept normalizeCenter:true. apply_mesh_to_studio(meshId,instancePath,meshPartName?) creates or updates a MeshPart in the selected Edit Studio. lookup_ids reads local IDs; check_access checks Use permissions/ownership; recheck_moderation queries only tracked pending uploads without reuploading. Results include moderation approved/pending/rejected, cacheHit, per-asset permission granted/failed/not_requested, and pathMappings. Identical SHA256+profile/group resumes the cached asset/operation without a duplicate upload. Example grant_permissions: {\"assetIds\":[\"123456789\"],\"subjectType\":\"Group\",\"ids\":[\"764544807\"]}. get_permissions reads recipients. retry_failed(jobId) retries failed operations. dry_run:true on spoof_assets/publish_assets/publish_folder/grant_permissions inspects counts/types/destination/quota estimates without writes. Local replacements use the selected or explicit studioSessionId and the existing plugin; save the place after applying. Roblox moderation may remain pending after the bounded wait. Credentials stay inside the app and must never be requested or exposed.",
+                    "instructions": "TrapSpoofer uses one shared job pipeline for spoofing existing assets, publishing local files, and granting Use permissions. First get_status and compare the upload profile/group with the target Studio game owner. get_settings/update_settings read and patch the UI settings; omitted fields stay unchanged. Example update_settings: {\"grantPermissions\":{\"enabled\":true,\"subjectType\":\"Group\",\"ids\":[\"764544807\"]}}. spoof_assets accepts per-call grantPermissions/skipOwned/keepNameAndDescription and dry_run. scan_studio lists local references and resolved disk paths. Example publish_assets: {\"files\":[{\"path\":\"/absolute/texture.png\"},{\"path\":\"/absolute/body.mesh\"}],\"pushToStudio\":true,\"studioPathMap\":{\"/absolute/texture.png\":\"rbxasset://textures/example.png\"}}. publish_folder accepts dir, recursive and glob. Mesh uploads create Model assets: use returned meshId in the game, not the model assetId. get_job(jobId,waitSeconds) returns only that job assets, a queued/running/finished/failed status and done flag. waitSeconds goes up to 600 (or waitUntilDone:true); a timeout returns partial progress with done:false. replace_ids/push_to_studio apply in batches, release the Studio lock on failure/timeout and return pendingMappings (resume:true continues); replace_ids dry_run:true previews without changes. cancel_studio_operation releases a stuck Studio busy lock. Errors are {error:{code,message,action,retryable}} with codes such as RATE_LIMITED, STUDIO_BUSY, STUDIO_TARGET_GONE, STUDIO_TIMEOUT, MODERATION_REJECTED, NOT_OWNER, AUTH_FAILED, NETWORK. summary:true returns counts and failures; includeMappings:true adds job-scoped mappings. get_history supports jobId and summary with compact entries. Mesh results include Roblox-space bounds and axisConversion; publish_assets/publish_folder accept normalizeCenter:true. apply_mesh_to_studio(meshId,instancePath,meshPartName?) creates or updates a MeshPart in the selected Edit Studio. lookup_ids reads local IDs; check_access checks Use permissions/ownership; recheck_moderation queries only tracked pending uploads without reuploading. Results include moderation approved/pending/rejected, cacheHit, per-asset permission granted/failed/not_requested, and pathMappings. Identical SHA256+profile/group resumes the cached asset/operation without a duplicate upload. Example grant_permissions: {\"assetIds\":[\"123456789\"],\"subjectType\":\"Group\",\"ids\":[\"764544807\"]}. get_permissions reads recipients. retry_failed(jobId) retries failed operations. dry_run:true on spoof_assets/publish_assets/publish_folder/grant_permissions inspects counts/types/destination/quota estimates without writes. Local replacements use the selected or explicit studioSessionId and the existing plugin; save the place after applying. Roblox moderation may remain pending after the bounded wait. Credentials stay inside the app and must never be requested or exposed.",
                 }),
             )
         }
@@ -208,7 +243,8 @@ async fn dispatch(state: &McpState, message: Value) -> Option<Value> {
             match tools::find(name) {
                 None => rpc_error(id, -32602, &format!("Unknown tool: {name}")),
                 Some(tool) => {
-                    let result = call_frontend(&state.app, tool, arguments).await;
+                    let progress = params.pointer("/_meta/progressToken").cloned().zip(sink);
+                    let result = call_frontend(&state.app, tool, arguments, progress).await;
                     rpc_result(id, result)
                 }
             }
@@ -263,7 +299,12 @@ fn tool_text(is_error: bool, payload: &Value) -> Value {
     result
 }
 
-async fn call_frontend(app: &AppHandle, tool: &tools::ToolDef, arguments: Value) -> Value {
+async fn call_frontend(
+    app: &AppHandle,
+    tool: &tools::ToolDef,
+    arguments: Value,
+    progress: Option<(Value, ProgressSink)>,
+) -> Value {
     if !FRONTEND_READY.load(Ordering::SeqCst) {
         return tool_text(
             true,
@@ -275,27 +316,45 @@ async fn call_frontend(app: &AppHandle, tool: &tools::ToolDef, arguments: Value)
     let request_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     pending().insert(request_id.clone(), tx);
+    let timeout_secs = tools::timeout_for(tool, &arguments);
+    if let Some(progress) = progress {
+        progress_sinks().insert(request_id.clone(), progress);
+    }
+    let reply = wait_frontend(app, tool, arguments, &request_id, rx, timeout_secs).await;
+    progress_sinks().remove(&request_id);
+    reply
+}
 
+async fn wait_frontend(
+    app: &AppHandle,
+    tool: &tools::ToolDef,
+    arguments: Value,
+    request_id: &str,
+    rx: oneshot::Receiver<ToolReply>,
+    timeout_secs: u64,
+) -> Value {
     let emitted = app.emit(
         "mcp://request",
         json!({ "requestId": request_id, "tool": tool.name, "arguments": arguments }),
     );
     if let Err(err) = emitted {
-        pending().remove(&request_id);
+        pending().remove(request_id);
         return tool_text(true, &Value::String(format!("Could not reach the app UI: {err}")));
     }
 
-    match tokio::time::timeout(Duration::from_secs(tool.timeout_secs), rx).await {
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
         Ok(Ok(reply)) => tool_text(reply.is_error, &reply.payload),
         Ok(Err(_)) => tool_text(true, &Value::String("The app dropped the request.".into())),
         Err(_) => {
-            pending().remove(&request_id);
+            pending().remove(request_id);
             tool_text(
                 true,
-                &Value::String(format!(
-                    "Timed out after {}s waiting for TrapSpoofer.",
-                    tool.timeout_secs
-                )),
+                &json!({"error": {
+                    "code": "STUDIO_TIMEOUT",
+                    "message": format!("Timed out after {timeout_secs}s waiting for TrapSpoofer."),
+                    "action": "Call get_status; use cancel_studio_operation if Studio stays busy.",
+                    "retryable": true,
+                }}),
             )
         }
     }
@@ -310,6 +369,26 @@ pub fn mcp_respond(request_id: String, is_error: bool, payload: String) -> bool 
     };
     let payload = serde_json::from_str(&payload).unwrap_or(Value::String(payload));
     sender.send(ToolReply { is_error, payload }).is_ok()
+}
+
+/// Frontend progress for a running tool call; forwarded as `notifications/progress` when the
+/// client asked for it.
+#[tauri::command]
+#[specta::specta]
+pub fn mcp_progress(
+    request_id: String,
+    progress: f64,
+    total: Option<f64>,
+    message: Option<String>,
+) {
+    if let Some(entry) = progress_sinks().get(&request_id) {
+        let (token, sink) = entry.value();
+        let _ = sink.send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": token, "progress": progress, "total": total, "message": message},
+        }));
+    }
 }
 
 /// Called by the frontend once its `mcp://request` listener is registered.

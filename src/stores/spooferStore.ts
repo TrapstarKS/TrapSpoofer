@@ -19,7 +19,7 @@ export type AssetStage =
 import { notifyError } from '../utils/notifyError';
 import type { ParsedAssetRef, RbxInstance } from '../utils/robloxPlaceParser/types';
 import { appendSpoofingLog } from '../utils/spoofingLogs';
-import { performStudioReplacement } from '../utils/studioReplacementTask';
+import { type PatchResult, performStudioReplacement } from '../utils/studioReplacementTask';
 import { isTauriRuntime } from '../utils/tauriRuntime';
 import type { AppConfig } from './configStore';
 import { useConfigStore } from './configStore';
@@ -502,7 +502,8 @@ export const applyReplacements = async (
   skipPersist = false,
   studioSessionId?: string,
   animationMode = useConfigStore.getState().config.spoofing.animationMode,
-): Promise<void> => {
+  timeoutMs?: number,
+): Promise<PatchResult | undefined> => {
   assertAppIsNotUpdating();
   if (!isTauriRuntime() || !Object.keys(replacements).length) return;
   const store = useSpooferStore.getState();
@@ -525,6 +526,7 @@ export const applyReplacements = async (
       sessionId,
       operationId,
       animationMode,
+      timeoutMs,
     });
     const succeeded = result.succeeded ?? 0;
     const failed = result.failed ?? 0;
@@ -543,6 +545,7 @@ export const applyReplacements = async (
         `[SUCCESS] ${succeeded} replacements applied in the selected Studio window. Save the place.`,
       ),
     );
+    return result;
   } catch (error) {
     store.setReplaceError(true);
     notifyError('Could Not Apply Replacements', String(error));

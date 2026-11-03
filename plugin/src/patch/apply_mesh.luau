@@ -116,6 +116,7 @@ local function applyMeshToTarget(request: MeshApplyRequest): (boolean, string?, 
 				return resolveMeshApplyTarget(request.instancePath) == target
 			end
 		)
+		clearMeshTemplateCache()
 		return ok, err, false
 	end
 	if not target:IsA("Model") then

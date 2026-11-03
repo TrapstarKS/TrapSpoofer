@@ -100,13 +100,22 @@ pub fn queue_mesh_apply(
         || data.requested_scan_id.is_some()
     {
         return Err(
-            "The selected Studio window is busy. Wait for its current operation to finish.".into(),
+            "STUDIO_BUSY: The selected Studio window is busy. Wait for its current operation to finish or call cancel_studio_operation.".into(),
         );
     }
     let (completion, receiver) = oneshot::channel();
     data.pending_mesh_apply = Some(PendingMeshApply { request, delivered: false, completion });
     data.notify.notify_waiters();
     Ok(receiver)
+}
+
+/// Abort a queued or running mesh apply; returns its operation id.
+pub fn cancel_mesh_apply(data: &mut AssetServerStateData, reason: &str) -> Option<String> {
+    let pending = data.pending_mesh_apply.take()?;
+    let id = pending.request.operation_id.clone();
+    data.completed_mesh_apply_id = Some(id.clone());
+    let _ = pending.completion.send(Err(reason.into()));
+    Some(id)
 }
 
 #[derive(Deserialize)]

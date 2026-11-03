@@ -3,6 +3,7 @@ use reqwest::header::USER_AGENT;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 use tauri::Emitter;
 
@@ -115,6 +116,58 @@ fn authenticated(
     }
 }
 
+static MAX_ATTEMPTS: AtomicU32 = AtomicU32::new(6);
+static CONCURRENCY: AtomicUsize = AtomicUsize::new(2);
+static MILLI_RPS: AtomicU32 = AtomicU32::new(3000);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SLOT: std::sync::Mutex<Option<tokio::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Process-wide limits for Roblox permission requests (shared by jobs and manual grants).
+#[tauri::command]
+#[specta::specta]
+pub fn set_permission_rate_limit(max_attempts: u32, concurrency: u32, requests_per_second: f64) {
+    MAX_ATTEMPTS.store(max_attempts.clamp(1, 10), Ordering::Relaxed);
+    CONCURRENCY.store(concurrency.clamp(1, 16) as usize, Ordering::Relaxed);
+    MILLI_RPS.store((requests_per_second.clamp(0.2, 20.0) * 1000.0) as u32, Ordering::Relaxed);
+}
+
+struct Slot;
+impl Drop for Slot {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn acquire_slot() -> Slot {
+    // ponytail: spin-wait limiter; replace with a resizable semaphore if contention grows.
+    loop {
+        if IN_FLIGHT.fetch_add(1, Ordering::AcqRel) < CONCURRENCY.load(Ordering::Relaxed) {
+            break;
+        }
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let interval =
+        Duration::from_micros(1_000_000_000 / u64::from(MILLI_RPS.load(Ordering::Relaxed).max(1)));
+    let wait_until = {
+        let mut next = NEXT_SLOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = tokio::time::Instant::now();
+        let slot = next.filter(|at| *at > now).unwrap_or(now);
+        *next = Some(slot + interval);
+        slot
+    };
+    tokio::time::sleep_until(wait_until).await;
+    Slot
+}
+
+fn backoff_ms(attempt: u32, retry_after: Option<u64>) -> u64 {
+    let base = 1000u64.saturating_mul(2u64.saturating_pow(attempt)).min(30_000);
+    retry_after.unwrap_or(base) + rand::random_range(0..=base / 4 + 250)
+}
+
+/// Prefix of errors that exhausted 429 retries; callers map it to RATE_LIMITED.
+pub const RATE_LIMITED_PREFIX: &str = "RATE_LIMITED";
+
 async fn request_with_retry(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -124,15 +177,20 @@ async fn request_with_retry(
     api_key: Option<&str>,
     csrf: &mut String,
 ) -> Result<Value, String> {
-    for attempt in 0..4u32 {
+    let attempts = MAX_ATTEMPTS.load(Ordering::Relaxed).max(1);
+    for attempt in 0..attempts {
+        let last = attempt + 1 == attempts;
+        let slot = acquire_slot().await;
         let mut builder = authenticated(client.request(method.clone(), url), cookie, api_key, csrf)
             .timeout(Duration::from_secs(30));
         if let Some(body) = body {
             builder = builder.header("content-type", "application/json-patch+json").json(body);
         }
-        let response = match builder.send().await {
+        let sent = builder.send().await;
+        drop(slot);
+        let response = match sent {
             Ok(response) => response,
-            Err(error) if attempt == 3 => {
+            Err(error) if last => {
                 return Err(sanitize_response(
                     &format!("Permission request failed: {error}"),
                     cookie,
@@ -140,7 +198,7 @@ async fn request_with_retry(
                 ))
             }
             Err(_) => {
-                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
+                tokio::time::sleep(Duration::from_millis(backoff_ms(attempt, None) / 2)).await;
                 continue;
             }
         };
@@ -159,15 +217,19 @@ async fn request_with_retry(
             }
         }
         let retry_after = crate::utils::extract_retry_after(&response, Some(attempt));
-        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && attempt < 3
-        {
-            let wait = retry_after.unwrap_or(1000 * 2u64.pow(attempt));
-            if wait > 60_000 {
-                return Err(format!(
-                    "Roblox asked to retry permissions after {} seconds; retry this job later",
-                    wait / 1000
-                ));
+        let throttled = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        if throttled || status.is_server_error() {
+            let wait = backoff_ms(attempt, retry_after);
+            if last || wait > 120_000 {
+                let seconds = wait.div_ceil(1000).max(1);
+                return Err(if throttled {
+                    format!("{RATE_LIMITED_PREFIX}: Roblox rate-limited permission requests; retryAfterSeconds={seconds}")
+                } else {
+                    format!(
+                        "Roblox permissions service returned HTTP {}; retryAfterSeconds={seconds}",
+                        status.as_u16()
+                    )
+                });
             }
             tokio::time::sleep(Duration::from_millis(wait)).await;
             continue;
@@ -342,13 +404,28 @@ pub async fn permission_status(
         },
     )
     .await;
-    match result {
-        Ok(response) if response.failed_asset_ids.is_empty() => json!({"status":"granted"}),
-        Ok(response) => json!({"status":"failed","reason":response.errors.join("; ")}),
-        Err(error) => {
-            json!({"status":"failed","reason":sanitize_response(&error.to_string(),Some(cookie),Some(api_key))})
-        }
+    let reason = match result {
+        Ok(response) if response.failed_asset_ids.is_empty() => return json!({"status":"granted"}),
+        Ok(response) => response.errors.join("; "),
+        Err(error) => sanitize_response(&error.to_string(), Some(cookie), Some(api_key)),
+    };
+    failed_status(&reason)
+}
+
+fn failed_status(reason: &str) -> Value {
+    let mut value = json!({"status":"failed","reason":reason});
+    if let Some(seconds) = reason
+        .split("retryAfterSeconds=")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        value["retryAfterSeconds"] = json!(seconds);
     }
+    if reason.contains(RATE_LIMITED_PREFIX) {
+        value["code"] = json!(RATE_LIMITED_PREFIX);
+    }
+    value
 }
 
 fn response_keys(value: &Value) -> String {
@@ -675,5 +752,21 @@ mod tests {
             Some("secret-key")
         )
         .contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limited_failures_expose_code_and_retry_after() {
+        let value = failed_status(&format!(
+            "Asset 5: {RATE_LIMITED_PREFIX}: Roblox rate-limited permission requests; retryAfterSeconds=12"
+        ));
+        assert_eq!(value["code"], "RATE_LIMITED");
+        assert_eq!(value["retryAfterSeconds"], 12);
+        assert!(failed_status("boom").get("code").is_none());
+        assert!(backoff_ms(0, Some(5000)) >= 5000);
     }
 }

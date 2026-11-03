@@ -518,6 +518,10 @@ local function replaceAnimationClip(obj: Instance, patch: Patch): (boolean, stri
 	return true, nil
 end
 
+local patchMeshStats = { swapped = 0, texturesPreserved = 0, texturesLost = 0 }
+-- Set by the bridge poll loop when the app cancels or times out an operation.
+local cancelledPatchOperationId: string? = nil
+
 local function applyPatch(patch: Patch): (boolean, string?)
 	local obj = getRegisteredObject(patch.token)
 	if not obj then
@@ -801,7 +805,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 			return ok, err
 		end
 
-		local replaceOk, replaceErr = applyMeshPartInPlace(
+		local replaceOk, replaceErr, meshInfo = applyMeshPartInPlace(
 			meshObj,
 			targetMeshUri,
 			targetTextureUri,
@@ -810,6 +814,14 @@ local function applyPatch(patch: Patch): (boolean, string?)
 		)
 		if not replaceOk then
 			return false, replaceErr
+		end
+		patchMeshStats.swapped += 1
+		if meshInfo and meshInfo.hadTexture then
+			if meshInfo.texturePreserved then
+				patchMeshStats.texturesPreserved += 1
+			else
+				patchMeshStats.texturesLost += 1
+			end
 		end
 
 		local objFullName = "?"
@@ -857,6 +869,12 @@ local function applyPatches(patches: any)
 
 	local operationId = patches[1] and patches[1].operationId
 	patchRunning = true
+	patchMeshStats = { swapped = 0, texturesPreserved = 0, texturesLost = 0 }
+	local cancelled = false
+	local function isCancelled(): boolean
+		cancelled = cancelled or (operationId ~= nil and cancelledPatchOperationId == operationId)
+		return cancelled
+	end
 	setPluginGuiStatus(string.format("Applying %d replacement(s)...", #patches))
 	local recording: any = nil
 	local succeeded = 0
@@ -879,6 +897,7 @@ local function applyPatches(patches: any)
 		end
 		patchRunning = false
 		clearAnimationClipCache()
+		clearMeshTemplateCache()
 	end
 
 	local currentBatchSize = math.clamp(manualBatchSize, 10, 500)
@@ -962,14 +981,36 @@ local function applyPatches(patches: any)
 	local MESH_PATCH_CONCURRENCY = 5
 	local meshInFlight = 0
 
+	-- Bounded wait that keeps sending heartbeats so the app watchdog sees progress.
+	local MESH_WAIT_LIMIT = 180
 	local function waitForMeshSlot(limit: number)
+		local started = os.clock()
+		local lastBeat = started
 		while meshInFlight > limit do
-			task.wait()
+			if isCancelled() or os.clock() - started > MESH_WAIT_LIMIT then
+				return false
+			end
+			if os.clock() - lastBeat >= 2 then
+				lastBeat = os.clock()
+				pcall(function()
+					postJson("/patch-progress", {
+						operationId = operationId,
+						current = succeeded + failed,
+						total = #patches,
+						heartbeat = true,
+					})
+				end)
+			end
+			task.wait(0.05)
 		end
+		return true
 	end
 
 	local batchOk, batchErr = pcall(function()
 		for index, rawPatch in ipairs(patches) do
+			if isCancelled() then
+				break
+			end
 			local patch, validationErr = normalizePatch(rawPatch)
 			if not patch then
 				failed += 1
@@ -979,7 +1020,9 @@ local function applyPatches(patches: any)
 				table.insert(failedPatchesList, failedId)
 				logToPlugin("[Warning] [TrapSpoofer] Invalid patch: " .. tostring(validationErr))
 			elseif patch.action == "replaceMeshPart" and patch.meshId ~= nil then
-				waitForMeshSlot(MESH_PATCH_CONCURRENCY - 1)
+				if not waitForMeshSlot(MESH_PATCH_CONCURRENCY - 1) then
+					break
+				end
 				meshInFlight += 1
 				task.spawn(function()
 					local runOk, patchOk, err = pcall(runPatchWithRetry, patch)
@@ -1025,7 +1068,9 @@ local function applyPatches(patches: any)
 			string.format("Finishing %d MeshPart replacement(s)...", meshInFlight),
 			true
 		)
-		waitForMeshSlot(0)
+		if not waitForMeshSlot(0) and not isCancelled() then
+			logToPlugin("[Warning] [TrapSpoofer] MeshPart replacements exceeded the wait limit")
+		end
 		pcall(function()
 			postJson("/patch-progress", {
 				operationId = operationId,
@@ -1057,6 +1102,10 @@ local function applyPatches(patches: any)
 			succeeded = succeeded,
 			failed = failed,
 			total = succeeded + failed,
+			cancelled = cancelled or nil,
+			meshesSwapped = patchMeshStats.swapped,
+			texturesPreserved = patchMeshStats.texturesPreserved,
+			texturesLost = patchMeshStats.texturesLost,
 		})
 	end)
 

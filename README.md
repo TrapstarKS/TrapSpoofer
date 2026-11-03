@@ -72,11 +72,10 @@ Also included: ownership detection (skips assets you already own), pause / resum
 
 Grab the latest version from the [releases page](https://gitlab.com/NotTrap/TrapSpoofer/-/releases/permalink/latest).
 
-| Platform              | Package                            |
-| --------------------- | ---------------------------------- |
-| Windows               | `TrapSpoofer_x.x.x_x64-setup.exe`  |
-| macOS (Apple Silicon) | `TrapSpoofer_x.x.x_aarch64.dmg`    |
-| Linux                 | `TrapSpoofer_x.x.x_amd64.AppImage` |
+| Platform              | Package                           |
+| --------------------- | --------------------------------- |
+| Windows               | `TrapSpoofer_x.x.x_x64-setup.exe` |
+| macOS (Apple Silicon) | `TrapSpoofer_x.x.x_aarch64.dmg`   |
 
 The Roblox Studio plugin (`TrapSpoofer.rbxmx`) ships with every release. The app installs and keeps it in sync in your local Studio plugin folders automatically when it starts.
 

@@ -67,7 +67,8 @@ fn job_schema() -> Value {
             "jobId": { "type": "string", "format":"uuid", "description":"Specific job, including persisted historical jobs. Omit for current/latest." },
             "includeMappings": {"type":"boolean","description":"Include only this job's old-to-new ID mappings. Default false."},
             "summary": {"type":"boolean","description":"Only job state, counts and failures; omit assets and mappings."},
-            "waitSeconds": { "type": "integer", "minimum": 0, "maximum": 600, "description": "Wait for completion; effective wait is capped at 100 seconds. A timeout returns partial progress with done:false; call again. Default 0." }
+            "waitSeconds": { "type": "integer", "minimum": 0, "maximum": 600, "description": "Wait up to this many seconds for completion. A timeout returns partial progress with done:false; call again. Default 0." },
+            "waitUntilDone": {"type":"boolean","description":"Block until the job finishes (up to 1 hour)."}
         },
         "additionalProperties": false
     })
@@ -80,10 +81,14 @@ fn replace_schema() -> Value {
             "mappings": {
                 "type": "object",
                 "additionalProperties": { "type": "string" },
-                "description": "Map of oldAssetId -> newAssetId to replace everywhere in the open Studio place."
-            }
+                "description": "Map of oldAssetId -> newAssetId to replace everywhere in the open Studio place. Optional with resume:true."
+            },
+            "batchSize": {"type":"integer","minimum":1,"maximum":500,"description":"Mappings per Studio batch. Default from settings (40)."},
+            "timeoutSeconds": {"type":"integer","minimum":10,"maximum":3600,"description":"Whole-call timeout. On timeout the Studio lock is released and pendingMappings are returned."},
+            "studioSessionId": {"type":"string"},
+            "resume": {"type":"boolean","description":"Apply the pendingMappings left by the last failed or timed-out replace_ids."},
+            "dry_run": {"type":"boolean","description":"Change nothing; report occurrences per mapping/property, affected instances, mesh swaps, batches and a time estimate."}
         },
-        "required": ["mappings"],
         "additionalProperties": false
     })
 }
@@ -147,8 +152,30 @@ fn settings_schema() -> Value {
         "grantPermissions":grant,
         "skipOwned":{"type":"boolean"},"keepNameAndDescription":{"type":"boolean"},
         "animationMode":{"type":"string","enum":["animation","clip_replace","clip_parent","clip_parent_id"]},
-        "enableArchiveRecovery":{"type":"boolean"},"autoPush":{"type":"boolean"}
+        "enableArchiveRecovery":{"type":"boolean"},"autoPush":{"type":"boolean"},
+        "permissionRateLimit":{"type":"object","properties":{
+            "maxAttempts":{"type":"integer","minimum":1,"maximum":10},
+            "concurrency":{"type":"integer","minimum":1,"maximum":16},
+            "requestsPerSecond":{"type":"number","minimum":0.2,"maximum":20}
+        },"additionalProperties":false},
+        "replace":{"type":"object","properties":{
+            "batchSize":{"type":"integer","minimum":1,"maximum":500},
+            "timeoutSeconds":{"type":"integer","minimum":10,"maximum":3600}
+        },"additionalProperties":false}
     },"additionalProperties":false})
+}
+
+fn push_schema() -> Value {
+    json!({"type":"object","properties":{
+        "studioSessionId":{"type":"string","description":"Target Studio. Default: the job's Studio if still connected, else the selected one."},
+        "jobId":{"type":"string","format":"uuid","description":"Use this historical job's mappings instead of the last one."},
+        "batchSize":{"type":"integer","minimum":1,"maximum":500},
+        "timeoutSeconds":{"type":"integer","minimum":10,"maximum":3600}
+    },"additionalProperties":false})
+}
+
+fn cancel_studio_schema() -> Value {
+    json!({"type":"object","properties":{"studioSessionId":{"type":"string"}},"additionalProperties":false})
 }
 
 fn publish_schema() -> Value {
@@ -243,9 +270,9 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef { name: "retry_failed", description: "Retry failed uploads or permission grants from the given historical job. Completed local uploads are recovered from cache rather than uploaded again.", timeout_secs: 60, schema: retry_schema },
     ToolDef {
         name: "get_status",
-        description: "Overview of TrapSpoofer: every connected Studio session, place, placeId and game owner (User or Group), active upload target, last scan and job. Compare game owner to upload target before publishing.",
+        description: "Compact overview: active profile and upload target (user/group), selected Studio, running job and Studio busy lock with its age. summary:false adds every Studio session, game owner and last scan. Compare game owner to upload target before publishing.",
         timeout_secs: 20,
-        schema: empty,
+        schema: summary_schema,
     },
     ToolDef {
         name: "scan_studio",
@@ -267,7 +294,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "get_job",
-        description: "Progress/results of spoof, publish or permission jobs: per-asset IDs, cache hits, moderation, permission status (granted/failed/not_requested), path mappings and failures. Accepts historical jobId.",
+        description: "Progress/results of spoof, publish or permission jobs: per-asset IDs, cache hits, moderation (rejections include source file/hash and Roblox's text), permission status (granted/failed/rate_limited/not_requested), path mappings and failures. Accepts historical jobId; waitSeconds<=600 or waitUntilDone.",
         timeout_secs: 110,
         schema: job_schema,
     },
@@ -279,15 +306,21 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "push_to_studio",
-        description: "Send the id replacements of the last finished job to Studio so the place starts using the new assets.",
-        timeout_secs: 60,
-        schema: empty,
+        description: "Send the id replacements of the last finished job (or jobId) to Studio in batches, like replace_ids. Uses studioSessionId, else the job's Studio if still connected, else the selected Studio.",
+        timeout_secs: REPLACE_TIMEOUT,
+        schema: push_schema,
     },
     ToolDef {
         name: "replace_ids",
-        description: "Replace arbitrary asset ids in the open Studio place (properties, attributes and scripts).",
-        timeout_secs: 60,
+        description: "Replace asset ids in the open Studio place (properties, attributes, scripts, meshes keeping their textures) in batches with per-batch progress. Failed/timed-out calls release the Studio lock and return pendingMappings; resume:true continues. dry_run:true previews without changes.",
+        timeout_secs: REPLACE_TIMEOUT,
         schema: replace_schema,
+    },
+    ToolDef {
+        name: "cancel_studio_operation",
+        description: "Cancel the running replacement, mesh apply or scan in a Studio window and release its busy lock. Returns what was applied before the cancel.",
+        timeout_secs: 20,
+        schema: cancel_studio_schema,
     },
     ToolDef {
         name: "list_profiles",
@@ -303,7 +336,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "get_history",
-        description: "Recent spoof jobs with their counts and timestamps.",
+        description: "Recent jobs with counts and timestamps (summary by default; summary:false for full entries).",
         timeout_secs: 20,
         schema: history_schema,
     },
@@ -320,6 +353,25 @@ pub const TOOLS: &[ToolDef] = &[
         schema: file_write_schema,
     },
 ];
+
+const REPLACE_TIMEOUT: u64 = 3615;
+
+fn summary_schema() -> Value {
+    json!({"type":"object","properties":{"summary":{"type":"boolean","description":"Default true."}},"additionalProperties":false})
+}
+
+/// Per-call relay timeout: waits and replacements can outlive the catalogue default.
+pub fn timeout_for(tool: &ToolDef, arguments: &Value) -> u64 {
+    let wait =
+        |key: &str| arguments.get(key).and_then(Value::as_u64).map(|secs| secs.min(3600) + 15);
+    match tool.name {
+        "get_job" if arguments.get("waitUntilDone").and_then(Value::as_bool) == Some(true) => {
+            REPLACE_TIMEOUT
+        }
+        "get_job" => tool.timeout_secs.max(wait("waitSeconds").unwrap_or(0)),
+        _ => tool.timeout_secs,
+    }
+}
 
 pub fn find(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|tool| tool.name == name)
@@ -375,7 +427,11 @@ mod tests {
     #[test]
     fn polling_and_new_options_preserve_legacy_inputs() {
         assert_eq!(job_schema()["properties"]["waitSeconds"]["maximum"], 600);
-        assert_eq!(find("get_job").expect("job tool").timeout_secs, 110);
+        let job = find("get_job").expect("job tool");
+        assert_eq!(timeout_for(job, &json!({})), 110);
+        assert_eq!(timeout_for(job, &json!({"waitSeconds": 600})), 615);
+        assert_eq!(timeout_for(job, &json!({"waitUntilDone": true})), REPLACE_TIMEOUT);
+        assert!(find("cancel_studio_operation").is_some());
         for field in ["summary", "includeMappings"] {
             assert_eq!(job_schema()["properties"][field]["type"], "boolean");
         }

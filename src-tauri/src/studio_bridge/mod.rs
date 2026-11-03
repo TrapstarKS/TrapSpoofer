@@ -18,7 +18,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tokio::sync::RwLock;
 use tower_http::{
@@ -110,13 +110,14 @@ pub async fn queue_replace_mappings_internal(
     {
         return Ok(session_id);
     }
+    release_if_stale(&mut guard, &session_id);
     if guard.pending_patch_id.is_some()
         || guard.pending_mesh_apply.is_some()
         || guard.active_scan_id.is_some()
         || guard.requested_scan_id.is_some()
     {
         return Err(
-            "The selected Studio window is busy. Wait for its current operation to finish.".into(),
+            "STUDIO_BUSY: The selected Studio window is busy. Wait for its current operation to finish or call cancel_studio_operation.".into(),
         );
     }
     let patches = plan_patches(&guard.studio_records, &mappings);
@@ -133,6 +134,10 @@ pub async fn queue_replace_mappings_internal(
         animation_mode,
     );
     guard.pending_patch_id = Some(operation_id.to_string());
+    guard.pending_patch_since = Some(std::time::Instant::now());
+    guard.patch_heartbeat = None;
+    guard.patch_delivered = false;
+    guard.patch_progress = Value::Null;
     guard.animation_mode = animation_mode.to_string();
     guard.stored_mappings = mappings;
     guard.stored_patches = patches;
@@ -156,6 +161,136 @@ pub async fn queue_replace_mappings_internal(
 
 use messages::AssetServerStateData;
 
+/// A replacement that never got picked up by the plugin.
+const PATCH_UNDELIVERED_LIMIT: Duration = Duration::from_secs(90);
+/// A delivered replacement with no progress/heartbeat from the plugin.
+const PATCH_STALL_LIMIT: Duration = Duration::from_secs(120);
+
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+fn stale_patch_reason(guard: &AssetServerStateData) -> Option<(&'static str, &'static str)> {
+    guard.pending_patch_id.as_ref()?;
+    if !sessions::connected(guard) {
+        return Some(("STUDIO_TARGET_GONE", "The Studio plugin stopped responding"));
+    }
+    let last = guard.patch_heartbeat.or(guard.pending_patch_since)?;
+    let scanning = guard.active_scan_id.is_some() || guard.requested_scan_id.is_some();
+    if guard.patch_delivered && last.elapsed() > PATCH_STALL_LIMIT {
+        return Some(("STUDIO_TIMEOUT", "Studio stopped reporting replacement progress"));
+    }
+    if !guard.patch_delivered && !scanning && last.elapsed() > PATCH_UNDELIVERED_LIMIT {
+        return Some(("STUDIO_TIMEOUT", "Studio never picked up the replacement batch"));
+    }
+    None
+}
+
+/// Release the replacement lock, tell the app what was applied and ask the plugin to stop.
+pub(crate) fn release_patch_lock(
+    guard: &mut AssetServerStateData,
+    session_id: &str,
+    code: &str,
+    message: &str,
+) -> Option<Value> {
+    let operation_id = guard.pending_patch_id.take()?;
+    let progress = std::mem::take(&mut guard.patch_progress);
+    let payload = json!({
+        "sessionId": session_id, "operationId": operation_id, "error": message, "code": code,
+        "released": true, "failedPatches": [], "failed": 0, "total": progress.get("total"),
+        "succeeded": progress.get("current").cloned().unwrap_or(json!(0)),
+    });
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = tauri::Emitter::emit(app, "patch-results", &payload);
+    }
+    guard.completed_patch_id = Some(operation_id.clone());
+    guard.cancel_operation_id = guard.patch_delivered.then_some(operation_id);
+    guard.pending_patch_since = None;
+    guard.patch_heartbeat = None;
+    guard.patch_delivered = false;
+    guard.stored_mappings.clear();
+    guard.stored_patches.clear();
+    guard.notify.notify_waiters();
+    Some(payload)
+}
+
+pub(crate) fn release_if_stale(guard: &mut AssetServerStateData, session_id: &str) {
+    if let Some((code, message)) = stale_patch_reason(guard) {
+        log::warn!("Releasing stale Studio replacement lock for {session_id}: {message}");
+        release_patch_lock(guard, session_id, code, message);
+    }
+}
+
+async fn watchdog() {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        for (id, data) in sessions::registry().snapshots().await {
+            release_if_stale(&mut *data.write().await, &id);
+        }
+    }
+}
+
+/// Preview a replacement against the last scan without locking or changing Studio.
+#[tauri::command]
+#[specta::specta]
+pub async fn preview_studio_replacements(
+    mappings: std::collections::HashMap<String, String>,
+    session_id: Option<String>,
+    batch_size: Option<u32>,
+) -> Result<AnyValue, String> {
+    let (session_id, data) = sessions::registry().resolve(session_id.as_deref(), true).await?;
+    let guard = data.read().await;
+    if guard.studio_records.is_empty() {
+        return Err("Scan this Studio window (scan_studio) before a dry run.".into());
+    }
+    let mappings: Vec<Value> =
+        mappings.into_iter().map(|(from, to)| json!({"originalId": from, "newId": to})).collect();
+    let mut preview = messages::preview_patches(
+        &guard.studio_records,
+        &mappings,
+        batch_size.unwrap_or(40) as usize,
+    );
+    preview["sessionId"] = json!(session_id);
+    preview["studioBusy"] = json!(
+        guard.pending_patch_id.is_some()
+            || guard.pending_mesh_apply.is_some()
+            || guard.active_scan_id.is_some()
+            || guard.requested_scan_id.is_some()
+    );
+    Ok(AnyValue(preview))
+}
+
+/// Cancel whatever the Studio window is doing and release its busy lock.
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_studio_operation(session_id: Option<String>) -> Result<AnyValue, String> {
+    let (session_id, data) = sessions::registry().resolve(session_id.as_deref(), false).await?;
+    let mut guard = data.write().await;
+    let busy_for = guard.pending_patch_since.map(|since| since.elapsed().as_secs());
+    let patch = release_patch_lock(&mut guard, &session_id, "CANCELLED", "Cancelled by request");
+    let mesh = mesh::cancel_mesh_apply(&mut guard, "Cancelled by request");
+    let scan = guard.active_scan_id.take().or(guard.requested_scan_id.take());
+    if scan.is_some() {
+        let guard = &mut *guard;
+        guard.requested_scan_id = None;
+        guard.request_sounds = false;
+        guard.scan_status = None;
+        for store in [
+            &mut guard.last_sounds,
+            &mut guard.last_animations,
+            &mut guard.last_images,
+            &mut guard.last_meshes,
+            &mut guard.last_script_refs,
+        ] {
+            store.scanning = false;
+        }
+    }
+    guard.notify.notify_waiters();
+    Ok(AnyValue(json!({
+        "sessionId": session_id,
+        "cancelled": patch.is_some() || mesh.is_some() || scan.is_some(),
+        "replacement": patch, "meshOperationId": mesh, "scanId": scan, "busyForSeconds": busy_for,
+    })))
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub data: Arc<RwLock<AssetServerStateData>>,
@@ -169,6 +304,8 @@ pub struct AppState {
 pub async fn start_server(app_handle: AppHandle) {
     let data = Arc::new(RwLock::new(AssetServerStateData::default()));
     let _ = BRIDGE_DATA.set(Arc::clone(&data));
+    let _ = APP_HANDLE.set(app_handle.clone());
+    tokio::spawn(watchdog());
     let Some((listener, addr, occupied_defaults)) = bind_available_listener().await else {
         log::error!(
             "Could not start plugin HTTP server: all ports {}-{} are occupied. \
@@ -505,6 +642,9 @@ pub async fn get_studio_health_status(session_id: Option<String>) -> AnyValue {
             "studioCreatorType": guard.studio_creator_type, "studioCreatorId": guard.studio_creator_id,
             "scanStatus": guard.scan_status,
             "completedScanId": guard.completed_scan_id,
+            "pendingPatchId": guard.pending_patch_id,
+            "busyForSeconds": guard.pending_patch_since.map(|since| since.elapsed().as_secs()),
+            "meshApplyPending": guard.pending_mesh_apply.is_some(),
         }));
     }
     sessions_list.sort_by(|a, b| a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
@@ -518,6 +658,8 @@ pub async fn get_studio_health_status(session_id: Option<String>) -> AnyValue {
                 "studioCreatorType": guard.studio_creator_type, "studioCreatorId": guard.studio_creator_id,
                 "activeScanId": guard.active_scan_id, "requestedScanId": guard.requested_scan_id,
                 "pendingPatchId": guard.pending_patch_id,
+                "busyForSeconds": guard.pending_patch_since.map(|since| since.elapsed().as_secs()),
+                "patchProgress": guard.patch_progress,
                 "pendingMeshOperationId": guard.pending_mesh_apply.as_ref().map(|pending| &pending.request.operation_id),
                 "supportsMeshApply": guard.supports_mesh_apply,
             })
@@ -552,5 +694,35 @@ pub async fn set_batch_size(size: u32) {
     }
     for (_, data) in sessions::registry().snapshots().await {
         data.write().await.batch_size = Some(size.clamp(1, 1_000));
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn stale_locks_are_released_with_a_clear_code() {
+        let mut data = AssetServerStateData {
+            pending_patch_id: Some("op".into()),
+            last_plugin_poll_time: Some(Instant::now()),
+            pending_patch_since: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(stale_patch_reason(&data).is_none());
+        data.patch_delivered = true;
+        data.patch_heartbeat =
+            Instant::now().checked_sub(PATCH_STALL_LIMIT + Duration::from_secs(1));
+        assert_eq!(stale_patch_reason(&data).map(|(code, _)| code), Some("STUDIO_TIMEOUT"));
+        data.last_plugin_poll_time = None;
+        assert_eq!(stale_patch_reason(&data).map(|(code, _)| code), Some("STUDIO_TARGET_GONE"));
+        data.patch_progress = json!({"current": 7, "total": 9});
+        let released =
+            release_patch_lock(&mut data, "s", "STUDIO_TIMEOUT", "stalled").expect("released");
+        assert_eq!(released["succeeded"], 7);
+        assert!(data.pending_patch_id.is_none());
+        assert_eq!(data.cancel_operation_id.as_deref(), Some("op"));
+        assert!(release_patch_lock(&mut data, "s", "X", "again").is_none());
     }
 }

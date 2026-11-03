@@ -11,7 +11,7 @@ export function jobCounts(assets: SpooferAssetResult[], total = assets.length) {
     cancelled: 0,
     pending: 0,
     moderation: { approved: 0, pending: 0, rejected: 0 },
-    permission: { granted: 0, failed: 0, not_requested: 0 },
+    permission: { granted: 0, failed: 0, rate_limited: 0, not_requested: 0 },
   };
   for (const asset of assets) {
     if (asset.cancelled) counts.cancelled++;
@@ -24,7 +24,8 @@ export function jobCounts(assets: SpooferAssetResult[], total = assets.length) {
       counts.failed++;
     else if (asset.success === true) counts.completed++;
     if (asset.moderation) counts.moderation[asset.moderation]++;
-    if (asset.permission) counts.permission[asset.permission.status]++;
+    if (asset.permission?.code === 'RATE_LIMITED') counts.permission.rate_limited++;
+    else if (asset.permission) counts.permission[asset.permission.status]++;
   }
   counts.pending = Math.max(
     0,
@@ -43,11 +44,35 @@ export function jobFailures(assets: SpooferAssetResult[]) {
     )
     .map((asset) => ({
       id: asset.id,
+      code: asset.permission?.code,
+      retryAfterSeconds: asset.permission?.retryAfterSeconds,
       reason:
         asset.errorReason ||
         asset.reason ||
         asset.permission?.reason ||
         (asset.moderation === 'rejected' ? 'Moderation rejected' : 'Failed'),
+    }));
+}
+
+const REJECTED_TEXT = /moderat|inappropriate|rejected|violat/i;
+
+/** Moderation rejections with what's needed to find the offending source. */
+export function jobRejections(assets: SpooferAssetResult[]) {
+  return assets
+    .filter(
+      (asset) =>
+        asset.moderation === 'rejected' ||
+        (asset.success === false && REJECTED_TEXT.test(asset.errorReason ?? asset.reason ?? '')),
+    )
+    .map((asset) => ({
+      assetId: asset.assetId ?? asset.newId,
+      type: asset.type ?? asset.assetType,
+      source: asset.path ?? asset.localPath,
+      originalId: asset.path ? undefined : asset.id,
+      name: asset.name,
+      sha256: asset.sha256,
+      code: 'MODERATION_REJECTED',
+      robloxText: asset.moderationText ?? asset.errorReason ?? asset.reason,
     }));
 }
 
@@ -99,7 +124,13 @@ export function jobResponse(
   const counts = jobCounts(assets, Number(job.total ?? assets.length));
   const failures = jobFailures(assets);
   if (job.error && failures.length === 0)
-    failures.push({ id: undefined, reason: String(job.error) });
+    failures.push({
+      id: undefined,
+      code: undefined,
+      retryAfterSeconds: undefined,
+      reason: String(job.error),
+    });
+  const rejected = jobRejections(assets);
   if (options.summary)
     return {
       jobId: job.jobId,
@@ -108,12 +139,14 @@ export function jobResponse(
       done: job.done,
       counts,
       failures,
+      rejected,
     };
   const { mappings: _mappings, assetResults: _assetResults, ...scoped } = job;
   return {
     ...scoped,
     counts,
     failures,
+    rejected,
     ...(options.includeMappings
       ? {
           mappings: Object.fromEntries(
@@ -133,7 +166,7 @@ export function jobResponse(
   };
 }
 
-export function historyResponse(job: Job, summary = false) {
+export function historyResponse(job: Job, summary = true) {
   const view = historicalJob(job);
   const compact = jobResponse(view, { summary: true });
   if (summary) return compact;
