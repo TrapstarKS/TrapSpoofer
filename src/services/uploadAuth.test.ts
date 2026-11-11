@@ -118,6 +118,49 @@ describe('upload job authentication', () => {
     },
   );
 
+  it('download-only isolates explicit Studio context and disables every publication option', async () => {
+    useConfigStore.getState().updateConfig('general', 'autoApplyResults', true);
+    useConfigStore.getState().updateConfig('permissions', 'enabled', true);
+    useSessionStore.setState({
+      source: { kind: 'file', label: 'Other place', scannedAt: Date.now(), placeId: '99999' },
+    });
+    useSpooferStore.setState({
+      assetForcePlaceIds: { '9007199254740993': '88888' },
+      lastReplacements: { '9007199254740993': '77777' },
+    });
+    vi.mocked(getStudioPlaceIdFallback).mockResolvedValue('11111');
+    const result = await runSpoof({
+      assetIds: ['9007199254740993'],
+      downloadOnly: true,
+      studioSessionId: 'chosen',
+      downloadPath: '/tmp/export',
+      overwriteDownloads: false,
+      openDownloadFolder: false,
+    });
+    expect(result.ok).toBe(true);
+    expect(validateCookieProfile).not.toHaveBeenCalled();
+    expect(getStudioPlaceIdFallback).toHaveBeenCalledExactlyOnceWith('chosen');
+    expect(invoke).toHaveBeenCalledWith('run_spoofer_action', {
+      data: expect.objectContaining({
+        uploadTypes: ['download'],
+        apiKey: '',
+        skipOwned: false,
+        skipExistingReplacements: false,
+        grantPermissions: { enabled: false, subjectType: 'Universe', ids: [] },
+        permissionAssetIds: undefined,
+        forcePlaceIds: '11111',
+        assetForcePlaceIds: null,
+        downloadPath: '/tmp/export',
+        openDownloadFolder: false,
+      }),
+    });
+    expect(useSpooferStore.getState().jobTarget).toMatchObject({
+      kind: 'download',
+      autoApply: false,
+      studioSessionId: 'chosen',
+    });
+  });
+
   it('uses session mode with saved rejected keys without erasing or sending them', async () => {
     useConfigStore.setState((state) => ({
       config: {

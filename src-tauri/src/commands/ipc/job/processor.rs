@@ -530,6 +530,9 @@ pub async fn process_spoofer_action(
     app: AppHandle,
     data: SpooferActionRequest,
 ) -> crate::error::Result<()> {
+    if data.is_download_only() {
+        return super::download::process_download_action(app, data).await;
+    }
     let start_time = chrono::Utc::now();
     let job_id = data
         .job_id

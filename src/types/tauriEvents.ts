@@ -20,6 +20,11 @@ export type SpooferLogPayload = {
 };
 
 export type SpooferAssetResult = {
+  status?: 'downloaded' | 'error' | 'cancelled';
+  format?: string;
+  absolutePath?: string;
+  byteLength?: number;
+  error?: string;
   id?: string;
   type?: string;
   assetType?: string;

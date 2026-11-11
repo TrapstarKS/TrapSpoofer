@@ -35,7 +35,7 @@ export interface PublishFile {
 }
 
 export interface JobTarget {
-  kind?: 'spoof' | 'publish' | 'permissions';
+  kind?: 'spoof' | 'publish' | 'permissions' | 'download';
   publishFiles?: PublishFile[];
   studioPathMap?: Record<string, string>;
   grantPermissions?: GrantPermissions;

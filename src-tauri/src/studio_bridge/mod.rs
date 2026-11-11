@@ -4,6 +4,7 @@ pub(crate) mod mesh;
 pub mod messages;
 pub mod middleware;
 mod owners;
+pub mod scene_export;
 pub mod server;
 pub mod sessions;
 
@@ -113,6 +114,7 @@ pub async fn queue_replace_mappings_internal(
     release_if_stale(&mut guard, &session_id);
     if guard.pending_patch_id.is_some()
         || guard.pending_mesh_apply.is_some()
+        || guard.active_scene_export_id.is_some()
         || guard.active_scan_id.is_some()
         || guard.requested_scan_id.is_some()
     {
@@ -252,6 +254,7 @@ pub async fn preview_studio_replacements(
     preview["studioBusy"] = json!(
         guard.pending_patch_id.is_some()
             || guard.pending_mesh_apply.is_some()
+            || guard.active_scene_export_id.is_some()
             || guard.active_scan_id.is_some()
             || guard.requested_scan_id.is_some()
     );
@@ -267,6 +270,7 @@ pub async fn cancel_studio_operation(session_id: Option<String>) -> Result<AnyVa
     let busy_for = guard.pending_patch_since.map(|since| since.elapsed().as_secs());
     let patch = release_patch_lock(&mut guard, &session_id, "CANCELLED", "Cancelled by request");
     let mesh = mesh::cancel_mesh_apply(&mut guard, "Cancelled by request");
+    let scene = scene_export::cancel_active(&mut guard, "CANCELLED: Cancelled by request");
     let scan = guard.active_scan_id.take().or(guard.requested_scan_id.take());
     if scan.is_some() {
         let guard = &mut *guard;
@@ -286,8 +290,8 @@ pub async fn cancel_studio_operation(session_id: Option<String>) -> Result<AnyVa
     guard.notify.notify_waiters();
     Ok(AnyValue(json!({
         "sessionId": session_id,
-        "cancelled": patch.is_some() || mesh.is_some() || scan.is_some(),
-        "replacement": patch, "meshOperationId": mesh, "scanId": scan, "busyForSeconds": busy_for,
+        "cancelled": patch.is_some() || mesh.is_some() || scan.is_some() || scene.is_some(),
+        "replacement": patch, "sceneExportId": scene, "meshOperationId": mesh, "scanId": scan, "busyForSeconds": busy_for,
     })))
 }
 
@@ -395,6 +399,8 @@ pub async fn start_server(app_handle: AppHandle) {
         )
         .route("/studio-health", get(handle_studio_health))
         .route("/api-dump", get(handle_api_dump))
+        .route("/scene-chunk", post(scene_export::handle_scene_chunk))
+        .route("/scene-properties", post(scene_export::handle_scene_properties))
         .route("/poll", get(handle_poll))
         .route("/scan-start", post(handle_scan_start))
         .route("/scan-progress", post(handle_scan_progress))
@@ -645,6 +651,8 @@ pub async fn get_studio_health_status(session_id: Option<String>) -> AnyValue {
             "pendingPatchId": guard.pending_patch_id,
             "busyForSeconds": guard.pending_patch_since.map(|since| since.elapsed().as_secs()),
             "meshApplyPending": guard.pending_mesh_apply.is_some(),
+            "sceneExportPending": guard.active_scene_export_id,
+            "supportsSceneExport": guard.supports_scene_export,
         }));
     }
     sessions_list.sort_by(|a, b| a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
@@ -657,6 +665,8 @@ pub async fn get_studio_health_status(session_id: Option<String>) -> AnyValue {
                 "studioPlaceName": guard.studio_place_name, "completedScanId": guard.completed_scan_id,
                 "studioCreatorType": guard.studio_creator_type, "studioCreatorId": guard.studio_creator_id,
                 "activeScanId": guard.active_scan_id, "requestedScanId": guard.requested_scan_id,
+                "sceneExportPending": guard.active_scene_export_id,
+                "supportsSceneExport": guard.supports_scene_export,
                 "pendingPatchId": guard.pending_patch_id,
                 "busyForSeconds": guard.pending_patch_since.map(|since| since.elapsed().as_secs()),
                 "patchProgress": guard.patch_progress,

@@ -122,6 +122,12 @@ TrapSpoofer runs a local [MCP](https://modelcontextprotocol.io) server so an AI 
 
 The server only accepts local connections and can be turned off in Settings.
 
+### Transporte Roblox → Blender (3.5.0)
+
+`download_assets` baixa os arquivos originais sem publicá-los. `export_scene_bundle` captura hierarquia, transforms, materiais e referências de uma sessão explícita do Studio, com manifesto JSON e relatório de pendências. Atualize o plugin antes de exportar. A versão 3.5.0 fornece os arquivos de transporte; não inclui importador para Blender.
+
+Consulte o [contrato e os exemplos em português](docs/roblox-blender-transport.md), incluindo cache, cancelamento, unidades, nomes duplicados e limitações de CSG/Terrain.
+
 ---
 
 ## Development
@@ -227,7 +233,7 @@ Types are inferred from extensions: PNG/JPG/BMP/TGA, OGG/MP3/WAV/FLAC, FBX/OBJ/g
 
 `get_job({"jobId":"<returned UUID>","waitSeconds":30})` reports per-asset `imageId`/`meshId`, `cacheHit`, moderation (`approved`, `pending`, `rejected`), permission (`granted`, `failed` with reason, `not_requested`) and `pathMappings` (`absolute path -> rbxassetid://ID`). Moderation has a bounded wait and may remain pending. Upload receipts and IDs are cached durably by SHA-256 and profile/group; retries resume an accepted operation or reuse its asset rather than uploading a second copy. Files whose permissions failed keep their cached upload for recovery.
 
-Job responses contain only that job's assets. `status` is `queued`, `running`, `finished` or `failed`; `done` describes job completion, independently of pending Roblox moderation. The effective `waitSeconds` is capped at 100 seconds, including calls that previously requested 600. On timeout the response contains partial results and `done:false`; call again with the same `jobId`. `includeMappings:true` adds only the job's ID mappings. `summary:true` returns job state, counts and failures without asset payloads. `get_history` accepts `jobId`, `limit` and `summary`; full asset details are available through `get_job`, rather than repeated in history.
+Job responses contain only that job's assets. `status` is `queued`, `running`, `finished` or `failed`; `done` describes job completion, independently of pending Roblox moderation. The effective `waitSeconds` is capped at 600 seconds; `waitUntilDone:true` waits up to one hour. On timeout the response contains partial results and `done:false`; call again with the same `jobId`. `includeMappings:true` adds only the job's ID mappings. `summary:true` returns job state, counts and failures without asset payloads. `get_history` accepts `jobId`, `limit` and `summary`; full asset details are available through `get_job`, rather than repeated in history.
 
 Each successfully published mesh includes `bounds: {min,max,center,size}` with `{x,y,z}` vectors in Roblox studs, measured from the returned `meshId`, plus an `axisConversion` description. OBJ has no declared axes: XYZ is preserved as Y-up, without guessing a Blender export convention. FBX reports its declared axes and importer policy. `sourceBounds` describes the decoded source pose when available. `normalizeCenter:true` on `publish_assets` or `publish_folder` centers vertex geometry before upload and uses a separate cache entry. Normalizing FBX/glTF/GLB converts the default pose to static geometry and reports lost material/rigging/animation information in `warnings`; unsupported compressed geometry is rejected before a normalized upload. Default passthrough uploads remain supported. If Roblox has not made mesh bounds available yet, the result retains its uploaded IDs and a `meshMetadataError`; retrying reuses the upload.
 

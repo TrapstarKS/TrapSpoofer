@@ -1,4 +1,5 @@
 #![allow(clippy::needless_pass_by_value)]
+mod download;
 pub mod processor;
 pub mod publish;
 pub mod state;
@@ -20,8 +21,9 @@ pub async fn run_spoofer_action(
     if let Err(e) = data.validate() {
         return Err(crate::error::AppError::Custom(format!("Validation failed: {}", e)));
     }
-    if data.publish_files.is_some()
-        || (data.permission_asset_ids.is_some() && data.assets.is_none())
+    if !data.is_download_only()
+        && (data.publish_files.is_some()
+            || (data.permission_asset_ids.is_some() && data.assets.is_none()))
     {
         return publish::process_publish_action(app, data).await;
     }

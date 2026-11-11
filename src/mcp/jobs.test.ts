@@ -69,6 +69,7 @@ it('summary returns state, counts and failures without any asset payload', async
     status: 'finished',
     running: false,
     done: true,
+    partial: false,
     counts: {
       total: 1,
       completed: 1,
@@ -304,4 +305,15 @@ it('classifies errors into the standard shape and compacts responses', async () 
     owned: false,
     e: 0,
   });
+  const download = {
+    cacheHit: false,
+    complete: false,
+    running: false,
+    partial: false,
+    absolutePath: null,
+    localPath: null,
+    format: null,
+    sha256: null,
+  };
+  expect(compact(download)).toEqual(download);
 });

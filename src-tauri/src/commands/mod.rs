@@ -9,6 +9,7 @@ pub mod place_file;
 pub mod place_parser;
 pub mod resolver;
 pub mod roblox_status;
+pub mod scene_bundle;
 pub mod spoofer;
 pub mod startup;
 pub mod studio;

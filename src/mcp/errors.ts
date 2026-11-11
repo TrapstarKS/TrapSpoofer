@@ -125,7 +125,14 @@ const KEEP_FALSE = new Set([
   'busy',
   'studioBusy',
   'texturePreserved',
+  'cacheHit',
+  'complete',
+  'consistent',
+  'running',
+  'partial',
 ]);
+
+const KEEP_NULL = new Set(['absolutePath', 'localPath', 'sha256', 'format']);
 
 /** Drop null/undefined, empty arrays/objects and irrelevant `false` flags. */
 export function compact<T>(value: T): T {
@@ -134,9 +141,19 @@ export function compact<T>(value: T): T {
   const out: Record<string, unknown> = {};
   for (const [key, raw] of Object.entries(value)) {
     const item = compact(raw);
-    if (item === null || item === undefined || (item === false && !KEEP_FALSE.has(key))) continue;
+    if (
+      (item === null && !KEEP_NULL.has(key)) ||
+      item === undefined ||
+      (item === false && !KEEP_FALSE.has(key))
+    )
+      continue;
     if (Array.isArray(item) && item.length === 0) continue;
-    if (typeof item === 'object' && !Array.isArray(item) && Object.keys(item).length === 0)
+    if (
+      item !== null &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      Object.keys(item).length === 0
+    )
       continue;
     out[key] = item;
   }

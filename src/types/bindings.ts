@@ -170,6 +170,29 @@ export const commands = {
     typedError<boolean, AppError>(
       __TAURI_INVOKE('set_asset_privacy', { assetId, privacyStatus, cookie, csrfToken }),
     ),
+  /**  Process-wide limits for Roblox permission requests (shared by jobs and manual grants). */
+  setPermissionRateLimit: (
+    maxAttempts: number,
+    concurrency: number,
+    requestsPerSecond: number | null,
+  ) =>
+    __TAURI_INVOKE<void>('set_permission_rate_limit', {
+      maxAttempts,
+      concurrency,
+      requestsPerSecond,
+    }),
+  /**  Cancel whatever the Studio window is doing and release its busy lock. */
+  cancelStudioOperation: (sessionId: string | null) =>
+    typedError<unknown, string>(__TAURI_INVOKE('cancel_studio_operation', { sessionId })),
+  /**  Preview a replacement against the last scan without locking or changing Studio. */
+  previewStudioReplacements: (
+    mappings: { [key in string]: string },
+    sessionId: string | null,
+    batchSize: number | null,
+  ) =>
+    typedError<unknown, string>(
+      __TAURI_INVOKE('preview_studio_replacements', { mappings, sessionId, batchSize }),
+    ),
   getPlaceIdFromCreator: (
     creatorType: string,
     creatorId: string,
@@ -278,6 +301,40 @@ export const commands = {
     typedError<StudioLocalReference[], string>(
       __TAURI_INVOKE('get_studio_local_references', { sessionId }),
     ),
+  beginSceneExport: (
+    sessionId: string,
+    rootPaths: string[] | null,
+    roots: unknown[] | null,
+    includeLighting: boolean | null,
+    includeMaterialVariants: boolean | null,
+  ) =>
+    typedError<unknown, string>(
+      __TAURI_INVOKE('begin_scene_export', {
+        sessionId,
+        rootPaths,
+        roots,
+        includeLighting,
+        includeMaterialVariants,
+      }),
+    ),
+  readSceneExport: (sessionId: string, exportId: string, cursor: string | null) =>
+    typedError<unknown, string>(
+      __TAURI_INVOKE('read_scene_export', { sessionId, exportId, cursor }),
+    ),
+  cancelSceneExport: (sessionId: string, exportId: string) =>
+    typedError<unknown, string>(__TAURI_INVOKE('cancel_scene_export', { sessionId, exportId })),
+  beginSceneBundle: (outputDir: string, jobId: string, sessionId: string) =>
+    typedError<unknown, string>(
+      __TAURI_INVOKE('begin_scene_bundle', { outputDir, jobId, sessionId }),
+    ),
+  appendSceneBundle: (jobId: string, sessionId: string, page: number, records: unknown) =>
+    typedError<unknown, string>(
+      __TAURI_INVOKE('append_scene_bundle', { jobId, sessionId, page, records }),
+    ),
+  finishSceneBundle: (jobId: string, sessionId: string, metadata: unknown) =>
+    typedError<unknown, string>(
+      __TAURI_INVOKE('finish_scene_bundle', { jobId, sessionId, metadata }),
+    ),
   /**
    *  Scans a place/model file offline and returns the same asset stores the
    *  Studio bridge exposes through `get_studio_asset_snapshots`.
@@ -309,6 +366,16 @@ export const commands = {
   /**  Frontend answer to an `mcp://request` event. `payload` is a JSON string. */
   mcpRespond: (requestId: string, isError: boolean, payload: string) =>
     __TAURI_INVOKE<boolean>('mcp_respond', { requestId, isError, payload }),
+  /**
+   *  Frontend progress for a running tool call; forwarded as `notifications/progress` when the
+   *  client asked for it.
+   */
+  mcpProgress: (
+    requestId: string,
+    progress: number | null,
+    total: number | null,
+    message: string | null,
+  ) => __TAURI_INVOKE<void>('mcp_progress', { requestId, progress, total, message }),
   /**  Called by the frontend once its `mcp://request` listener is registered. */
   mcpSetFrontendReady: (ready: boolean) =>
     __TAURI_INVOKE<void>('mcp_set_frontend_ready', { ready }),
@@ -567,6 +634,8 @@ export type SpooferActionRequest_Deserialize = {
   spoofSounds: boolean | null;
   uploadTypes: string[] | null;
   downloadPath: string | null;
+  overwriteDownloads: boolean | null;
+  openDownloadFolder: boolean | null;
   forcePlaceIds: string | null;
   assetForcePlaceIds: { [key in string]: string } | null;
   operationPollIntervalMs: number | null;
@@ -601,6 +670,8 @@ export type SpooferActionRequest_Serialize = {
   spoofSounds: boolean | null;
   uploadTypes: string[] | null;
   downloadPath: string | null;
+  overwriteDownloads: boolean | null;
+  openDownloadFolder: boolean | null;
   forcePlaceIds: string | null;
   assetForcePlaceIds: { [key in string]: string } | null;
   operationPollIntervalMs: number | null;

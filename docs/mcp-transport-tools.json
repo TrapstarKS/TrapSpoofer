@@ -1,0 +1,184 @@
+{
+  "version": "3.5.0",
+  "tools": [
+    {
+      "description": "Download original authenticated Roblox asset bytes without uploads, acquisitions, permission grants or Studio changes. Requires explicit sessionId. Returns jobId immediately; get_job reports downloaded/error per asset, actual type/format, absolutePath, byteLength, sha256 and cacheHit. Cancelling preserves completed files.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assetIds": {
+            "items": {
+              "pattern": "^[1-9]\\d{0,19}$",
+              "type": "string"
+            },
+            "maxItems": 10000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "outputDir": {
+            "description": "Absolute local output directory. Originals are stored in meshes, textures and outros.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "overwrite": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sessionId": {
+            "description": "Explicit connected Studio session from get_status; never defaults to the selected session.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": ["assetIds", "outputDir", "sessionId"],
+        "type": "object"
+      },
+      "name": "download_assets"
+    },
+    {
+      "description": "Capture a visual scene from an explicit Studio session in paginated read-only batches, then download unique referenced assets. Returns jobId and manifestPath. Manifest preserves instance IDs, hierarchy, transforms in studs/Roblox Y-up, materials, Lighting and effects. Ambiguous paths require roots with className/ordinal or instance id. Scripts excluded; unsupported CSG/Terrain and missing assets are explicit, never silently converted.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "required": ["roots"]
+            },
+            "required": ["rootPaths"]
+          },
+          {
+            "not": {
+              "required": ["rootPaths"]
+            },
+            "required": ["roots"]
+          }
+        ],
+        "properties": {
+          "downloadAssets": {
+            "default": true,
+            "type": "boolean"
+          },
+          "includeLighting": {
+            "default": true,
+            "type": "boolean"
+          },
+          "includeMaterialVariants": {
+            "default": true,
+            "type": "boolean"
+          },
+          "outputDir": {
+            "description": "Absolute local output directory; an existing manifest.json is never overwritten.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "rootPaths": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "type": "array"
+          },
+          "roots": {
+            "items": {
+              "additionalProperties": false,
+              "oneOf": [
+                {
+                  "not": {
+                    "required": ["path"]
+                  },
+                  "required": ["id"]
+                },
+                {
+                  "not": {
+                    "required": ["id"]
+                  },
+                  "required": ["path"]
+                }
+              ],
+              "properties": {
+                "className": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "description": "Instance ID from this Studio session's scan.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "ordinal": {
+                  "description": "1-based sibling ordinal among matching name/class children.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "path": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "maxItems": 128,
+            "minItems": 1,
+            "type": "array"
+          },
+          "sessionId": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": ["sessionId", "outputDir"],
+        "type": "object"
+      },
+      "name": "export_scene_bundle"
+    },
+    {
+      "description": "Progress/results of spoof, publish or permission jobs: per-asset IDs, cache hits, moderation (rejections include source file/hash and Roblox's text), permission status (granted/failed/rate_limited/not_requested), path mappings and failures. Accepts historical jobId; waitSeconds<=600 or waitUntilDone.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "includeMappings": {
+            "description": "Include only this job's old-to-new ID mappings. Default false.",
+            "type": "boolean"
+          },
+          "jobId": {
+            "description": "Specific job, including persisted historical jobs. Omit for current/latest.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "summary": {
+            "description": "Only job state, counts and failures; omit assets and mappings.",
+            "type": "boolean"
+          },
+          "waitSeconds": {
+            "description": "Wait up to this many seconds for completion. A timeout returns partial progress with done:false; call again. Default 0.",
+            "maximum": 600,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waitUntilDone": {
+            "description": "Block until the job finishes (up to 1 hour).",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_job"
+    },
+    {
+      "description": "Cancel a download, scene bundle or spoof job. Optional jobId scopes the cancellation; completed local files are preserved.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "jobId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "cancel_job"
+    }
+  ]
+}

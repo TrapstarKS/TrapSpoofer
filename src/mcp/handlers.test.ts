@@ -5,6 +5,7 @@ import * as spoofer from '../services/spoofer';
 import { DEFAULT_APP_CONFIG, useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
+import { useStudioSessionsStore } from '../stores/studioSessionsStore';
 import { handlers } from './handlers';
 import { sanitizeMcp } from './sanitize';
 import { getSettings } from './settings';
@@ -18,6 +19,51 @@ beforeEach(() => {
 });
 
 describe('MCP shared configuration and previews', () => {
+  it('downloads unique string IDs with an explicit session and never enables publication', async () => {
+    useStudioSessionsStore.setState({ selectedSessionId: 'other-window' });
+    vi.mocked(invoke).mockResolvedValue({ sessionId: 'chosen-window', synced: true });
+    const launch = vi
+      .spyOn(spoofer, 'runSpoof')
+      .mockResolvedValue({ ok: true, count: 1, warnings: [] });
+    const result = await handlers.download_assets({
+      assetIds: ['9007199254740993', '9007199254740993'],
+      outputDir: '/tmp/originals',
+      sessionId: 'chosen-window',
+    });
+    expect(result).toMatchObject({ started: true, requestedCount: 2, uniqueCount: 1 });
+    expect(launch).toHaveBeenCalledExactlyOnceWith({
+      assetIds: ['9007199254740993'],
+      downloadOnly: true,
+      studioSessionId: 'chosen-window',
+      downloadPath: '/tmp/originals',
+      overwriteDownloads: false,
+      openDownloadFolder: false,
+    });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('get_studio_health_status', {
+      sessionId: 'chosen-window',
+    });
+    expect(useStudioSessionsStore.getState().selectedSessionId).toBe('other-window');
+  });
+
+  it('rejects absent sessions, relative paths and numeric IDs before download', async () => {
+    const launch = vi.spyOn(spoofer, 'runSpoof');
+    for (const args of [
+      { assetIds: ['12345'], outputDir: '/tmp/assets' },
+      { assetIds: [12345], outputDir: '/tmp/assets', sessionId: 'one' },
+      { assetIds: ['12345'], outputDir: '../assets', sessionId: 'one' },
+    ])
+      await expect(handlers.download_assets(args)).rejects.toThrow();
+    vi.mocked(invoke).mockResolvedValue({ synced: false });
+    await expect(
+      handlers.download_assets({
+        assetIds: ['12345'],
+        outputDir: '/tmp/assets',
+        sessionId: 'gone',
+      }),
+    ).rejects.toThrow('not connected');
+    expect(launch).not.toHaveBeenCalled();
+  });
+
   it('patches shared UI settings atomically and keeps omitted fields', async () => {
     await handlers.update_settings({
       grantPermissions: { enabled: true, subjectType: 'Group', ids: ['764544807'] },

@@ -214,7 +214,7 @@ local deferredScanRequest = nil
 local deferredPatchBatches = {}
 
 local function operationBusy(): boolean
-	return scanRunning or patchRunning or manualReplaceRunning
+	return scanRunning or patchRunning or manualReplaceRunning or sceneExportRunning
 end
 
 local function startRequestedScan(decoded: any)
@@ -288,7 +288,7 @@ local function getPollUrl(): string
 		creatorId = game.CreatorId
 	end)
 	return string.format(
-		"/poll?place_id=%s&place_name=%s&creator_type=%s&creator_id=%s&mesh_apply=true",
+		"/poll?place_id=%s&place_name=%s&creator_type=%s&creator_id=%s&mesh_apply=true&scene_export=true",
 		tostring(pId),
 		HttpService:UrlEncode(pName),
 		HttpService:UrlEncode(creatorType),
@@ -365,6 +365,12 @@ function startPolling(): ()
 				else
 					pollFailureStreak = 0
 					if type(decoded) == "table" then
+						if type(decoded.cancelSceneExportId) == "string" then
+							cancelSceneExport(decoded.cancelSceneExportId)
+						end
+						if type(decoded.sceneExport) == "table" then
+							startSceneExport(decoded.sceneExport)
+						end
 						if type(decoded.meshApply) == "table" then
 							if operationBusy() then
 								postJson("/mesh-apply-result", {

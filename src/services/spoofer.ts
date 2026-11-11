@@ -445,6 +445,11 @@ export type RunResult =
     };
 
 export interface RunOptions {
+  jobId?: string;
+  studioSessionId?: string;
+  downloadPath?: string;
+  overwriteDownloads?: boolean;
+  openDownloadFolder?: boolean;
   /** Explicit ids. Default: current selection filtered by the type filter. */
   assetIds?: string[];
   /** Override detected types (retry flows). */
@@ -536,16 +541,22 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
   const spoofer = useSpooferStore.getState();
   const { config, accountSecrets } = useConfigStore.getState();
   const session = useSessionStore.getState();
-  const source = retry ? retry.source : session.source;
-  const studioSessionId = retry
-    ? (retry.target?.studioSessionId ?? source?.studioSessionId ?? null)
-    : source?.kind === 'file'
-      ? null
-      : (source?.studioSessionId ?? useStudioSessionsStore.getState().selectedSessionId);
+  const downloadOnly = options.downloadOnly ?? config.spoofing.downloadOnly;
+  const source =
+    downloadOnly && options.studioSessionId ? null : retry ? retry.source : session.source;
+  const studioSessionId =
+    options.studioSessionId ??
+    (retry
+      ? (retry.target?.studioSessionId ?? source?.studioSessionId ?? null)
+      : source?.kind === 'file'
+        ? null
+        : (source?.studioSessionId ?? useStudioSessionsStore.getState().selectedSessionId));
   const animationMode = retry?.target?.animationMode ?? config.spoofing.animationMode;
   const warnings: string[] = [];
   const grantPermissions = grantPermissionsSchema.parse(
-    options.grantPermissions ?? configuredPermissions(config),
+    downloadOnly
+      ? { enabled: false, subjectType: 'Universe', ids: [] }
+      : (options.grantPermissions ?? configuredPermissions(config)),
   );
 
   if (spoofer.isSpoofing) {
@@ -560,25 +571,26 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
       message: serviceText('noProfile'),
     };
   }
-  try {
-    const profile = await validateCookieProfile(target.cookie);
-    if (String(profile.user.id) !== target.userId) {
+  if (!downloadOnly) {
+    try {
+      const profile = await validateCookieProfile(target.cookie);
+      if (String(profile.user.id) !== target.userId) {
+        return {
+          ok: false,
+          reason: 'bad_cookie',
+          message:
+            'The Roblox session belongs to a different account. Select that account or sign in again.',
+        };
+      }
+    } catch {
       return {
         ok: false,
         reason: 'bad_cookie',
-        message:
-          'The Roblox session belongs to a different account. Select that account or sign in again.',
+        message: serviceText('badCookie'),
       };
     }
-  } catch {
-    return {
-      ok: false,
-      reason: 'bad_cookie',
-      message: serviceText('badCookie'),
-    };
   }
 
-  const downloadOnly = options.downloadOnly ?? config.spoofing.downloadOnly;
   const ids = Array.from(
     new Set(
       (
@@ -586,7 +598,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
         session.assets
           .filter((asset) => session.selected.has(asset.id) && session.typeFilter.has(asset.type))
           .map((asset) => asset.id)
-      ).filter((id) => /^\d{5,20}$/.test(id)),
+      ).filter((id) => /^[1-9]\d{0,19}$/.test(id)),
     ),
   );
   if (ids.length === 0) {
@@ -607,7 +619,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
         override,
       )
         ? override
-        : (asset?.type ?? 'animation');
+        : (asset?.type ?? (downloadOnly ? 'unknown' : 'animation'));
     return { id, type, name: asset?.name ?? `Asset ${id}`, rawValue: `rbxassetid://${id}` };
   });
 
@@ -653,7 +665,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
     }
   }
 
-  const jobId = crypto.randomUUID();
+  const jobId = options.jobId ?? crypto.randomUUID();
   useSpooferStore.setState({
     studioPushError: null,
     jobStatus: 'queued',
@@ -669,14 +681,14 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
       studioSessionId,
       animationMode,
       previousResults: retry?.results,
-      autoApply: session.autoApplyOverride ?? config.general.autoApplyResults,
+      autoApply: !downloadOnly && (session.autoApplyOverride ?? config.general.autoApplyResults),
       userId: target.userId,
       groupId: target.groupId,
       cookie: target.cookie,
-      apiKey: target.apiKey,
+      apiKey: downloadOnly ? '' : target.apiKey,
       permissions: permissionConfig(grantPermissions),
       grantPermissions,
-      kind: 'spoof',
+      kind: downloadOnly ? 'download' : 'spoof',
     },
   });
   useSessionStore.setState({ autoApplyOverride: null, lastFileWrite: null });
@@ -732,7 +744,10 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
         : studioSessionId
           ? await getStudioPlaceIdFallback(studioSessionId).catch(() => '')
           : '';
-    const forced = useSpooferStore.getState().assetForcePlaceIds || {};
+    const forced =
+      downloadOnly && options.studioSessionId
+        ? {}
+        : useSpooferStore.getState().assetForcePlaceIds || {};
     const forcePlaceIds = Array.from(
       new Set(
         payload
@@ -753,26 +768,28 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
         assets: JSON.stringify(payload),
         cookie: target.cookie,
         fallbackCookies: fallbackCookies.length ? fallbackCookies : null,
-        apiKey: target.apiKey,
+        apiKey: downloadOnly ? '' : target.apiKey,
         groupId: target.groupId !== 'none' ? target.groupId : null,
         spoofSounds: config.spoofing.audio,
         uploadTypes: downloadOnly ? ['download'] : config.spoofing.uploadTypes,
-        downloadPath: config.spoofing.downloadPath,
+        downloadPath: options.downloadPath ?? config.spoofing.downloadPath,
+        overwriteDownloads: options.overwriteDownloads ?? false,
+        openDownloadFolder: options.openDownloadFolder ?? true,
         placeName: source?.label ?? null,
         concurrent: adv.concurrentSpoofing,
         concurrentDownloading: adv.concurrentDownloading,
         maxConcurrency: adv.maxConcurrency,
         maxDownloadConcurrency: adv.maxDownloadConcurrency,
-        skipOwned: options.skipOwned ?? adv.skipOwned,
+        skipOwned: !downloadOnly && (options.skipOwned ?? adv.skipOwned),
         excludedUserIds: adv.excludedUserIds,
         excludedGroupIds: adv.excludedGroupIds,
-        skipExistingReplacements: options.skipAlreadySpoofed ?? false,
+        skipExistingReplacements: !downloadOnly && (options.skipAlreadySpoofed ?? false),
         existingReplacements: useSpooferStore.getState().lastReplacements,
         account,
         group,
         preserveMetadata: options.keepNameAndDescription ?? config.spoofing.preserveMetadata,
         grantPermissions,
-        permissionAssetIds: options.permissionAssetIds,
+        permissionAssetIds: downloadOnly ? undefined : options.permissionAssetIds,
         enableArchiveRecovery:
           options.enableArchiveRecovery ?? retry?.recovery ?? adv.enableArchiveRecovery,
         proxyUrl: adv.proxyUrl,
@@ -949,6 +966,14 @@ export async function recoverFailed(): Promise<RunResult> {
 
 async function retryFailedAssets(recovery: boolean): Promise<RunResult> {
   const state = useSpooferStore.getState();
+  if (state.lastJobTarget?.kind === 'download') {
+    return {
+      ok: false,
+      reason: 'launch_failed',
+      message:
+        'Repeat download_assets with the same outputDir to retry; completed originals are reused.',
+    };
+  }
   const results = state.lastAssetResults;
   const failed = results.filter((result) => stageFromResult(result) === 'error');
   const assetTypes: Record<string, string> = {};

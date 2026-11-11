@@ -95,6 +95,34 @@ pub async fn write_download_response(
     asset_type: Option<String>,
     resume_offset: u64,
 ) -> crate::error::Result<DownloadResult> {
+    write_download_response_internal(
+        app,
+        download_resp,
+        file_path,
+        transfer_id,
+        name,
+        asset_id,
+        asset_type,
+        resume_offset,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn write_download_response_internal(
+    app: &AppHandle,
+    download_resp: reqwest::Response,
+    file_path: String,
+    transfer_id: String,
+    name: String,
+    asset_id: String,
+    asset_type: Option<String>,
+    resume_offset: u64,
+    original_only: bool,
+) -> crate::error::Result<DownloadResult> {
+    if original_only && download_resp.status() != reqwest::StatusCode::OK {
+        return Err("Original asset download returned an unexpected partial response.".into());
+    }
     if file_path.contains("..") {
         return Err("Invalid file path: path traversal detected.".into());
     }
@@ -205,7 +233,13 @@ pub async fn write_download_response(
         }
     }
 
-    if let Err(error_msg) = validate_downloaded_payload(&file_path, asset_type.as_deref()).await {
+    let validation = if original_only {
+        let bytes = tokio::fs::read(&file_path).await?;
+        super::originals::classify_original(&bytes).map(|_| ())
+    } else {
+        validate_downloaded_payload(&file_path, asset_type.as_deref()).await
+    };
+    if let Err(error_msg) = validation {
         crate::commands::spoofer::diagnostics::record_failed_transfer_diagnostic(
             app,
             &asset_id,

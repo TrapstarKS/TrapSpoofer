@@ -29,6 +29,7 @@ local BASE_URL: any
 --#include "src/patch/patcher.luau"
 --#include "src/patch/apply_mesh.luau"
 --#include "src/bridge/discovery.luau"
+--#include "src/scene/export.luau"
 --#include "src/bridge/polling.luau"
 
 assert(

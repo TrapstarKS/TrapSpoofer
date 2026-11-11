@@ -88,7 +88,20 @@ export function historicalJob(job: Job) {
     jobId: job.id,
     running: false,
     done: true,
-    status: failed ? 'failed' : 'finished',
+    status: failed
+      ? 'failed'
+      : job.status === 'cancelled'
+        ? 'cancelled'
+        : job.status === 'partial'
+          ? 'partial'
+          : 'finished',
+    ...((job.config as { kind?: string } | undefined)?.kind === 'scene_bundle'
+      ? {
+          ...(job.bundle as Record<string, unknown>),
+          kind: 'scene_bundle',
+          manifestPath: job.manifestPath,
+        }
+      : {}),
     progress: 100,
     current: assets.length,
     total: assets.length,
@@ -128,9 +141,13 @@ export function jobResponse(
       id: undefined,
       code: undefined,
       retryAfterSeconds: undefined,
-      reason: String(job.error),
+      reason:
+        typeof job.error === 'object' && job.error !== null && 'message' in job.error
+          ? String(job.error.message)
+          : String(job.error),
     });
   const rejected = jobRejections(assets);
+  const partial = counts.completed > 0 && (counts.failed > 0 || counts.cancelled > 0);
   if (options.summary)
     return {
       jobId: job.jobId,
@@ -140,10 +157,20 @@ export function jobResponse(
       counts,
       failures,
       rejected,
+      partial: job.status === 'partial' || partial,
+      ...(job.manifestPath
+        ? {
+            manifestPath: job.manifestPath,
+            complete: job.complete,
+            missingAssets: job.missingAssets,
+            instanceCount: job.instanceCount,
+          }
+        : {}),
     };
   const { mappings: _mappings, assetResults: _assetResults, ...scoped } = job;
   return {
     ...scoped,
+    partial: job.status === 'partial' || partial,
     counts,
     failures,
     rejected,

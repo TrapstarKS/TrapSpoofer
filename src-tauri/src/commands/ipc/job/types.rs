@@ -28,6 +28,10 @@ pub struct SpooferActionRequest {
     pub upload_types: Option<Vec<String>>,
     #[serde(rename = "downloadPath")]
     pub download_path: Option<String>,
+    #[serde(rename = "overwriteDownloads")]
+    pub overwrite_downloads: Option<bool>,
+    #[serde(rename = "openDownloadFolder")]
+    pub open_download_folder: Option<bool>,
     #[serde(rename = "forcePlaceIds")]
     pub force_place_ids: Option<String>,
     #[serde(rename = "assetForcePlaceIds")]
@@ -72,4 +76,10 @@ pub struct SpooferActionRequest {
 pub struct AssetDetails {
     pub name: String,
     pub description: String,
+}
+
+impl SpooferActionRequest {
+    pub fn is_download_only(&self) -> bool {
+        self.upload_types.as_deref().is_some_and(|types| types == ["download"])
+    }
 }

@@ -21,6 +21,12 @@ import { loadCachedGroups } from '../utils/robloxProfiles';
 import { classifyError, McpError } from './errors';
 import { historicalJob, historyResponse, jobResponse } from './jobs';
 import {
+  activeSceneBundle,
+  cancelSceneBundle,
+  sceneBundleJob,
+  startSceneBundle,
+} from './sceneBundle';
+import {
   configuredPermissions,
   getSettings,
   grantPermissionsSchema,
@@ -37,6 +43,24 @@ export type ToolHandler = (args: Args, ctx?: ToolContext) => Promise<unknown>;
 const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
 const num = (v: unknown, fallback: number) =>
   typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+
+const outputDirectory = z
+  .string()
+  .min(1)
+  .refine(
+    (path) => /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(path) && !path.split(/[\\/]/).includes('..'),
+    'outputDir must be an absolute path without parent traversal',
+  );
+
+async function requireExplicitStudio(sessionId: string) {
+  const health = await invoke<{ sessionId?: string; synced?: boolean }>(
+    'get_studio_health_status',
+    { sessionId },
+  );
+  if (!health.synced || health.sessionId !== sessionId) {
+    throw new McpError('STUDIO_TARGET_GONE', `Studio session ${sessionId} is not connected.`);
+  }
+}
 
 function toTypes(value: unknown): SpoofAssetType[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -430,7 +454,78 @@ export const handlers: Record<string, ToolHandler> = {
     return updateSettings(args);
   },
 
+  async download_assets(args) {
+    const input = z
+      .object({
+        assetIds: z.array(idSchema).min(1).max(10000),
+        outputDir: outputDirectory,
+        sessionId: z.string().min(1),
+        overwrite: z.boolean().default(false),
+      })
+      .strict()
+      .parse(args);
+    if (activeSceneBundle()) throw new McpError('STUDIO_BUSY', 'A scene bundle job is running.');
+    await requireExplicitStudio(input.sessionId);
+    const assetIds = [...new Set(input.assetIds)];
+    const result = await spoofer.runSpoof({
+      assetIds,
+      downloadOnly: true,
+      studioSessionId: input.sessionId,
+      downloadPath: input.outputDir,
+      overwriteDownloads: input.overwrite,
+      openDownloadFolder: false,
+    });
+    if (!result.ok) throw new Error(result.message);
+    return {
+      started: true,
+      jobId: spoofer.jobSnapshot().jobId,
+      requestedCount: input.assetIds.length,
+      uniqueCount: assetIds.length,
+      sessionId: input.sessionId,
+      next: 'Call get_job with jobId for downloaded files, hashes and individual errors.',
+    };
+  },
+
+  async export_scene_bundle(args) {
+    const input = z
+      .object({
+        sessionId: z.string().min(1),
+        outputDir: outputDirectory,
+        rootPaths: z.array(z.string().min(1)).min(1).max(128).optional(),
+        roots: z
+          .array(
+            z
+              .object({
+                id: z.string().min(1).optional(),
+                path: z.string().min(1).optional(),
+                className: z.string().min(1).optional(),
+                ordinal: z.number().int().min(1).optional(),
+              })
+              .strict()
+              .refine(
+                (root) => Boolean(root.id) !== Boolean(root.path),
+                'Specify either id or path',
+              ),
+          )
+          .min(1)
+          .max(128)
+          .optional(),
+        includeLighting: z.boolean().default(true),
+        includeMaterialVariants: z.boolean().default(true),
+        downloadAssets: z.boolean().default(true),
+      })
+      .strict()
+      .refine(
+        (value) => Boolean(value.rootPaths) !== Boolean(value.roots),
+        'Specify either rootPaths or roots',
+      )
+      .parse(args);
+    await requireExplicitStudio(input.sessionId);
+    return startSceneBundle(input);
+  },
+
   async spoof_assets(args) {
+    if (activeSceneBundle()) throw new McpError('STUDIO_BUSY', 'A scene bundle job is running.');
     const input = z
       .object({
         assetIds: z.array(idSchema).max(10000).optional(),
@@ -685,6 +780,16 @@ export const handlers: Record<string, ToolHandler> = {
     if (!failed.length)
       return { started: false, assets: 0, message: 'No failed assets or permissions' };
     const config = (job.config ?? {}) as Record<string, unknown>;
+    if (
+      config.kind === 'download' ||
+      config.kind === 'scene_bundle' ||
+      (Array.isArray(config.uploadTypes) && config.uploadTypes.includes('download'))
+    ) {
+      throw new McpError(
+        'INVALID_INPUT',
+        'Repeat download_assets with the same outputDir to retry downloads, or export_scene_bundle with a new outputDir for a fresh capture.',
+      );
+    }
     const account = job.account as { id?: string } | undefined;
     const groupId = typeof config.groupId === 'string' ? config.groupId : null;
     const grant = config.grantPermissions
@@ -756,6 +861,8 @@ export const handlers: Record<string, ToolHandler> = {
       .parse(args);
     const wait = input.waitUntilDone ? 3600 : Math.max(0, Math.min(600, input.waitSeconds ?? 0));
     const jobId = input.jobId;
+    const bundle = await sceneBundleJob(jobId, wait * 1000);
+    if (bundle) return jobResponse(bundle, input);
     if (jobId && jobId !== spoofer.jobSnapshot().jobId) {
       const jobs = await invoke<Array<Record<string, unknown>>>('get_jobs');
       const job = jobs.find((item) => item.id === jobId);
@@ -774,8 +881,13 @@ export const handlers: Record<string, ToolHandler> = {
     return jobResponse(snapshot, input);
   },
 
-  async cancel_job() {
-    return { cancelled: await spoofer.cancelJob() };
+  async cancel_job(args) {
+    const input = z.object({ jobId: z.string().uuid().optional() }).strict().parse(args);
+    const bundle = await cancelSceneBundle(input.jobId);
+    if (bundle) return bundle;
+    if (input.jobId && spoofer.jobSnapshot().jobId !== input.jobId)
+      return { cancelled: false, jobId: input.jobId };
+    return { cancelled: await spoofer.cancelJob(), jobId: spoofer.jobSnapshot().jobId };
   },
 
   async push_to_studio(args, ctx) {

@@ -256,7 +256,38 @@ fn apply_mesh_schema() -> Value {
     },"required":["meshId","instancePath"],"additionalProperties":false})
 }
 
+fn download_schema() -> Value {
+    json!({"type":"object","properties":{
+        "assetIds":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"string","pattern":"^[1-9]\\d{0,19}$"}},
+        "outputDir":{"type":"string","minLength":1,"description":"Absolute local output directory. Originals are stored in meshes, textures and outros."},
+        "sessionId":{"type":"string","minLength":1,"description":"Explicit connected Studio session from get_status; never defaults to the selected session."},
+        "overwrite":{"type":"boolean","default":false}
+    },"required":["assetIds","outputDir","sessionId"],"additionalProperties":false})
+}
+
+fn scene_bundle_schema() -> Value {
+    json!({"type":"object","properties":{
+        "sessionId":{"type":"string","minLength":1},
+        "outputDir":{"type":"string","minLength":1,"description":"Absolute local output directory; an existing manifest.json is never overwritten."},
+        "rootPaths":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string","minLength":1}},
+        "roots":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","properties":{
+            "id":{"type":"string","minLength":1,"description":"Instance ID from this Studio session's scan."},
+            "path":{"type":"string","minLength":1},"className":{"type":"string","minLength":1},
+            "ordinal":{"type":"integer","minimum":1,"description":"1-based sibling ordinal among matching name/class children."}
+        },"additionalProperties":false,"oneOf":[{"required":["id"],"not":{"required":["path"]}},{"required":["path"],"not":{"required":["id"]}}]}},
+        "includeLighting":{"type":"boolean","default":true},
+        "includeMaterialVariants":{"type":"boolean","default":true},
+        "downloadAssets":{"type":"boolean","default":true}
+    },"required":["sessionId","outputDir"],"oneOf":[{"required":["rootPaths"],"not":{"required":["roots"]}},{"required":["roots"],"not":{"required":["rootPaths"]}}],"additionalProperties":false})
+}
+
+fn cancel_job_schema() -> Value {
+    json!({"type":"object","properties":{"jobId":{"type":"string","format":"uuid"}},"additionalProperties":false})
+}
+
 pub const TOOLS: &[ToolDef] = &[
+    ToolDef { name: "download_assets", description: "Download original authenticated Roblox asset bytes without uploads, acquisitions, permission grants or Studio changes. Requires explicit sessionId. Returns jobId immediately; get_job reports downloaded/error per asset, actual type/format, absolutePath, byteLength, sha256 and cacheHit. Cancelling preserves completed files.", timeout_secs: 60, schema: download_schema },
+    ToolDef { name: "export_scene_bundle", description: "Capture a visual scene from an explicit Studio session in paginated read-only batches, then download unique referenced assets. Returns jobId and manifestPath. Manifest preserves instance IDs, hierarchy, transforms in studs/Roblox Y-up, materials, Lighting and effects. Ambiguous paths require roots with className/ordinal or instance id. Scripts excluded; unsupported CSG/Terrain and missing assets are explicit, never silently converted.", timeout_secs: 30, schema: scene_bundle_schema },
     ToolDef { name: "lookup_ids", description: "Look up only requested original or uploaded IDs in local job results, returning new ID, type and moderation without network uploads.", timeout_secs: 20, schema: lookup_schema },
     ToolDef { name: "check_access", description: "Check Use permissions and matching asset ownership for a universe or group. permissionGranted reports explicit Use/All grants; canUse confirms effective use from permission or ownership, otherwise null. No grants or uploads.", timeout_secs: 100, schema: access_schema },
     ToolDef { name: "recheck_moderation", description: "Recheck only tracked pending assets with GET requests. Approved/rejected assets are reused; nothing is re-uploaded. Results update local history.", timeout_secs: 100, schema: permission_assets_schema },
@@ -300,9 +331,9 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "cancel_job",
-        description: "Cancel the running spoof job.",
+        description: "Cancel a download, scene bundle or spoof job. Optional jobId scopes the cancellation; completed local files are preserved.",
         timeout_secs: 20,
-        schema: empty,
+        schema: cancel_job_schema,
     },
     ToolDef {
         name: "push_to_studio",

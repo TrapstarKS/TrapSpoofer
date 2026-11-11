@@ -1,5 +1,6 @@
 pub mod api;
 mod archive;
+pub mod originals;
 pub mod resolution;
 pub mod types;
 pub mod validation;
@@ -248,6 +249,75 @@ pub async fn download_asset_with_deferred_places(
     enable_archive_recovery: bool,
     proxy_url: Option<String>,
 ) -> crate::error::Result<DownloadResult> {
+    download_asset_internal(
+        app,
+        direct_url,
+        cookie,
+        fallback_cookies,
+        file_path,
+        transfer_id,
+        name,
+        asset_id,
+        asset_type,
+        place_id,
+        deferred_place_ids,
+        enable_archive_recovery,
+        proxy_url,
+        false,
+    )
+    .await
+}
+
+pub async fn download_original_asset(
+    app: AppHandle,
+    direct_url: Option<String>,
+    cookie: String,
+    fallback_cookies: Option<Vec<String>>,
+    file_path: String,
+    transfer_id: String,
+    name: String,
+    asset_id: String,
+    asset_type: Option<String>,
+    place_id: Option<String>,
+    deferred_place_ids: Option<DeferredPlaceIds>,
+    enable_archive_recovery: bool,
+    proxy_url: Option<String>,
+) -> crate::error::Result<DownloadResult> {
+    download_asset_internal(
+        app,
+        direct_url,
+        cookie,
+        fallback_cookies,
+        file_path,
+        transfer_id,
+        name,
+        asset_id,
+        asset_type,
+        place_id,
+        deferred_place_ids,
+        enable_archive_recovery,
+        proxy_url,
+        true,
+    )
+    .await
+}
+
+async fn download_asset_internal(
+    app: AppHandle,
+    direct_url: Option<String>,
+    cookie: String,
+    fallback_cookies: Option<Vec<String>>,
+    file_path: String,
+    transfer_id: String,
+    name: String,
+    asset_id: String,
+    asset_type: Option<String>,
+    place_id: Option<String>,
+    deferred_place_ids: Option<DeferredPlaceIds>,
+    enable_archive_recovery: bool,
+    proxy_url: Option<String>,
+    original_only: bool,
+) -> crate::error::Result<DownloadResult> {
     let mut deferred_place_ids = deferred_place_ids;
     if !is_valid_numeric_id(&asset_id) {
         return Err("Invalid Roblox asset ID: IDs must contain only numeric digits.".into());
@@ -393,7 +463,7 @@ pub async fn download_asset_with_deferred_places(
             )
             .await;
 
-            let mut resume_offset = if is_first_url {
+            let mut resume_offset = if is_first_url && !original_only {
                 if let Ok(meta) = tokio::fs::metadata(&file_path).await {
                     meta.len()
                 } else {
@@ -405,7 +475,7 @@ pub async fn download_asset_with_deferred_places(
             is_first_url = false;
 
             for attempt in 0..3u64 {
-                if attempt > 0 {
+                if attempt > 0 && !original_only {
                     if let Ok(meta) = tokio::fs::metadata(&file_path).await {
                         resume_offset = meta.len();
                     }
@@ -451,7 +521,7 @@ pub async fn download_asset_with_deferred_places(
                 attempts.record_http_status(status);
 
                 if status.is_success() {
-                    match write_download_response(
+                    match api::write_download_response_internal(
                         &app,
                         download_resp,
                         file_path.clone(),
@@ -460,6 +530,7 @@ pub async fn download_asset_with_deferred_places(
                         asset_id.clone(),
                         asset_type.clone(),
                         resume_offset,
+                        original_only,
                     )
                     .await
                     {
@@ -548,7 +619,7 @@ pub async fn download_asset_with_deferred_places(
                 last_error = format!("Download failed: {status_reason}");
                 crate::commands::spoofer::remote_cache::invalidate_context(&asset_id);
 
-                if should_attempt_claim(status) && !attempted_claim {
+                if should_attempt_claim(status, original_only) && !attempted_claim {
                     attempted_claim = true;
                     if let Ok(true) =
                         auto_claim_free_asset(&app, &client, &asset_id, &cookie_header).await
@@ -783,10 +854,14 @@ pub async fn download_asset_with_deferred_places(
     })
 }
 
-fn should_attempt_claim(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::CONFLICT
-        || status == reqwest::StatusCode::FORBIDDEN
-        || status == reqwest::StatusCode::NOT_FOUND
+const fn should_attempt_claim(status: reqwest::StatusCode, original_only: bool) -> bool {
+    !original_only
+        && matches!(
+            status,
+            reqwest::StatusCode::CONFLICT
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::NOT_FOUND
+        )
 }
 
 fn is_retryable_download_status(status: reqwest::StatusCode) -> bool {
@@ -914,6 +989,15 @@ impl DownloadAttempts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_downloads_never_claim_assets() {
+        for status in [200, 401, 403, 404, 409, 429, 500] {
+            let status = reqwest::StatusCode::from_u16(status).expect("status");
+            assert!(!should_attempt_claim(status, true));
+        }
+        assert!(should_attempt_claim(reqwest::StatusCode::FORBIDDEN, false));
+    }
 
     #[test]
     fn archive_candidates_append_only_fresh_hints_after_existing_queue() {

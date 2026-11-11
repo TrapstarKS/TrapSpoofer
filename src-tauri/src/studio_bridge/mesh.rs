@@ -94,7 +94,8 @@ pub fn queue_mesh_apply(
     if !data.supports_mesh_apply {
         return Err("Update the Studio plugin before applying a mesh.".into());
     }
-    if data.pending_mesh_apply.is_some()
+    if data.active_scene_export_id.is_some()
+        || data.pending_mesh_apply.is_some()
         || data.pending_patch_id.is_some()
         || data.active_scan_id.is_some()
         || data.requested_scan_id.is_some()

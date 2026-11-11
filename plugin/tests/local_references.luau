@@ -322,6 +322,6 @@ end
 assert(api.contains(original), "local assets must survive property scanning")
 assert(
 	api.pollUrl()
-		== "/poll?place_id=123&place_name=Test%20Place&creator_type=Group&creator_id=456&mesh_apply=true"
+		== "/poll?place_id=123&place_name=Test%20Place&creator_type=Group&creator_id=456&mesh_apply=true&scene_export=true"
 )
 print("PASS local property, Content, script, mesh, stale scan and owner polling checks")

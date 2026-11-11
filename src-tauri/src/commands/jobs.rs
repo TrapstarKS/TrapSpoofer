@@ -85,6 +85,7 @@ async fn persist_job_at_path(path: &PathBuf, job: Value) -> crate::error::Result
     sanitize_job(&mut sanitized_job);
     apply_job_moderation(&mut sanitized_job, &known_moderation);
     if let Some(entries) = jobs.as_array_mut() {
+        entries.retain(|entry| entry.get("id") != sanitized_job.get("id"));
         entries.insert(0, sanitized_job);
         entries.truncate(250);
     }
