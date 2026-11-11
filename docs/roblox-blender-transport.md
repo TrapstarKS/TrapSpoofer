@@ -1,10 +1,10 @@
-# Transporte Roblox → Blender — contrato 3.5.0
+# Transporte Roblox → Blender — contrato 3.5.1
 
 O TrapSpoofer fornece dois recursos MCP para preparar arquivos locais: `download_assets` baixa os bytes originais de assets e `export_scene_bundle` captura a descrição visual de uma cena com os assets referenciados. O resultado é um diretório com JSON e arquivos originais. Esta versão não inclui importador para Blender, arquivo `.blend`, conversão para FBX/GLB ou reconstrução automática de materiais.
 
 ## Preparação
 
-1. Atualize o aplicativo e o plugin distribuído com a versão 3.5.0. Reabra o Studio para carregar o plugin atualizado, em modo **Edit**.
+1. Atualize o aplicativo e o plugin distribuído com a versão 3.5.1. Reabra o Studio para carregar o plugin atualizado, em modo **Edit**.
 2. Use `get_status` e escolha o `sessionId` da janela correta. Os dois comandos abaixo exigem esse campo; não usam implicitamente a janela selecionada na interface.
 3. Tenha um perfil Roblox autenticado no aplicativo. A sessão do Studio identifica o contexto de leitura; a autenticação do download usa o perfil do aplicativo. Um asset inacessível continua inacessível.
 4. Escolha um `outputDir` absoluto, gravável e sem segmentos `..`. Exemplos: `/Users/me/Exports/cena-01` ou `C:\\Exports\\cena-01` em JSON.
@@ -221,6 +221,8 @@ Exemplo reduzido de um manifesto final:
 
 O exemplo omite propriedades e o recibo do mesh para encurtar. Em um bundle real completo, `assets` contém os resultados dos downloads necessários. Campos opcionais podem estar ausentes, principalmente em capturas interrompidas; não presuma que todo registro tem geometria, pai, pivot ou transform. Coleções vazias produzidas pelo plugin podem aparecer como arrays vazios; trate-as como vazias mesmo quando representam um mapa de propriedades/atributos.
 
+`MaterialService.properties.BaseMaterialOverrides` preserva cada override global por nome do material, incluindo `variantName` e `variantRef` com o ID da instância `MaterialVariant`.
+
 ### Transformações e valores
 
 `worldCFrame` e `pivot` são arrays de 12 números na ordem de `CFrame:GetComponents()`:
@@ -292,4 +294,4 @@ O histórico local guarda os jobs concluídos e permite `get_job` por UUID, incl
 
 A cobertura automatizada inclui validação dos argumentos MCP, sessão explícita, deduplicação de IDs, impedimento de publicação/autoaquisição no download, detecção de arquivos corrompidos, preservação dos bytes de meshes, SHA-256/cache/substituição, identidade de instâncias duplicadas, ordem de páginas, isolamento de sessão e finalização de manifestos parciais.
 
-A execução focal do backend de download passou com 44 testes. A suíte completa e os downloads/capturas reais estão registrados em [Validação 3.5.0](validation-3.5.0.md). O schema JSON publicado pelos tools está em [mcp-transport-tools.json](mcp-transport-tools.json).
+A execução focal do backend de download passou com 44 testes. A suíte completa e os downloads/capturas reais estão registrados em [Validação 3.5.1](validation-3.5.1.md). O schema JSON publicado pelos tools está em [mcp-transport-tools.json](mcp-transport-tools.json).

@@ -418,6 +418,37 @@ local function captureSceneRecord(instance: Instance, ids: { [Instance]: string 
 		return CollectionService:GetTags(instance)
 	end)
 	record.tags = if tagsOk then tags else {}
+	if instance:IsA("MaterialService") then
+		local overrides = {}
+		local enumOk, materials = pcall(function()
+			return Enum.Material:GetEnumItems()
+		end)
+		if enumOk then
+			for _, material in ipairs(materials) do
+				local overrideOk, variantName = pcall(function()
+					return (instance :: any):GetBaseMaterialOverride(material)
+				end)
+				local property = "BaseMaterialOverrides." .. material.Name
+				if overrideOk and type(variantName) == "string" and variantName ~= "" then
+					local override = { variantName = variantName }
+					local variantOk, variant = pcall(function()
+						return (instance :: any):GetMaterialVariant(material, variantName)
+					end)
+					if variantOk and typeof(variant) == "Instance" then
+						override.variantRef = serializeSceneValue(variant, ids)
+					else
+						table.insert(record.unreadableProperties, property .. ".variantRef")
+					end
+					overrides[material.Name] = override
+				elseif not overrideOk then
+					table.insert(record.unavailableOptionalProperties, property)
+				end
+			end
+		else
+			table.insert(record.unavailableOptionalProperties, "BaseMaterialOverrides")
+		end
+		record.properties.BaseMaterialOverrides = overrides
+	end
 	if instance:IsA("PVInstance") then
 		local pivotOk, pivot = pcall(function()
 			return instance:GetPivot()

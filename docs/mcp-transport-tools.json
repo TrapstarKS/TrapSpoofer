@@ -1,5 +1,5 @@
 {
-  "version": "3.5.0",
+  "version": "3.5.1",
   "tools": [
     {
       "description": "Download original authenticated Roblox asset bytes without uploads, acquisitions, permission grants or Studio changes. Requires explicit sessionId. Returns jobId immediately; get_job reports downloaded/error per asset, actual type/format, absolutePath, byteLength, sha256 and cacheHit. Cancelling preserves completed files.",

@@ -146,10 +146,24 @@ object("Sky", "Sky", lighting, {
 	SunAngularSize = 12,
 	CelestialBodiesShown = true,
 })
-object("MaterialVariant", "Material", materials, {
+local customPlastic = object("MaterialVariant", "CustomPlastic", materials, {
 	ColorMapContent = { kind = "Content", Uri = "rbxassetid://90005" },
 	StudsPerTile = 4,
 })
+local materialSetCalls = 0
+values[materials].data.GetBaseMaterialOverride = function(_self: any, material: any): string
+	if material.Name == "Unsupported" then
+		error("Unsupported base material")
+	end
+	return if material.Name == "Plastic" then "CustomPlastic" else ""
+end
+values[materials].data.GetMaterialVariant = function(_self: any, material: any, name: string): any
+	assert(material.Name == "Plastic" and name == "CustomPlastic")
+	return customPlastic
+end
+values[materials].data.SetBaseMaterialOverride = function(): ()
+	materialSetCalls += 1
+end
 local terrain = object("Terrain", "Terrain", workspace)
 local union = object("UnionOperation", "Union", workspace)
 
@@ -166,6 +180,13 @@ local api = luau.load(source, {
 		workspace = workspace,
 		BASE_URL = "http://local-test",
 		STUDIO_SESSION_ID = "test-session",
+		Enum = {
+			Material = {
+				GetEnumItems = function(): any
+					return { { Name = "Plastic" }, { Name = "Metal" }, { Name = "Unsupported" } }
+				end,
+			},
+		},
 		typeof = function(value: any): string
 			if values[value] then
 				return "Instance"
@@ -256,6 +277,28 @@ assert(records.SurfaceAppearance.properties.NormalMapContent.assetId == "90002")
 assert(records.Sky.properties.SunAngularSize == 12 and records.Sky.properties.CelestialBodiesShown)
 assert(records.Sky.assetReferences[1].assetId == "90004")
 assert(records.MaterialVariant.properties.StudsPerTile == 4)
+local override = records.MaterialService.properties.BaseMaterialOverrides.Plastic
+assert(override.variantName == "CustomPlastic")
+assert(override.variantRef.id == records.MaterialVariant.id and not override.variantRef.external)
+assert(#records.MaterialService.unreadableProperties == 0)
+assert(
+	table.find(
+		records.MaterialService.unavailableOptionalProperties,
+		"BaseMaterialOverrides.Unsupported"
+	)
+)
+assert(materialSetCalls == 0)
+local materialLookup = values[materials].data.GetMaterialVariant
+values[materials].data.GetMaterialVariant = function(): any
+	return nil
+end
+assert(
+	table.find(
+		api.record(materials, { [materials] = "materials" }, {}).unreadableProperties,
+		"BaseMaterialOverrides.Plastic.variantRef"
+	)
+)
+values[materials].data.GetMaterialVariant = materialLookup
 assert(records.Script == nil and sourceReads == 0 and writes == 0)
 assert(state.metadata.consistent)
 for _, connection in ipairs(listeners) do
