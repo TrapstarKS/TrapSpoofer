@@ -1,3 +1,4 @@
+use super::animation::{self, AnimationInfo};
 use super::state::{begin_spoofer_job, finish_spoofer_job, wait_if_paused};
 use super::types::SpooferActionRequest;
 use crate::commands::spoofer::mesh::{prepare_upload, MeshBounds};
@@ -54,6 +55,7 @@ pub struct PublishFileInspection {
     pub bounds: Option<MeshBounds>,
     pub source_bounds: Option<MeshBounds>,
     pub axis_conversion: Option<String>,
+    pub animation: Option<AnimationInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -116,16 +118,20 @@ fn kind_from_path(path: &Path, requested: Option<&str>) -> Result<&'static str, 
         "png" | "jpg" | "jpeg" | "bmp" | "tga" => "Image",
         "ogg" | "mp3" | "wav" | "flac" => "Audio",
         "fbx" | "obj" | "gltf" | "glb" | "mesh" => "Mesh",
-        _ => return Err("Unsupported file extension. Choose an image, audio, FBX, OBJ, glTF, GLB, or Roblox .mesh file".into()),
+        "rbxm" | "rbxmx" => "Animation",
+        _ => return Err("Unsupported file extension. Choose an image, audio, FBX, OBJ, glTF, GLB, Roblox .mesh, or animation .rbxm/.rbxmx file".into()),
     };
     if let Some(requested) = requested.filter(|value| !value.is_empty()) {
-        if !(requested.eq_ignore_ascii_case(kind)
-            || kind == "Mesh" && requested.eq_ignore_ascii_case("Model"))
-        {
+        if !type_matches(kind, requested) {
             return Err(format!("The requested type does not match this {kind} file"));
         }
     }
     Ok(kind)
+}
+
+fn type_matches(kind: &str, requested: &str) -> bool {
+    requested.eq_ignore_ascii_case(kind)
+        || kind == "Mesh" && requested.eq_ignore_ascii_case("Model")
 }
 
 fn account_id(account: Option<&AnyValue>) -> Option<String> {
@@ -217,6 +223,12 @@ fn validate_payload(path: &Path, bytes: &[u8], kind: &str) -> Result<(), String>
             crate::commands::spoofer::mesh::convert_to_glb(bytes, &ext)?;
             true
         }
+        "rbxm" | "rbxmx" => {
+            animation::prepare(bytes).map_err(|error| {
+                format!("The .{ext} file is not a publishable animation: {error}")
+            })?;
+            true
+        }
         _ => false,
     };
     if !valid {
@@ -260,6 +272,7 @@ pub async fn inspect_publish_files(
             bounds: None,
             source_bounds: None,
             axis_conversion: None,
+            animation: None,
         };
         match read_local(&file).await {
             Ok((path, bytes, kind)) => {
@@ -290,6 +303,15 @@ pub async fn inspect_publish_files(
                     Err(error) => inspection.error = Some(error),
                 }
                 let ext = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
+                if kind == "Animation" {
+                    match animation::prepare(&bytes) {
+                        Ok(clip) => {
+                            inspection.animation = Some(clip.info);
+                            inspection.warnings.extend(clip.warnings);
+                        }
+                        Err(error) => inspection.error = Some(error),
+                    }
+                }
                 if kind == "Mesh" {
                     match prepare_upload(&bytes, ext, normalize_center.unwrap_or(false)) {
                         Ok(mesh) => {
@@ -320,7 +342,16 @@ pub async fn list_publish_folder(
     directory: String,
     recursive: bool,
     glob: Option<String>,
+    asset_type: Option<String>,
 ) -> crate::error::Result<Vec<PublishFile>> {
+    let requested = asset_type.as_deref().filter(|value| !value.is_empty());
+    if requested.is_some_and(|requested| {
+        !["Image", "Audio", "Mesh", "Model", "Animation"]
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(requested))
+    }) {
+        return Err("assetType must be Image, Audio, Mesh or Animation".into());
+    }
     let root = tokio::fs::canonicalize(directory)
         .await
         .map_err(|_| "Publish directory could not be found")?;
@@ -350,13 +381,22 @@ pub async fn list_publish_folder(
                 continue;
             }
             let path = entry.path();
-            if kind_from_path(&path, None).is_err() {
+            let Ok(kind) = kind_from_path(&path, None) else {
+                continue;
+            };
+            if requested.is_some_and(|requested| !type_matches(kind, requested)) {
                 continue;
             }
             if pattern.as_ref().is_some_and(|pattern| {
                 !pattern.matches_path(path.strip_prefix(&root).unwrap_or(&path))
                     && !pattern.matches(&entry.file_name().to_string_lossy())
             }) {
+                continue;
+            }
+            // Without an explicit type, .rbxm/.rbxmx files join the job only
+            // when they really contain an animation clip, so folders of other
+            // Roblox models keep their previous publish behavior.
+            if kind == "Animation" && requested.is_none() && !folder_clip(&path).await {
                 continue;
             }
             files.push(PublishFile {
@@ -372,6 +412,14 @@ pub async fn list_publish_folder(
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+async fn folder_clip(path: &Path) -> bool {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.len() > 0 && metadata.len() <= MAX_UPLOAD_BYTES => {}
+        _ => return false,
+    }
+    tokio::fs::read(path).await.is_ok_and(|bytes| animation::is_animation_clip(&bytes))
 }
 
 async fn bundle_gltf(source: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -797,7 +845,8 @@ async fn run_publish_job(
         let mut result = match outcome {
             Ok(value) => value,
             Err(error) => {
-                json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||Path::new(&file.path).file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind_from_path(Path::new(&file.path),file.asset_type.as_deref()).unwrap_or("unknown"),"success":false,"stage":"publish","errorReason":sanitize_response(&error,Some(cookie),Some(api_key)),"permission":{"status":"not_requested"}})
+                let kind = kind_from_path(Path::new(&file.path), file.asset_type.as_deref()).ok();
+                json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||Path::new(&file.path).file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.unwrap_or("unknown"),"assetType":kind,"success":false,"stage":"publish","errorReason":sanitize_response(&error,Some(cookie),Some(api_key)),"permission":{"status":"not_requested"}})
             }
         };
         if result["success"] == true {
@@ -827,7 +876,8 @@ async fn run_publish_job(
     }
     if cancelled {
         for file in files.iter().skip(results.len().min(files.len())) {
-            results.push(json!({"id":file.path,"path":file.path,"type":kind_from_path(Path::new(&file.path),None).unwrap_or("unknown"),"success":false,"cancelled":true,"errorReason":"Job cancelled before processing this file"}));
+            let kind = kind_from_path(Path::new(&file.path), None).ok();
+            results.push(json!({"id":file.path,"path":file.path,"type":kind.unwrap_or("unknown"),"assetType":kind,"success":false,"cancelled":true,"errorReason":"Job cancelled before processing this file"}));
         }
         let processed_permissions =
             results.iter().filter(|result| result["type"] == "permission").count();
@@ -904,13 +954,13 @@ async fn publish_one(
     let hash = hex::encode(Sha256::digest(&bytes));
     let normalize_center = data.normalize_center.unwrap_or(false) && kind == "Mesh";
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
-    let mut mesh_warnings = Vec::new();
+    let mut warnings = Vec::new();
     let mesh = if kind == "Mesh" {
         match prepare_upload(&bytes, extension, normalize_center) {
             Ok(mesh) => Some(mesh),
             Err(error) if normalize_center => return Err(error),
             Err(error) => {
-                mesh_warnings.push(format!("Local mesh bounds unavailable: {error}"));
+                warnings.push(format!("Local mesh bounds unavailable: {error}"));
                 None
             }
         }
@@ -921,7 +971,12 @@ async fn publish_one(
     let source_bounds = mesh.as_ref().map(|mesh| mesh.source_bounds);
     let mut axis_conversion = mesh.as_ref().map(|mesh| mesh.axis_conversion.clone());
     if let Some(mesh) = &mesh {
-        mesh_warnings.extend(mesh.warnings.clone());
+        warnings.extend(mesh.warnings.clone());
+    }
+    let clip = if kind == "Animation" { Some(animation::prepare(&bytes)?) } else { None };
+    let animation_info = clip.as_ref().map(|clip| clip.info.clone());
+    if let Some(clip) = &clip {
+        warnings.extend(clip.warnings.clone());
     }
     let key = cache_key(&hash, user_id, data.group_id.as_deref(), kind, normalize_center);
     let previous = cache_read(cache_path, &key)?;
@@ -953,6 +1008,8 @@ async fn publish_one(
             }
             let staged = if let Some(mesh) = mesh {
                 stage_file(&path.with_extension(mesh.extension), mesh.bytes, staging).await?
+            } else if let Some(clip) = clip {
+                stage_file(&path.with_extension("rbxm"), clip.bytes, staging).await?
             } else {
                 stage_file(&path, bytes, staging).await?
             };
@@ -1098,7 +1155,7 @@ async fn publish_one(
         })
     });
     Ok(
-        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"moderationText":moderation_text,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":mesh_warnings,"meshMetadataError":mesh_metadata_error}),
+        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetType":kind,"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"moderationText":moderation_text,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":warnings,"meshMetadataError":mesh_metadata_error,"animation":animation_info}),
     )
 }
 
@@ -1186,5 +1243,79 @@ mod tests {
         assert_eq!(kind_from_path(Path::new("A.PNG"), Some("image")).expect("type"), "Image");
         assert!(kind_from_path(Path::new("a.mp3"), Some("mesh")).is_err());
         assert!(kind_from_path(Path::new("a.exe"), None).is_err());
+        assert_eq!(
+            kind_from_path(Path::new("Idle.RBXM"), Some("Animation")).expect("type"),
+            "Animation"
+        );
+        assert_eq!(kind_from_path(Path::new("Idle.rbxmx"), None).expect("type"), "Animation");
+        assert!(kind_from_path(Path::new("Idle.rbxm"), Some("Mesh")).is_err());
+        assert!(kind_from_path(Path::new("a.png"), Some("Animation")).is_err());
+    }
+    #[test]
+    fn animation_cache_entries_are_separate_from_other_types() {
+        assert_ne!(
+            cache_key("hash", Some("1"), Some("764544807"), "Animation", false),
+            cache_key("hash", Some("1"), Some("764544807"), "Mesh", false)
+        );
+        assert_eq!(
+            cache_key("hash", Some("1"), None, "Animation", true),
+            cache_key("hash", Some("1"), None, "Animation", false),
+            "mesh normalization cannot invalidate animation cache entries"
+        );
+    }
+    #[tokio::test]
+    async fn folders_detect_clips_and_filter_by_requested_type() {
+        use rbx_dom_weak::types::Enum;
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let directory = std::env::temp_dir().join(format!("trap-anim-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.expect("directory");
+        let encode = |builder: InstanceBuilder| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            dom.insert(dom.root_ref(), builder);
+            let mut bytes = Vec::new();
+            rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).expect("binary");
+            bytes
+        };
+        let clip = encode(
+            InstanceBuilder::new("KeyframeSequence")
+                .with_property("Loop", true)
+                .with_property("Priority", Enum::from_u32(0))
+                .with_child(InstanceBuilder::new("Keyframe").with_property("Time", 0.0f32)),
+        );
+        tokio::fs::write(directory.join("Goku_Idle_R15.rbxm"), &clip).await.expect("clip");
+        tokio::fs::write(directory.join("Rig.rbxm"), encode(InstanceBuilder::new("Model")))
+            .await
+            .expect("model");
+        tokio::fs::write(directory.join("icon.png"), b"\x89PNG\r\n\x1a\n").await.expect("image");
+        let names = |files: Vec<PublishFile>| {
+            files
+                .into_iter()
+                .map(|file| {
+                    Path::new(&file.path)
+                        .file_name()
+                        .expect("file name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let root = directory.to_string_lossy().into_owned();
+        let all = list_publish_folder(root.clone(), false, None, None).await.expect("all");
+        assert_eq!(names(all), ["Goku_Idle_R15.rbxm", "icon.png"]);
+        let animations = list_publish_folder(root.clone(), false, None, Some("Animation".into()))
+            .await
+            .expect("animations");
+        assert_eq!(names(animations), ["Goku_Idle_R15.rbxm", "Rig.rbxm"]);
+        let globbed = list_publish_folder(
+            root.clone(),
+            false,
+            Some("*_Idle_R15.rbxm".into()),
+            Some("animation".into()),
+        )
+        .await
+        .expect("glob");
+        assert_eq!(names(globbed), ["Goku_Idle_R15.rbxm"]);
+        assert!(list_publish_folder(root, false, None, Some("Video".into())).await.is_err());
+        let _ = tokio::fs::remove_dir_all(directory).await;
     }
 }

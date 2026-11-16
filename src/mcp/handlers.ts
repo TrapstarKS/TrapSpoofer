@@ -257,7 +257,9 @@ function selectStudioSession(sessionId: unknown) {
     throw new Error('Studio session is not connected');
 }
 
+const publishTypeSchema = z.enum(['Image', 'Audio', 'Mesh', 'Animation']);
 const publishOptionsSchema = z.object({
+  assetType: publishTypeSchema.optional(),
   profile: z.string().min(1).optional(),
   groupId: idSchema.nullable().optional(),
   grantPermissions: grantPermissionsSchema.optional(),
@@ -274,7 +276,7 @@ const publishSchema = publishOptionsSchema
         z
           .object({
             path: z.string().min(1),
-            type: z.enum(['Image', 'Audio', 'Mesh']).optional(),
+            type: publishTypeSchema.optional(),
             name: z.string().min(1).max(100).optional(),
             description: z.string().max(1000).optional(),
           })
@@ -294,7 +296,14 @@ function safeDestination(options: { profile?: string; groupId?: string | null } 
   };
 }
 
-async function publishAssets(input: z.infer<typeof publishSchema>) {
+async function publishAssets(request: z.infer<typeof publishSchema>) {
+  const { assetType, ...input } = {
+    ...request,
+    // A per-file type wins; otherwise the call-wide assetType must match each file.
+    files: request.files.map((file) =>
+      file.type || !request.assetType ? file : { ...file, type: request.assetType },
+    ),
+  };
   const destination = safeDestination(input);
   const files = await invoke<Array<Record<string, unknown>>>('inspect_publish_files', {
     files: input.files,
@@ -306,6 +315,9 @@ async function publishAssets(input: z.infer<typeof publishSchema>) {
     return {
       dry_run: true,
       count: files.length,
+      ...(assetType ? { assetType } : {}),
+      byType: publishTypeCounts(files),
+      errors: files.filter((file) => file.error).length,
       files,
       destination,
       grantPermissions: input.grantPermissions ?? configuredPermissions(),
@@ -343,8 +355,17 @@ async function publishAssets(input: z.infer<typeof publishSchema>) {
     started: true,
     ...(await spoofer.runAssetAction({ ...input, studioPathMap })),
     destination,
-    next: 'Call get_job with jobId and waitSeconds for moderation, meshId/imageId, permission results and pathMappings.',
+    next: 'Call get_job with jobId and waitSeconds for moderation, assetId/meshId/imageId, permission results and pathMappings.',
   };
+}
+
+function publishTypeCounts(files: Array<Record<string, unknown>>) {
+  const counts: Record<string, number> = {};
+  for (const file of files) {
+    const type = typeof file.type === 'string' && file.type ? file.type : 'unsupported';
+    counts[type] = (counts[type] ?? 0) + 1;
+  }
+  return counts;
 }
 
 export const handlers: Record<string, ToolHandler> = {
@@ -606,8 +627,10 @@ export const handlers: Record<string, ToolHandler> = {
       directory: input.dir,
       recursive: input.recursive,
       glob: input.glob ?? null,
+      assetType: input.assetType ?? null,
     });
-    return publishAssets({ ...input, files: files ?? [] });
+    const { dir: _dir, recursive: _recursive, glob: _glob, ...options } = input;
+    return publishAssets({ ...options, files: files ?? [] });
   },
 
   async grant_permissions(args) {

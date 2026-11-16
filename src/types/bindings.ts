@@ -91,9 +91,14 @@ export const commands = {
     typedError<PublishFileInspection[], AppError>(
       __TAURI_INVOKE('inspect_publish_files', { files, profileId, groupId, normalizeCenter }),
     ),
-  listPublishFolder: (directory: string, recursive: boolean, glob: string | null) =>
+  listPublishFolder: (
+    directory: string,
+    recursive: boolean,
+    glob: string | null,
+    assetType: string | null,
+  ) =>
     typedError<PublishFile[], AppError>(
-      __TAURI_INVOKE('list_publish_folder', { directory, recursive, glob }),
+      __TAURI_INVOKE('list_publish_folder', { directory, recursive, glob, assetType }),
     ),
   getAssetPermissions: (assetIds: string[], cookie: string | null, apiKey: string | null) =>
     typedError<AssetPermissionsResult[], AppError>(
@@ -384,6 +389,18 @@ export const commands = {
 };
 
 /* Types */
+export type AnimationInfo = {
+  className: string;
+  clipName: string;
+  loop: boolean | null;
+  priority: string | null;
+  keyframes: number | null;
+  curves: number | null;
+  durationSeconds: number | null;
+  sourceFormat: string;
+  convertedToBinary: boolean;
+};
+
 export type ApiKeyOwnerDetectResult = {
   ok: boolean;
   ownerUserId: string | null;
@@ -557,6 +574,7 @@ export type PublishFileInspection = {
   bounds: MeshBounds | null;
   sourceBounds: MeshBounds | null;
   axisConversion: string | null;
+  animation: AnimationInfo | null;
 };
 
 export type RbxInstance = {

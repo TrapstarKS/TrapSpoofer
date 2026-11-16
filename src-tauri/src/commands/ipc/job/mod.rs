@@ -1,4 +1,5 @@
 #![allow(clippy::needless_pass_by_value)]
+mod animation;
 mod download;
 pub mod processor;
 pub mod publish;

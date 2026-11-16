@@ -120,7 +120,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -142,6 +142,7 @@ dependencies = [
  "rayon",
  "rbx_binary",
  "rbx_dom_weak",
+ "rbx_reflection_database",
  "rbx_xml",
  "regex",
  "reqwest 0.12.28",

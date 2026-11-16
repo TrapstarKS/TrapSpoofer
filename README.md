@@ -227,9 +227,25 @@ Use `get_status` to compare the active upload destination with each connected St
 }
 ```
 
-Types are inferred from extensions: PNG/JPG/BMP/TGA, OGG/MP3/WAV/FLAC, FBX/OBJ/glTF/GLB and Roblox `.mesh` v2–7. Roblox mesh and OBJ files are converted to static GLB geometry; materials, rigging and facial animation are not preserved by this conversion. Mesh uploads create a **Model**: `assetId` identifies the model, while `meshId` identifies the MeshPart geometry used by the game. A model containing several different MeshParts reports an ambiguity instead of selecting one silently. Local files are limited to 20 MiB; a folder job accepts up to 1,000 supported files.
+Types are inferred from extensions: PNG/JPG/BMP/TGA, OGG/MP3/WAV/FLAC, FBX/OBJ/glTF/GLB, Roblox `.mesh` v2–7 and animation `.rbxm`/`.rbxmx`. A top-level `assetType` (`Image`, `Audio`, `Mesh` or `Animation`) applies to every file without its own `type`; a mismatched file fails individually instead of being uploaded as another type. Roblox mesh and OBJ files are converted to static GLB geometry; materials, rigging and facial animation are not preserved by this conversion. Mesh uploads create a **Model**: `assetId` identifies the model, while `meshId` identifies the MeshPart geometry used by the game. A model containing several different MeshParts reports an ambiguity instead of selecting one silently. Local files are limited to 20 MiB; a folder job accepts up to 1,000 supported files.
 
-`publish_folder` accepts the same options with `dir`, `recursive` (default `false`) and optional relative `glob` (for example `**/*.png`) in place of `files`. Symlinks are skipped. glTF's local buffers and images are bundled with path traversal checks.
+`publish_folder` accepts the same options with `dir`, `recursive` (default `false`) and optional relative `glob` (for example `**/*.png`) in place of `files`. With `assetType`, only files of that type are listed. Symlinks are skipped. glTF's local buffers and images are bundled with path traversal checks.
+
+Animations are published from local clip files, without Studio placement or `studioPathMap`:
+
+```json
+{
+  "dir": "/absolute/build/idles",
+  "glob": "*_Idle_R15.rbxm",
+  "assetType": "Animation",
+  "grantPermissions": { "enabled": true, "subjectType": "Group", "ids": ["764544807"] },
+  "dry_run": true
+}
+```
+
+A clip file contains exactly one root `KeyframeSequence` (with at least one `Keyframe`) or `CurveAnimation` (with at least one curve). Binary `.rbxm` files are uploaded byte-for-byte, so `Loop`, `Priority`, keyframes, poses and markers stay as exported. XML `.rbxmx` files are re-encoded as binary and decoded again; the upload stops if Loop, Priority, keyframes or the instance count would change. Files whose root is a Model, Folder or several instances fail with a clear reason. Without `assetType`, `publish_folder` includes `.rbxm`/`.rbxmx` files only when their contents are animation clips, so folders of other Roblox models keep their earlier behavior. The asset name is `name`, otherwise the file name; the creator is the active profile's group unless `groupId` or `profile` says otherwise.
+
+Dry runs and results include `animation: {className, clipName, loop, priority, keyframes, curves, durationSeconds, sourceFormat, convertedToBinary}`, and dry runs add `byType` and `errors` counts. Each published file reports `path`, `assetId`, `assetType: "Animation"`, `moderation` and `permission.status`; `recheck_moderation` and `retry_failed` handle animations like other uploads.
 
 `get_job({"jobId":"<returned UUID>","waitSeconds":30})` reports per-asset `imageId`/`meshId`, `cacheHit`, moderation (`approved`, `pending`, `rejected`), permission (`granted`, `failed` with reason, `not_requested`) and `pathMappings` (`absolute path -> rbxassetid://ID`). Moderation has a bounded wait and may remain pending. Upload receipts and IDs are cached durably by SHA-256 and profile/group; retries resume an accepted operation or reuse its asset rather than uploading a second copy. Files whose permissions failed keep their cached upload for recovery.
 

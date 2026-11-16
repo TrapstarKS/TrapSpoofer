@@ -178,14 +178,17 @@ fn cancel_studio_schema() -> Value {
     json!({"type":"object","properties":{"studioSessionId":{"type":"string"}},"additionalProperties":false})
 }
 
+const PUBLISH_TYPES: [&str; 4] = ["Image", "Audio", "Mesh", "Animation"];
+
 fn publish_schema() -> Value {
     json!({"type":"object","properties":{
         "files":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"object","properties":{
-            "path":{"type":"string","minLength":1,"description":"Absolute local file path. Type inferred from extension: png/jpg/bmp/tga, ogg/mp3/wav/flac, fbx/obj/gltf/glb/mesh."},
-            "type":{"type":"string","enum":["Image","Audio","Mesh"]},
-            "name":{"type":"string","minLength":1,"maxLength":100},
+            "path":{"type":"string","minLength":1,"description":"Absolute local file path. Type inferred from extension: png/jpg/bmp/tga, ogg/mp3/wav/flac, fbx/obj/gltf/glb/mesh, rbxm/rbxmx (one root KeyframeSequence or CurveAnimation)."},
+            "type":{"type":"string","enum":PUBLISH_TYPES,"description":"Optional; must match the file. Overrides top-level assetType."},
+            "name":{"type":"string","minLength":1,"maxLength":100,"description":"Asset name; defaults to the file name."},
             "description":{"type":"string","maxLength":1000}
         },"required":["path"],"additionalProperties":false}},
+        "assetType":{"type":"string","enum":PUBLISH_TYPES,"description":"Expected type for every file without its own type. Animation uploads binary .rbxm clips byte-for-byte (Loop and Priority preserved) and converts .rbxmx to verified binary."},
         "normalizeCenter":{"type":"boolean","description":"Center mesh geometry before upload. Default false; normalized meshes have a separate cache entry."},
         "profile":{"type":"string","description":"Saved profile id or name; defaults to active profile."},
         "groupId":{"type":["string","null"],"description":"Target group; omit for active group, null for personal uploads."},
@@ -208,8 +211,9 @@ fn folder_schema() -> Value {
     properties.insert("recursive".into(), json!({"type":"boolean","default":false}));
     properties.insert(
         "glob".into(),
-        json!({"type":"string","description":"Optional relative-path glob, e.g. **/*.png."}),
+        json!({"type":"string","description":"Optional relative-path glob, e.g. **/*.png or *_Idle_R15.rbxm."}),
     );
+    properties["assetType"]["description"] = json!("Only publish files of this type. Without it, .rbxm/.rbxmx files are included only when they contain an animation clip.");
     schema["required"] = json!(["dir"]);
     schema
 }
@@ -294,8 +298,8 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef { name: "apply_mesh_to_studio", description: "Create or update a MeshPart through AssetService:CreateMeshPartAsync in the selected Edit Studio. Preserves existing identity, CFrame, Size, appearance, collision, shadows and children. Model paths require meshPartName. Save the place afterward.", timeout_secs: 110, schema: apply_mesh_schema },
     ToolDef { name: "get_settings", description: "Read automatic permissions and upload behavior from the same persistent settings used by the UI. Contains no credentials.", timeout_secs: 20, schema: empty },
     ToolDef { name: "update_settings", description: "Patch automatic permissions and upload behavior in the UI's shared settings. Omitted fields stay unchanged. Example: {grantPermissions:{enabled:true,subjectType:Group,ids:[764544807]}} (IDs must be strings).", timeout_secs: 20, schema: settings_schema },
-    ToolDef { name: "publish_assets", description: "Publish local image/audio/mesh files as new assets through the shared job pipeline. Detects types, converts Roblox .mesh v2-7, caches SHA256+profile/group, waits for moderation, returns imageId or model assetId plus actual meshId. dry_run previews without writes. Follow with get_job(jobId).", timeout_secs: 60, schema: publish_schema },
-    ToolDef { name: "publish_folder", description: "Publish supported files from a local folder using the same cache, jobs, permissions and Studio path replacement as publish_assets. Supports recursive traversal and relative glob filtering.", timeout_secs: 60, schema: folder_schema },
+    ToolDef { name: "publish_assets", description: "Publish local image/audio/mesh files and animation clips (.rbxm/.rbxmx with a root KeyframeSequence or CurveAnimation) as new assets through the shared job pipeline. Detects types, converts Roblox .mesh v2-7, keeps animation Loop/Priority, caches SHA256+profile/group, waits for moderation, returns imageId, model assetId plus actual meshId, or animation assetId. dry_run previews without writes. Follow with get_job(jobId).", timeout_secs: 60, schema: publish_schema },
+    ToolDef { name: "publish_folder", description: "Publish supported files from a local folder using the same cache, jobs, permissions and Studio path replacement as publish_assets. Supports recursive traversal, relative glob filtering and assetType filtering (e.g. Animation).", timeout_secs: 60, schema: folder_schema },
     ToolDef { name: "grant_permissions", description: "Grant Use permission on existing assets to Universe, Group or User IDs. Batch runs through the shared job queue; get_job returns per-asset permission status and failure reasons. dry_run performs no grants.", timeout_secs: 60, schema: permission_grant_schema },
     ToolDef { name: "get_permissions", description: "Read existing recipients and Use permissions for each asset. Partial failures are returned per asset. Uses the active profile without exposing credentials.", timeout_secs: 620, schema: permission_assets_schema },
     ToolDef { name: "retry_failed", description: "Retry failed uploads or permission grants from the given historical job. Completed local uploads are recovered from cache rather than uploaded again.", timeout_secs: 60, schema: retry_schema },
@@ -470,6 +474,17 @@ mod tests {
         assert_eq!(history_schema()["properties"]["summary"]["type"], "boolean");
         assert_eq!(publish_schema()["properties"]["normalizeCenter"]["type"], "boolean");
         assert_eq!(folder_schema()["properties"]["normalizeCenter"]["type"], "boolean");
+        for schema in [publish_schema(), folder_schema()] {
+            assert_eq!(schema["properties"]["assetType"]["enum"], json!(PUBLISH_TYPES));
+            assert!(!schema["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!("assetType")));
+        }
+        assert_eq!(
+            publish_schema()["properties"]["files"]["items"]["properties"]["type"]["enum"][3],
+            "Animation"
+        );
         assert_eq!(apply_mesh_schema()["required"], json!(["meshId", "instancePath"]));
         assert_eq!(access_schema()["oneOf"].as_array().expect("exclusive targets").len(), 2);
     }

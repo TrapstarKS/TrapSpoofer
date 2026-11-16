@@ -121,6 +121,69 @@ describe('MCP shared configuration and previews', () => {
     expect(useSpooferStore.getState().isSpoofing).toBe(false);
   });
 
+  it('previews an animation folder with its type filter, counts and destination', async () => {
+    const path = '/idles/Goku_Idle_R15.rbxm';
+    vi.mocked(invoke)
+      .mockResolvedValueOnce([{ path, type: null, name: null, description: null }])
+      .mockResolvedValueOnce([
+        {
+          path,
+          type: 'Animation',
+          cacheHit: false,
+          animation: { className: 'KeyframeSequence', loop: true, priority: 'Idle' },
+        },
+      ]);
+    const preview = await handlers.publish_folder({
+      dir: '/idles',
+      glob: '*_Idle_R15.rbxm',
+      assetType: 'Animation',
+      grantPermissions: { enabled: true, subjectType: 'Group', ids: ['764544807'] },
+      dry_run: true,
+    });
+    expect(preview).toMatchObject({
+      dry_run: true,
+      count: 1,
+      assetType: 'Animation',
+      byType: { Animation: 1 },
+      errors: 0,
+      quotaEstimate: { uploads: 1 },
+      grantPermissions: { subjectType: 'Group', ids: ['764544807'] },
+    });
+    expect(invoke).toHaveBeenNthCalledWith(1, 'list_publish_folder', {
+      directory: '/idles',
+      recursive: false,
+      glob: '*_Idle_R15.rbxm',
+      assetType: 'Animation',
+    });
+    expect(invoke).toHaveBeenNthCalledWith(
+      2,
+      'inspect_publish_files',
+      expect.objectContaining({ files: [expect.objectContaining({ path, type: 'Animation' })] }),
+    );
+    expect(useSpooferStore.getState().isSpoofing).toBe(false);
+  });
+
+  it('publishes named animations through the shared job pipeline', async () => {
+    vi.mocked(invoke).mockResolvedValue([{ path: '/idles/Goku.rbxm', type: 'Animation' }]);
+    const run = vi.spyOn(spoofer, 'runAssetAction').mockResolvedValue({ jobId: 'job', assets: 1 });
+    await handlers.publish_assets({
+      files: [
+        { path: '/idles/Goku.rbxm', name: 'Goku Idle R15' },
+        { path: '/idles/Vegeta.rbxmx', type: 'Animation' },
+      ],
+      assetType: 'Animation',
+    });
+    const options = run.mock.calls[0][0];
+    expect(options.files).toEqual([
+      { path: '/idles/Goku.rbxm', name: 'Goku Idle R15', type: 'Animation' },
+      { path: '/idles/Vegeta.rbxmx', type: 'Animation' },
+    ]);
+    expect(options).not.toHaveProperty('assetType');
+    await expect(
+      handlers.publish_assets({ files: [{ path: '/a.rbxm' }], assetType: 'Video' }),
+    ).rejects.toThrow();
+  });
+
   it('rejects unrecognized or malformed inputs before writes', async () => {
     await expect(handlers.spoof_assets({ dry_run: 'false' })).rejects.toThrow();
     await expect(

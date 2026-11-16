@@ -29,7 +29,7 @@ import { assertAppIsNotUpdating } from './updaterStore';
 
 export interface PublishFile {
   path: string;
-  type?: 'Image' | 'Audio' | 'Mesh';
+  type?: 'Image' | 'Audio' | 'Mesh' | 'Animation';
   name?: string;
   description?: string;
 }

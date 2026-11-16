@@ -1,6 +1,6 @@
 [package]
 name         = "app"
-version      = "3.5.1"
+version      = "3.6.0"
 authors      = ["Trapstar", "IncredibroXP <incredibroxpdev@gmail.com>"]
 description  = "TrapSpoofer - Roblox asset spoofer"
 edition      = "2021"
@@ -54,6 +54,7 @@ aes-gcm                      = "0.10"
 rbx_binary                   = "3.0.0"
 rbx_xml                      = "3.0.0"
 rbx_dom_weak                 = "4.1.0"
+rbx_reflection_database      = "3.0.0"
 tauri-plugin-global-shortcut = "2.3.2"
 
 tauri-plugin-os = "2"
