@@ -7,6 +7,7 @@ import type { SpoofAssetType } from '../../../services/assets';
 import * as spoofer from '../../../services/spoofer';
 import { useSessionStore } from '../../../stores/sessionStore';
 import { useSpooferStore } from '../../../stores/spooferStore';
+import { errorText } from '../../../utils/errorText';
 import { goTo } from '../nav';
 import { useFlowStore } from './flowStore';
 
@@ -96,8 +97,4 @@ export function resetFlow() {
   const flow = useFlowStore.getState();
   flow.setStep(0);
   flow.setTreeView(false);
-}
-
-export function errorText(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
 }

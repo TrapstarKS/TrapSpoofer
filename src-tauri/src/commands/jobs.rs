@@ -1,12 +1,12 @@
 use crate::commands::AnyValue;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
-use super::ipc::{read_json_file, write_json_file};
+use super::ipc::write_json_file;
 
 static JOB_MUTEX: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -29,12 +29,18 @@ fn sanitize_job(job: &mut Value) -> bool {
     dirty
 }
 
-fn sanitize_job_history(jobs: &mut Value) -> bool {
+async fn read_job_history(path: &Path) -> crate::error::Result<Vec<Value>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn sanitize_job_history(jobs: &mut [Value]) -> bool {
     let mut dirty = false;
-    if let Some(entries) = jobs.as_array_mut() {
-        for job in entries {
-            dirty |= sanitize_job(job);
-        }
+    for job in jobs {
+        dirty |= sanitize_job(job);
     }
     dirty
 }
@@ -44,14 +50,11 @@ fn sanitize_job_history(jobs: &mut Value) -> bool {
 pub async fn get_jobs(app: AppHandle) -> crate::error::Result<AnyValue> {
     let _guard = job_mutex().lock().await;
     let path = get_jobs_path(&app)?;
-    let mut jobs = read_json_file(&path).await?;
-    if !jobs.is_array() {
-        jobs = Value::Array(vec![]);
-    }
+    let mut jobs = read_job_history(&path).await?;
     if sanitize_job_history(&mut jobs) {
         write_json_file(&path, &jobs).await?;
     }
-    Ok(AnyValue(jobs))
+    Ok(AnyValue(Value::Array(jobs)))
 }
 
 #[tauri::command]
@@ -59,15 +62,13 @@ pub async fn get_jobs(app: AppHandle) -> crate::error::Result<AnyValue> {
 pub async fn delete_job(app: AppHandle, job_id: String) -> crate::error::Result<bool> {
     let _guard = job_mutex().lock().await;
     let path = get_jobs_path(&app)?;
-    let mut jobs = read_json_file(&path).await?;
-    if let Some(entries) = jobs.as_array_mut() {
-        let before_len = entries.len();
-        entries.retain(|job| job.get("id").and_then(Value::as_str) != Some(job_id.as_str()));
-        if entries.len() == before_len {
-            return Ok(false);
-        }
-        write_json_file(&path, &jobs).await?;
+    let mut jobs = read_job_history(&path).await?;
+    let before_len = jobs.len();
+    jobs.retain(|job| job.get("id").and_then(Value::as_str) != Some(job_id.as_str()));
+    if jobs.len() == before_len {
+        return Ok(false);
     }
+    write_json_file(&path, &jobs).await?;
     Ok(true)
 }
 
@@ -75,20 +76,15 @@ pub(super) async fn persist_job(app: &AppHandle, job: Value) -> crate::error::Re
     persist_job_at_path(&get_jobs_path(app)?, job).await
 }
 
-async fn persist_job_at_path(path: &PathBuf, job: Value) -> crate::error::Result<bool> {
+async fn persist_job_at_path(path: &Path, job: Value) -> crate::error::Result<bool> {
     let known_moderation = job_mutex().lock().await;
-    let mut jobs = read_json_file(path).await?;
-    if !jobs.is_array() {
-        jobs = Value::Array(vec![]);
-    }
+    let mut jobs = read_job_history(path).await?;
     let mut sanitized_job = job;
     sanitize_job(&mut sanitized_job);
     apply_job_moderation(&mut sanitized_job, &known_moderation);
-    if let Some(entries) = jobs.as_array_mut() {
-        entries.retain(|entry| entry.get("id") != sanitized_job.get("id"));
-        entries.insert(0, sanitized_job);
-        entries.truncate(250);
-    }
+    jobs.retain(|entry| entry.get("id") != sanitized_job.get("id"));
+    jobs.insert(0, sanitized_job);
+    jobs.truncate(250);
     write_json_file(path, &jobs).await?;
     Ok(true)
 }
@@ -143,7 +139,7 @@ pub(super) async fn reconcile_asset_moderation(assets: &mut [Value]) {
 }
 
 async fn update_moderation_at_path(
-    path: &PathBuf,
+    path: &Path,
     updates: &HashMap<String, String>,
 ) -> crate::error::Result<()> {
     let mut known_moderation = job_mutex().lock().await;
@@ -152,12 +148,10 @@ async fn update_moderation_at_path(
             known_moderation.insert(id.clone(), moderation.clone());
         }
     }
-    let mut jobs = read_json_file(path).await?;
+    let mut jobs = read_job_history(path).await?;
     let mut dirty = false;
-    if let Some(entries) = jobs.as_array_mut() {
-        for job in entries {
-            dirty |= apply_job_moderation(job, updates);
-        }
+    for job in &mut jobs {
+        dirty |= apply_job_moderation(job, updates);
     }
     if dirty {
         sanitize_job_history(&mut jobs);
@@ -199,6 +193,18 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn unreadable_history_is_preserved_when_a_job_finishes() {
+        let directory = tempfile::tempdir().expect("create test directory");
+        let path = directory.path().join("job-history.json");
+        assert!(read_job_history(&path).await.expect("missing history").is_empty());
+        for original in [b"{\"previous\":42}".as_slice(), b"[{"] {
+            tokio::fs::write(&path, original).await.expect("write history fixture");
+            assert!(persist_job_at_path(&path, json!({"id":"new"})).await.is_err());
+            assert_eq!(tokio::fs::read(&path).await.expect("read original history"), original);
+        }
+    }
+
+    #[tokio::test]
     async fn moderation_updates_preserve_history_and_use_model_ids() {
         let directory =
             std::env::temp_dir().join(format!("trapspoofer-jobs-{}", uuid::Uuid::new_v4()));
@@ -224,11 +230,11 @@ mod tests {
         );
         mesh_result.expect("mesh update");
         image_result.expect("image update");
-        let actual = read_json_file(&path).await.expect("updated history");
+        let actual = read_job_history(&path).await.expect("updated history");
         let mut expected = original;
         expected[0]["assetResults"][0]["moderation"] = json!("approved");
         expected[0]["assetResults"][1]["moderation"] = json!("rejected");
-        assert_eq!(actual, expected);
+        assert_eq!(Value::Array(actual), expected);
         tokio::fs::remove_dir_all(directory).await.expect("cleanup");
     }
 
@@ -249,7 +255,7 @@ mod tests {
         persist_job_at_path(&path, json!({"id":"active","assetResults":[pending]}))
             .await
             .expect("persist completed job");
-        let history = read_json_file(&path).await.expect("history");
+        let history = read_job_history(&path).await.expect("history");
         assert_eq!(history[0]["assetResults"][0]["moderation"], "approved");
         assert_eq!(history[0]["assetResults"][0]["success"], true);
         tokio::fs::remove_dir_all(directory).await.expect("cleanup");

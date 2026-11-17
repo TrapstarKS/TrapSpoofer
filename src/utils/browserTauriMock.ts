@@ -1,4 +1,5 @@
 const MOCK_COMMANDS: Record<string, unknown> = {
+  get_jobs: [],
   get_app_version: 'browser-preview',
   mcp_get_info: {
     enabled: true,

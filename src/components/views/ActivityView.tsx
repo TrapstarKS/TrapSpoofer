@@ -15,7 +15,7 @@ import {
   User2,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 
 import { useLanguage } from '../../contexts/LanguageContext';
 import { cn } from '../../lib/utils';
@@ -24,12 +24,20 @@ import { activateProfile, setUploadGroup } from '../../services/spoofer';
 import { useConfigStore } from '../../stores/configStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useSpooferStore } from '../../stores/spooferStore';
-import { countSpoofJobResults, type SpoofJob, spoofJobResultKind } from '../../utils/jobTypes';
+import { errorText } from '../../utils/errorText';
+import { jobReplacements } from '../../utils/jobProgress';
+import {
+  countSpoofJobResults,
+  type SpoofJob,
+  type SpoofJobAssetResult,
+  spoofJobResultKind,
+} from '../../utils/jobTypes';
 import { logIsm } from '../../utils/robloxProfiles';
 import { goTo } from '../app/nav';
 import { useFlowStore } from '../app/spoof/flowStore';
 import {
   Badge,
+  CopyButton,
   EmptyState,
   formatDuration,
   formatRelative,
@@ -39,6 +47,16 @@ import {
 } from '../app/ui';
 import { VirtualList } from '../app/VirtualList';
 import { Button } from '../ui/button';
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '../ui/dialog';
 
 type JobFilter = 'all' | 'failed';
 
@@ -95,20 +113,92 @@ async function loadJobIntoFlow(job: SpoofJob, onlyFailed: boolean, label: string
   useFlowStore.getState().setStep(2);
 }
 
-function JobCard({
+function DeleteHistoryButton({
+  description,
+  onDelete,
+}: {
+  description: string;
+  onDelete: () => Promise<void>;
+}) {
+  const { t } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState('');
+
+  const confirm = async () => {
+    setDeleting(true);
+    setError('');
+    try {
+      await onDelete();
+    } catch (reason) {
+      setError(errorText(reason));
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!deleting) {
+          setOpen(next);
+          setError('');
+        }
+      }}
+    >
+      <DialogTrigger
+        render={
+          <Button size="sm" variant="ghost" className="ml-auto text-danger hover:text-danger" />
+        }
+      >
+        <Trash2 />
+        {t('history.delete')}
+      </DialogTrigger>
+      <DialogContent showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>{t('history.confirmDelete')}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        {error && (
+          <p role="alert" className="break-words text-sm text-danger">
+            {t('history.deleteFailed')} {error}
+          </p>
+        )}
+        <DialogFooter>
+          <DialogClose render={<Button variant="outline" disabled={deleting} />}>
+            {t('common.cancel')}
+          </DialogClose>
+          <Button variant="destructive" disabled={deleting} onClick={() => void confirm()}>
+            {t('history.delete')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const JobCard = memo(function JobCard({
   job,
+  visibleResults,
   open,
   onToggle,
   onDelete,
 }: {
   job: SpoofJob;
+  visibleResults: SpoofJobAssetResult[];
   open: boolean;
-  onToggle: () => void;
-  onDelete: () => void;
+  onToggle: (id: string) => void;
+  onDelete: (id: string) => Promise<void>;
 }) {
   const { t, lang } = useLanguage();
   const results = job.assetResults ?? [];
   const counts = countSpoofJobResults(results);
+  const pairs = open
+    ? Object.entries(jobReplacements(visibleResults))
+        .filter(([original, replacement]) => original !== replacement)
+        .map(([original, replacement]) => `${original} -> ${replacement}`)
+        .join('\n')
+    : '';
   const locale = lang === 'pt' ? 'pt-BR' : lang;
   const date = new Date(job.startTime);
   const dateText = Number.isFinite(date.getTime())
@@ -135,7 +225,7 @@ function JobCard({
     <Panel className={cn('overflow-hidden transition-colors', open && 'border-border-strong')}>
       <button
         type="button"
-        onClick={onToggle}
+        onClick={() => onToggle(job.id)}
         aria-expanded={open}
         className="flex w-full cursor-pointer items-center gap-4 px-4 py-3.5 text-left outline-none hover:bg-bg-elevated/30 focus-visible:ring-2 focus-visible:ring-ring/40"
       >
@@ -242,21 +332,26 @@ function JobCard({
                 {t('history.viewLog')}
               </Button>
             )}
-            <Button
-              size="sm"
-              variant="ghost"
-              className="ml-auto text-danger hover:text-danger"
-              onClick={onDelete}
-            >
-              <Trash2 />
-              {t('history.delete')}
-            </Button>
+            {pairs && <CopyButton text={pairs} label={t('history.copyPairs')} className="h-8" />}
+            <DeleteHistoryButton
+              description={t('history.deleteDescription')
+                .replace('{name}', name)
+                .replace('{date}', dateText)}
+              onDelete={() => onDelete(job.id)}
+            />
           </div>
 
+          {visibleResults.length !== results.length && (
+            <p className="mb-2 text-xs tabular-nums text-text-muted">
+              {t('history.matchingAssets')
+                .replace('{count}', String(visibleResults.length))
+                .replace('{total}', String(results.length))}
+            </p>
+          )}
           <div className="overflow-hidden rounded-lg border border-border-subtle/70 bg-bg-base/40">
             <VirtualList
-              className={cn('py-1', results.length > 7 ? 'h-[288px]' : '')}
-              items={results}
+              className={cn('py-1', visibleResults.length > 7 ? 'h-[288px]' : '')}
+              items={visibleResults}
               rowHeight={40}
               getKey={(r, i) => `${r.id}-${i}`}
               renderRow={(res) => {
@@ -278,7 +373,9 @@ function JobCard({
                         )}
                       />
                     )}
-                    <span className="w-[120px] shrink-0 font-mono text-text-muted">{res.id}</span>
+                    <span className="w-[120px] max-w-[32%] shrink-0 truncate font-mono text-text-muted">
+                      {res.id}
+                    </span>
                     <span className="min-w-0 flex-1 truncate text-text-primary">
                       {res.name || t('history.unknownAsset')}
                     </span>
@@ -313,12 +410,14 @@ function JobCard({
       )}
     </Panel>
   );
-}
+});
 
 export default function ActivityView() {
   const { t } = useLanguage();
   const [jobs, setJobs] = useState<SpoofJob[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [attempt, setAttempt] = useState(0);
   const [openId, setOpenId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<JobFilter>('all');
@@ -326,56 +425,70 @@ export default function ActivityView() {
 
   useEffect(() => {
     let cancelled = false;
+    setIsLoading(true);
+    setLoadError('');
     invoke<SpoofJob[]>('get_jobs')
       .then((data) => {
         if (cancelled) return;
-        const list = Array.isArray(data) ? [...data] : [];
+        if (!Array.isArray(data)) throw new Error(t('history.invalidData'));
+        const list = [...data];
         list.sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
         setJobs(list);
       })
-      .catch((e) => logIsm('error', `${t('history.loadFailed')} ${String(e)}`, true))
+      .catch((e) => {
+        if (!cancelled) setLoadError(errorText(e));
+      })
       .finally(() => {
         if (!cancelled) setIsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [completion]);
+  }, [completion, attempt, t]);
 
-  const handleDelete = async (jobId: string) => {
-    try {
-      await invoke('delete_job', { jobId });
-      setJobs((prev) => prev.filter((j) => j.id !== jobId));
-    } catch (error) {
-      logIsm('error', `${t('history.deleteFailed')} ${String(error)}`, true);
-    }
-  };
+  const handleDelete = useCallback(async (jobId: string) => {
+    await invoke('delete_job', { jobId });
+    setJobs((prev) => prev.filter((j) => j.id !== jobId));
+  }, []);
+  const toggleJob = useCallback((id: string) => setOpenId((cur) => (cur === id ? null : id)), []);
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return jobs.filter((job) => {
+    return jobs.flatMap((job) => {
       const results = job.assetResults ?? [];
-      if (filter === 'failed' && !results.some((r) => spoofJobResultKind(r) === 'failed'))
-        return false;
-      if (!q) return true;
-      return (
+      const matchJob =
+        !q ||
         (job.account?.name ?? '').toLowerCase().includes(q) ||
-        (job.group?.name ?? '').toLowerCase().includes(q) ||
-        results.some(
-          (r) =>
-            String(r.id ?? '').includes(q) ||
-            String(r.newId ?? '').includes(q) ||
-            (r.name ?? '').toLowerCase().includes(q),
-        )
+        (job.group?.name ?? '').toLowerCase().includes(q);
+      if (matchJob && filter === 'all') return [{ job, rows: results }];
+      const rows = results.filter(
+        (row) =>
+          (filter !== 'failed' || spoofJobResultKind(row) === 'failed') &&
+          (matchJob ||
+            String(row.id ?? '').includes(q) ||
+            String(row.newId ?? '').includes(q) ||
+            (row.name ?? '').toLowerCase().includes(q)),
       );
+      return rows.length ? [{ job, rows }] : [];
     });
   }, [jobs, query, filter]);
 
   return (
     <PageShell title={t('history.title')} description={t('history.subtitle')}>
-      {!isLoading && jobs.length > 0 && (
+      {loadError && (
+        <Panel className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <p role="alert" className="min-w-0 break-words text-sm text-danger">
+            {t('history.loadFailed')} {loadError}
+          </p>
+          <Button variant="outline" onClick={() => setAttempt((n) => n + 1)}>
+            <RotateCcw />
+            {t('history.reload')}
+          </Button>
+        </Panel>
+      )}
+      {jobs.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[220px] flex-1">
+          <div className="relative min-w-0 flex-[1_1_220px]">
             <Search
               size={14}
               className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-text-muted"
@@ -409,13 +522,13 @@ export default function ActivityView() {
         </div>
       )}
 
-      {isLoading ? (
+      {isLoading && jobs.length === 0 ? (
         <div className="space-y-3">
           {Array.from({ length: 4 }).map((_, i) => (
             <Skeleton key={i} className="h-[68px] rounded-xl" />
           ))}
         </div>
-      ) : jobs.length === 0 ? (
+      ) : jobs.length === 0 && loadError ? null : jobs.length === 0 ? (
         <Panel>
           <EmptyState
             icon={<History size={20} />}
@@ -435,17 +548,29 @@ export default function ActivityView() {
             icon={<Search size={20} />}
             title={t('history.noMatch')}
             description={t('history.noMatchHelp')}
+            action={
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setQuery('');
+                  setFilter('all');
+                }}
+              >
+                {t('history.clearFilters')}
+              </Button>
+            }
           />
         </Panel>
       ) : (
         <div className="flex flex-col gap-2.5 pb-6">
-          {visible.map((job) => (
+          {visible.map(({ job, rows }) => (
             <JobCard
               key={job.id}
               job={job}
+              visibleResults={rows}
               open={openId === job.id}
-              onToggle={() => setOpenId((cur) => (cur === job.id ? null : job.id))}
-              onDelete={() => void handleDelete(job.id)}
+              onToggle={toggleJob}
+              onDelete={handleDelete}
             />
           ))}
         </div>

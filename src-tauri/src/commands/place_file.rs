@@ -6,7 +6,7 @@
 //! directly to the DOM. Works without Roblox Studio running.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, BufWriter};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -833,22 +833,13 @@ fn write_dom(dom: &WeakDom, format: FileFormat, output: &Path) -> Result<(), Str
     if format == FileFormat::Xml {
         ensure_xml_serializable(dom)?;
     }
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut tmp_name = output.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
-    tmp_name.push(".tmp");
-    let tmp = output.with_file_name(tmp_name);
-
-    let result = (|| {
-        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut writer = BufWriter::new(file);
+    crate::atomic_file::write(output, |writer| {
         let refs = dom.root().children();
         match format {
-            FileFormat::Binary => rbx_binary::to_writer(&mut writer, dom, refs)
+            FileFormat::Binary => rbx_binary::to_writer(writer, dom, refs)
                 .map_err(|e| format!("Failed to encode binary file: {e}"))?,
             FileFormat::Xml => rbx_xml::to_writer(
-                &mut writer,
+                writer,
                 dom,
                 refs,
                 rbx_xml::EncodeOptions::new()
@@ -856,15 +847,9 @@ fn write_dom(dom: &WeakDom, format: FileFormat, output: &Path) -> Result<(), Str
             )
             .map_err(|e| format!("Failed to encode XML file: {e}"))?,
         }
-        std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
-        drop(writer);
-        std::fs::rename(&tmp, output).map_err(|e| e.to_string())
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// `plan_patches` re-emits whole-text rewrites (script sources, tags, ...)
@@ -923,9 +908,12 @@ fn prepare_place_write(
     }
 
     let output = resolve_output_path(&source, output_path)?;
-    let output_is_source = std::fs::canonicalize(&output).is_ok_and(|existing| existing == source);
-    if output_is_source && output_path.is_none() {
-        return Err("Refusing to overwrite the source file".into());
+    match same_file::is_same_file(&source, &output) {
+        Ok(true) => {
+            return Err("Choose a different file name to keep the original file intact.".into())
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => {}
     }
 
     let mut warnings = Vec::new();
@@ -1328,6 +1316,41 @@ mod tests {
             "rbxassetid://1112223334"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_rejects_the_original_and_file_aliases() {
+        let dir = temp_dir("source-alias");
+        let source = write_sample(&dir, "source.rbxl", FileFormat::Binary);
+        let alias = dir.join("alias.rbxl");
+        std::fs::hard_link(&source, &alias).expect("make alternate path");
+        let original = std::fs::read(&source).expect("read original");
+        let results: Vec<_> = [&source, &alias]
+            .into_iter()
+            .map(|output| {
+                write_spoofed_place_file_inner(
+                    source.to_str().expect("UTF-8 fixture path"),
+                    output.to_str(),
+                    &AnyValue(json!({"1234567890":"2223334445"})),
+                    &ApiDumpProperties::default(),
+                )
+            })
+            .collect();
+        let after = std::fs::read(&source).expect("reopen original");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert_eq!(after, original);
+    }
+
+    #[test]
+    fn saving_a_copy_preserves_unrelated_files_next_to_it() {
+        let dir = temp_dir("neighbor");
+        let neighbor = dir.join("copy.rbxmx.tmp");
+        std::fs::write(&neighbor, b"in progress").expect("existing user file");
+        write_sample(&dir, "copy.rbxmx", FileFormat::Xml);
+        let after = std::fs::read(&neighbor).ok();
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        assert_eq!(after.as_deref(), Some(b"in progress".as_slice()));
     }
 
     #[test]

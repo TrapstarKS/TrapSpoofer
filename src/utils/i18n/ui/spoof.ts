@@ -249,6 +249,11 @@ export const en = {
       fileDone: 'Saved: {applied} replacements ({failed} failed)',
       openFolder: 'Open folder',
       pathCopied: 'Path copied to the clipboard.',
+      fileMissing: 'The saved file is no longer at this location.',
+      resultsChanged:
+        'The results changed while you were choosing a file. Review them and save again.',
+      revealFailed: 'Could not open the folder or copy the path.',
+      moreWarnings: 'Additional warnings ({count})',
       resultsTitle: 'New IDs',
       resultsHelp: '{count} pairs old → new.',
       copyAll: 'Copy all',
@@ -535,6 +540,11 @@ export const pt = {
       fileDone: 'Salvo: {applied} substituições ({failed} falharam)',
       openFolder: 'Abrir pasta',
       pathCopied: 'Caminho copiado para a área de transferência.',
+      fileMissing: 'O arquivo salvo já não está neste local.',
+      resultsChanged:
+        'Os resultados mudaram enquanto você escolhia o arquivo. Confira os resultados e salve novamente.',
+      revealFailed: 'Não foi possível abrir a pasta nem copiar o caminho.',
+      moreWarnings: 'Avisos adicionais ({count})',
       resultsTitle: 'Novos IDs',
       resultsHelp: '{count} pares antigo → novo.',
       copyAll: 'Copiar tudo',

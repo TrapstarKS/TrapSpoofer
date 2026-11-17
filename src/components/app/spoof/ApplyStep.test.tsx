@@ -242,6 +242,65 @@ describe('final-result failed asset recovery', () => {
     expect(screen.getByText(result.outputPath)).toBeInTheDocument();
   });
 
+  it('waits for one file choice and leaves the mappings available after cancellation', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    let finish!: (path: null) => void;
+    vi.mocked(save).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<ApplyStep />);
+    const button = screen.getByRole('button', { name: 'Save spoofed file' });
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await act(async () => finish(null));
+    expect(writeSpoofedFile).not.toHaveBeenCalled();
+    expect(button).toBeEnabled();
+    expect(screen.getByText('20001')).toBeInTheDocument();
+  });
+
+  it('shows a chooser failure inline and writes only after a successful retry', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(save)
+      .mockRejectedValueOnce(
+        JSON.stringify({ message: 'Picker unavailable', debug: 'internal context' }),
+      )
+      .mockResolvedValueOnce('/tmp/copy.rbxl');
+    vi.mocked(writeSpoofedFile).mockResolvedValueOnce({
+      outputPath: '/tmp/copy.rbxl',
+      patchesApplied: 1,
+      patchesFailed: 0,
+      warnings: [],
+    });
+    render(<ApplyStep />);
+    const button = screen.getByRole('button', { name: 'Save spoofed file' });
+    fireEvent.click(button);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Picker unavailable');
+    expect(alert).not.toHaveTextContent('internal context');
+    expect(writeSpoofedFile).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(writeSpoofedFile).toHaveBeenCalledExactlyOnceWith({ outputPath: '/tmp/copy.rbxl' }),
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('refuses to send a changed job to the destination chosen for the previous job', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(save).mockImplementationOnce(async () => {
+      useSpooferStore.setState({ lastJobId: 'next-job' });
+      return '/tmp/previous.rbxl';
+    });
+    render(<ApplyStep />);
+    fireEvent.click(screen.getByRole('button', { name: 'Save spoofed file' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('results changed');
+    expect(writeSpoofedFile).not.toHaveBeenCalled();
+  });
+
   it.each(['rbxm', 'rbxl', 'rbxmx', 'rbxlx'])(
     'keeps the original .%s download target after the selected source changes',
     async (extension) => {

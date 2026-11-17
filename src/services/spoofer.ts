@@ -1044,7 +1044,7 @@ export async function writeSpoofedFile(options: {
   mappings?: Record<string, string>;
 }) {
   assertAppIsNotUpdating();
-  const { lastJobSource, lastJobTarget } = useSpooferStore.getState();
+  const { lastJobSource, lastJobTarget, lastJobId } = useSpooferStore.getState();
   const source = lastJobSource ?? useSessionStore.getState().source;
   const animationMode =
     lastJobTarget?.animationMode ?? useConfigStore.getState().config.spoofing.animationMode;
@@ -1068,7 +1068,15 @@ export async function writeSpoofedFile(options: {
     placeId: source?.placeId && source.placeId !== '0' ? source.placeId : null,
   });
   result.outputPath = displayPath(result.outputPath);
-  useSessionStore.getState().setLastFileWrite(result);
+  const current = useSpooferStore.getState();
+  const currentSource = current.lastJobSource ?? useSessionStore.getState().source;
+  if (
+    current.lastJobId === lastJobId &&
+    currentSource === source &&
+    (!source || path === source.filePath)
+  ) {
+    useSessionStore.getState().setLastFileWrite(result);
+  }
   const saved = serviceText(result.patchesFailed > 0 ? 'filePartial' : 'fileSaved', {
     path: result.outputPath,
     count: result.patchesApplied,

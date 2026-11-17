@@ -5,11 +5,11 @@ import path from 'node:path';
 import process from 'node:process';
 
 const tauriConfig = JSON.parse(
-  fs.readFileSync(path.join(process.cwd(), 'src-tauri', 'tauri.conf.json'), 'utf8'),
+  fs.readFileSync(path.join(process.cwd(), 'src-tauri', 'tauri.dev.conf.json'), 'utf8'),
 );
 const appId = tauriConfig.identifier;
-if (typeof appId !== 'string' || appId.trim() === '') {
-  throw new Error('src-tauri/tauri.conf.json is missing a valid identifier');
+if (typeof appId !== 'string' || !/^[a-zA-Z0-9.-]+\.dev$/.test(appId)) {
+  throw new Error('Expected a development application identifier ending in .dev');
 }
 
 if (process.platform === 'win32') {
@@ -18,9 +18,7 @@ if (process.platform === 'win32') {
   $appId = '${appId.replace(/'/g, "''")}'
   $targets = @(
     "$env:APPDATA\$appId",
-    "$env:LOCALAPPDATA\$appId",
-    "$env:LOCALAPPDATA\trapspoofer-updater",
-    "$env:LOCALAPPDATA\Temp\TrapSpoofer-Audio"
+    "$env:LOCALAPPDATA\$appId"
   )
 
   Get-CimInstance Win32_Process |

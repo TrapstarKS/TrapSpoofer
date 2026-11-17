@@ -25,13 +25,14 @@ import {
 import { useConfigStore } from '../../../stores/configStore';
 import { useSessionStore } from '../../../stores/sessionStore';
 import { useSpooferStore } from '../../../stores/spooferStore';
+import { errorText } from '../../../utils/errorText';
 import { countJobResults, jobReplacements } from '../../../utils/jobProgress';
 import { isTauriRuntime } from '../../../utils/tauriRuntime';
 import { Button } from '../../ui/button';
 import { useCopy } from '../hooks';
 import { Badge, CopyButton, EmptyState, Panel, PanelHeader, ProgressBar, Stat } from '../ui';
 import { VirtualList } from '../VirtualList';
-import { errorText, resetFlow } from './actions';
+import { resetFlow } from './actions';
 import { QuotaDialog, RunFailureAlert, useRunLauncher } from './runLauncher';
 import { LiveLog } from './RunningPanel';
 
@@ -181,22 +182,26 @@ function StudioApply({ mappings }: { mappings: Mapping[] }) {
   );
 }
 
-function FileApply() {
+function FileApply({ hasMappings }: { hasMappings: boolean }) {
   const { t } = useLanguage();
   const sessionSource = useSessionStore((s) => s.source);
   const jobSource = useSpooferStore((s) => s.lastJobSource);
   const source = jobSource ?? sessionSource;
   const lastWrite = useSessionStore((s) => s.lastFileWrite);
-  const hasMappings = useJobMappings().length > 0;
   const toast = useSpooferStore((s) => s.showToast);
   const { copy } = useCopy();
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const warnings = lastWrite?.warnings ?? [];
 
   const save = async () => {
-    if (!source?.filePath) return;
-    let outputPath: string | undefined;
-    if (isTauriRuntime()) {
-      try {
+    if (saving || !source?.filePath) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      let outputPath: string | undefined;
+      if (isTauriRuntime()) {
+        const job = useSpooferStore.getState();
         const { save: saveDialog } = await import('@tauri-apps/plugin-dialog');
         const ext = source.filePath.split('.').pop() ?? 'rbxl';
         const picked = await saveDialog({
@@ -204,16 +209,20 @@ function FileApply() {
           filters: [{ name: 'Roblox', extensions: [ext] }],
         });
         if (!picked) return;
+        const current = useSpooferStore.getState();
+        if (
+          (current.lastJobSource ?? useSessionStore.getState().source) !== source ||
+          current.lastJobId !== job.lastJobId ||
+          current.lastAssetResults !== job.lastAssetResults ||
+          current.lastReplacements !== job.lastReplacements
+        ) {
+          throw new Error(t('flow.apply.resultsChanged'));
+        }
         outputPath = picked;
-      } catch {
-        outputPath = undefined;
       }
-    }
-    setSaving(true);
-    try {
       const result = await writeSpoofedFile({ outputPath });
       toast(
-        result.patchesFailed > 0 ? 'info' : 'success',
+        result.patchesFailed > 0 || result.patchesApplied === 0 ? 'info' : 'success',
         result.patchesFailed > 0
           ? t('flow.apply.fileDone')
               .replace('{applied}', String(result.patchesApplied))
@@ -221,7 +230,7 @@ function FileApply() {
           : t('flow.apply.fileSaved').replace('{count}', String(result.patchesApplied)),
       );
     } catch (e) {
-      toast('error', `${t('flow.apply.fileFailed')} ${errorText(e)}`);
+      setSaveError(errorText(e));
     } finally {
       setSaving(false);
     }
@@ -230,10 +239,12 @@ function FileApply() {
   const openFolder = async (path: string) => {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('reveal_in_folder', { path });
+      if (!(await invoke<boolean>('reveal_in_folder', { path }))) {
+        toast('error', t('flow.apply.fileMissing'));
+      }
     } catch {
-      await copy(path);
-      toast('info', t('flow.apply.pathCopied'));
+      if (await copy(path)) toast('info', t('flow.apply.pathCopied'));
+      else toast('error', t('flow.apply.revealFailed'));
     }
   };
 
@@ -254,17 +265,22 @@ function FileApply() {
           {saving ? <Loader2 className="animate-spin" /> : <Save />}
           {saving ? t('flow.apply.fileSaving') : t('flow.apply.fileSave')}
         </Button>
+        {saveError && (
+          <p role="alert" className="break-words text-[13px] text-danger">
+            {t('flow.apply.fileFailed')} {saveError}
+          </p>
+        )}
         {lastWrite && (
           <div
             className={cn(
               'space-y-2 rounded-xl border px-4 py-3',
-              lastWrite.patchesFailed > 0
+              lastWrite.patchesFailed > 0 || lastWrite.patchesApplied === 0
                 ? 'border-warning/25 bg-warning/[0.06]'
                 : 'border-success/25 bg-success/[0.06]',
             )}
           >
             <p className="flex items-center gap-2 text-[13px] font-semibold text-text-primary">
-              {lastWrite.patchesFailed > 0 ? (
+              {lastWrite.patchesFailed > 0 || lastWrite.patchesApplied === 0 ? (
                 <XCircle size={15} className="text-warning" />
               ) : (
                 <CheckCircle2 size={15} className="text-success" />
@@ -273,8 +289,11 @@ function FileApply() {
                 .replace('{applied}', String(lastWrite.patchesApplied))
                 .replace('{failed}', String(lastWrite.patchesFailed))}
             </p>
-            <div className="flex items-center gap-2">
-              <code className="min-w-0 flex-1 truncate rounded-md bg-bg-base/60 px-2 py-1 font-mono text-[12px] text-text-secondary">
+            <div className="flex flex-wrap items-center gap-2">
+              <code
+                dir="auto"
+                className="min-w-0 flex-[1_1_12rem] select-text break-all rounded-md bg-bg-base/60 px-2 py-1 font-mono text-[12px] text-text-secondary"
+              >
                 {lastWrite.outputPath}
               </code>
               <CopyButton text={lastWrite.outputPath} />
@@ -287,12 +306,24 @@ function FileApply() {
                 {t('flow.apply.openFolder')}
               </Button>
             </div>
-            {lastWrite.warnings.length > 0 && (
-              <ul className="list-disc space-y-0.5 pl-5 text-[12px] text-warning">
-                {lastWrite.warnings.slice(0, 5).map((w, i) => (
+            {warnings.length > 0 && (
+              <ul className="list-disc space-y-0.5 break-words pl-5 text-[12px] text-warning">
+                {warnings.slice(0, 5).map((w, i) => (
                   <li key={i}>{w}</li>
                 ))}
               </ul>
+            )}
+            {warnings.length > 5 && (
+              <details key={lastWrite.outputPath} className="text-[12px] text-warning">
+                <summary className="w-fit cursor-pointer rounded-md py-2.5 font-medium focus-visible:outline-2 focus-visible:outline-ring">
+                  {t('flow.apply.moreWarnings').replace('{count}', String(warnings.length - 5))}
+                </summary>
+                <ul className="list-disc space-y-0.5 break-words pl-5">
+                  {warnings.slice(5).map((warning, i) => (
+                    <li key={i}>{warning}</li>
+                  ))}
+                </ul>
+              </details>
             )}
           </div>
         )}
@@ -481,7 +512,7 @@ export default function ApplyStep() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto flex max-w-4xl flex-col gap-5 px-6 py-6 lg:px-8">
+      <div className="mx-auto flex max-w-4xl flex-col gap-5 px-3 py-6 sm:px-6 lg:px-8">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div className="space-y-1">
             <h1 className="text-xl font-semibold tracking-tight text-text-primary">
@@ -500,7 +531,11 @@ export default function ApplyStep() {
         <Summary />
 
         {!downloadOnly &&
-          (sourceKind === 'file' ? <FileApply /> : <StudioApply mappings={mappings} />)}
+          (sourceKind === 'file' ? (
+            <FileApply hasMappings={mappings.length > 0} />
+          ) : (
+            <StudioApply mappings={mappings} />
+          ))}
 
         <FailedList />
         <ResultsTable mappings={mappings} />

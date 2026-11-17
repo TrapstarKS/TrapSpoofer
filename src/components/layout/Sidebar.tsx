@@ -137,14 +137,25 @@ export default function Sidebar({
   onTabChange: (id: TabId) => void;
 }) {
   const { t } = useLanguage();
-  const [collapsed, setCollapsed] = useState(() => {
+  const [desktopCollapsed, setDesktopCollapsed] = useState(() => {
     try {
       return localStorage.getItem('TrapSpoofer_SidebarCollapsed') === '1';
     } catch {
       return false;
     }
   });
+  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 639px)').matches);
+  const [narrowCollapsed, setNarrowCollapsed] = useState(true);
+  const collapsed = narrow ? narrowCollapsed : desktopCollapsed;
   const [appVersion, setAppVersion] = useState('');
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 639px)');
+    const resize = () => setNarrow(media.matches);
+    media.addEventListener('change', resize);
+    resize();
+    return () => media.removeEventListener('change', resize);
+  }, []);
 
   useEffect(() => {
     invoke<string>('get_app_version')
@@ -153,13 +164,14 @@ export default function Sidebar({
   }, []);
 
   const toggleCollapsed = () => {
-    setCollapsed((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('TrapSpoofer_SidebarCollapsed', next ? '1' : '0');
-      } catch {}
-      return next;
-    });
+    if (narrow) {
+      setNarrowCollapsed(!collapsed);
+      return;
+    }
+    setDesktopCollapsed(!collapsed);
+    try {
+      localStorage.setItem('TrapSpoofer_SidebarCollapsed', collapsed ? '0' : '1');
+    } catch {}
   };
 
   return (

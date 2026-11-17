@@ -1,4 +1,5 @@
 pub mod api_dump;
+mod atomic_file;
 pub mod commands;
 pub mod domain;
 pub mod error;

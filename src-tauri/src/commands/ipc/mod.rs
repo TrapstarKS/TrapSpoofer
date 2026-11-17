@@ -30,12 +30,17 @@ pub(super) async fn read_json_file(path: &PathBuf) -> crate::error::Result<Value
     }
 }
 
-pub(super) async fn write_json_file(path: &PathBuf, value: &Value) -> crate::error::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let json_str = serde_json::to_string_pretty(value)?;
-    tokio::fs::write(path, json_str).await.map_err(crate::error::AppError::from)
+pub(super) async fn write_json_file(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> crate::error::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let destination = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::atomic_file::write(&destination, |writer| Ok(writer.write_all(&bytes)?))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 static REDACTION_ENV_VARS: OnceLock<Vec<String>> = OnceLock::new();

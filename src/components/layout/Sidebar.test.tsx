@@ -61,4 +61,20 @@ describe('Sidebar', () => {
     fireEvent.click(screen.getByRole('button', { name: 'shell.nav.collapse' }));
     expect(screen.getByTestId('profile-popup')).toHaveAttribute('data-collapsed', 'true');
   });
+
+  it('starts narrow windows collapsed and keeps their toggle independent of desktop preferences', () => {
+    const media = window.matchMedia('(max-width: 639px)');
+    const match = vi.spyOn(window, 'matchMedia').mockReturnValue({ ...media, matches: true });
+    try {
+      localStorage.setItem('TrapSpoofer_SidebarCollapsed', '0');
+      render(<Sidebar activeTab="history" onTabChange={() => {}} />);
+      expect(screen.getByTestId('profile-popup')).toHaveAttribute('data-collapsed', 'true');
+      fireEvent.click(screen.getByRole('button', { name: 'shell.nav.expand' }));
+      expect(screen.getByTestId('profile-popup')).toHaveAttribute('data-collapsed', 'false');
+      fireEvent.click(screen.getByRole('button', { name: 'shell.nav.collapse' }));
+      expect(localStorage.getItem('TrapSpoofer_SidebarCollapsed')).toBe('0');
+    } finally {
+      match.mockRestore();
+    }
+  });
 });

@@ -154,6 +154,10 @@ bun install
 bun run tauri:dev
 ```
 
+Development runs keep their own application data under `com.trapstar.trapspoofer.dev`.
+The job history survives restarts. To reset development data explicitly, run
+`bun scripts/clear-dev-state.mjs` from the repository root.
+
 <details>
 <summary><strong>Useful commands</strong></summary>
 
