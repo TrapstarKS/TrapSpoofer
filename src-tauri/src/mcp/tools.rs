@@ -97,10 +97,26 @@ fn profile_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "profile": { "type": "string", "description": "Profile id or name (as returned by list_profiles)." },
-            "groupId": { "type": ["string", "null"], "description": "Upload target group id, or null to upload to the user account." }
+            "profile": { "type": "string", "description": "Profile id, display name or @username from list_profiles." },
+            "groupId": { "type": ["string", "integer", "null"], "description": "Upload group id or exact name (checked against the profile's groups); omit or null to upload to the user account." }
         },
         "required": ["profile"],
+        "additionalProperties": false
+    })
+}
+
+fn list_profiles_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "refreshGroups": { "type": "boolean", "description": "Fetch each profile's groups from Roblox instead of the cache." } },
+        "additionalProperties": false
+    })
+}
+
+fn import_accounts_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "activateCurrent": { "type": "boolean", "description": "Also switch to the account currently signed in to Roblox Studio. Its upload group is kept if it was already active; otherwise it uploads to its user account. Without this the active profile stays selected." } },
         "additionalProperties": false
     })
 }
@@ -190,8 +206,8 @@ fn publish_schema() -> Value {
         },"required":["path"],"additionalProperties":false}},
         "assetType":{"type":"string","enum":PUBLISH_TYPES,"description":"Expected type for every file without its own type. Animation uploads binary .rbxm clips byte-for-byte (Loop and Priority preserved) and converts .rbxmx to verified binary."},
         "normalizeCenter":{"type":"boolean","description":"Center mesh geometry before upload. Default false; normalized meshes have a separate cache entry."},
-        "profile":{"type":"string","description":"Saved profile id or name; defaults to active profile."},
-        "groupId":{"type":["string","null"],"description":"Target group; omit for active group, null for personal uploads."},
+        "profile":{"type":"string","description":"Saved profile id, name or @username; defaults to active profile. Does not change the app's selection."},
+        "groupId":{"type":["string","null"],"description":"Target group; omit for the active group (personal when profile is another profile), null for personal uploads."},
         "grantPermissions":grant_schema(),
         "studioPathMap":{"type":"object","additionalProperties":{"type":"string"},"description":"Absolute local path -> rbxasset://relative/path. Local refs from last Studio scan are inferred automatically."},
         "pushToStudio":{"type":"boolean","description":"Apply published IDs to local references in the selected Studio. Default false."},
@@ -359,15 +375,21 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "list_profiles",
-        description: "List saved Roblox profiles and the groups each one can upload to.",
-        timeout_secs: 30,
-        schema: empty,
+        description: "List saved Roblox profiles: id, name, @username, active, session (ok/expired/missing/unchecked), uploadAuth and the groups each can upload to.",
+        timeout_secs: 60,
+        schema: list_profiles_schema,
     },
     ToolDef {
         name: "select_profile",
-        description: "Choose the profile (and optionally the group) that receives the uploads.",
-        timeout_secs: 30,
+        description: "Switch the active profile (account switch) and optional upload group; checks the session and returns warnings if it cannot upload.",
+        timeout_secs: 60,
         schema: profile_schema,
+    },
+    ToolDef {
+        name: "import_studio_accounts",
+        description: "Import the Roblox accounts signed in to Roblox Studio on this computer as profiles (sessions are validated, never returned). Use it to add an account that list_profiles lacks.",
+        timeout_secs: 90,
+        schema: import_accounts_schema,
     },
     ToolDef {
         name: "get_history",
@@ -452,6 +474,7 @@ mod tests {
             "check_access",
             "recheck_moderation",
             "apply_mesh_to_studio",
+            "import_studio_accounts",
         ] {
             assert!(find(name).is_some());
         }
@@ -487,5 +510,7 @@ mod tests {
         );
         assert_eq!(apply_mesh_schema()["required"], json!(["meshId", "instancePath"]));
         assert_eq!(access_schema()["oneOf"].as_array().expect("exclusive targets").len(), 2);
+        assert_eq!(profile_schema()["required"], json!(["profile"]));
+        assert_eq!(list_profiles_schema()["properties"]["refreshGroups"]["type"], "boolean");
     }
 }

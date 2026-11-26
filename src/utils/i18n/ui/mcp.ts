@@ -53,7 +53,8 @@ export const en = {
       write_spoofed_file: 'Saves a spoofed copy of the opened file.',
       replace_ids: 'Sends ready-made old → new pairs to Studio.',
       list_profiles: 'Lists your accounts and groups.',
-      select_profile: 'Chooses the account/group that receives the uploads.',
+      select_profile: 'Switches the account/group that receives the uploads.',
+      import_studio_accounts: 'Imports the accounts signed in to Roblox Studio.',
       get_history: 'Reads the history of past jobs.',
     },
     activity: {
@@ -119,7 +120,8 @@ export const pt = {
       write_spoofed_file: 'Salva uma cópia spoofada do arquivo aberto.',
       replace_ids: 'Envia pares prontos antigo → novo para o Studio.',
       list_profiles: 'Lista as suas contas e grupos.',
-      select_profile: 'Escolhe a conta/grupo que recebe os uploads.',
+      select_profile: 'Troca a conta/grupo que recebe os uploads.',
+      import_studio_accounts: 'Importa as contas logadas no Roblox Studio.',
       get_history: 'Lê o histórico de jobs anteriores.',
     },
     activity: {

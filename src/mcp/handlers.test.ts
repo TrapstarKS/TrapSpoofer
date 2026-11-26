@@ -2,10 +2,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as spoofer from '../services/spoofer';
+import * as studioAccounts from '../services/studioAccounts';
 import { DEFAULT_APP_CONFIG, useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
 import { useStudioSessionsStore } from '../stores/studioSessionsStore';
+import * as tauriRuntime from '../utils/tauriRuntime';
+import { classifyError } from './errors';
 import { handlers } from './handlers';
 import { sanitizeMcp } from './sanitize';
 import { getSettings } from './settings';
@@ -249,5 +252,215 @@ it('retries a published asset permission by ID even if its source file has chang
     profile: '291416696',
     groupId: null,
     grantPermissions,
+  });
+});
+
+describe('MCP account switching', () => {
+  const account = (id: string, name: string, cookieValidated: boolean) => ({
+    id,
+    name,
+    avatarUrl: '',
+    isDownloader: true,
+    isUploader: true,
+    cookieValidated,
+  });
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem(
+      'TrapSpoofer_DetectedUsers',
+      JSON.stringify([{ id: 222, name: 'alt_user', displayName: 'Alt' }]),
+    );
+    localStorage.setItem(
+      'TrapSpoofer_DetectedGroups_111',
+      JSON.stringify([{ id: 900, name: 'Main Group' }]),
+    );
+    localStorage.setItem(
+      'TrapSpoofer_DetectedGroups_222',
+      JSON.stringify([{ id: 777, name: 'Alt Group' }]),
+    );
+    const config = structuredClone(DEFAULT_APP_CONFIG);
+    config.accounts = [account('111', 'Main', true), account('222', 'Alt', false)];
+    config.spoofing = { ...config.spoofing, selectedUser: '111', selectedGroup: '900' };
+    useConfigStore.setState({
+      config,
+      accountSecrets: { '111': { cookie: 'a'.repeat(60) }, '222': { cookie: 'b'.repeat(60) } },
+    });
+  });
+
+  it('a per-call profile uploads as that user instead of inheriting the active group', async () => {
+    vi.mocked(invoke).mockResolvedValue([{ path: '/a.png', type: 'Image', cacheHit: false }]);
+    const files = [{ path: '/a.png' }];
+    await expect(
+      handlers.publish_assets({ files, profile: 'alt', dry_run: true }),
+    ).resolves.toMatchObject({ destination: { profile: '222', groupId: null } });
+    await expect(
+      handlers.publish_assets({ files, profile: 'MAIN', dry_run: true }),
+    ).resolves.toMatchObject({ destination: { profile: '111', groupId: '900' } });
+    expect(useConfigStore.getState().config.spoofing.selectedUser).toBe('111');
+  });
+
+  it('switches by @username and group name, and reports an unusable session', async () => {
+    const result = await handlers.select_profile({ profile: '@ALT_USER', groupId: 'alt group' });
+    expect(result).toMatchObject({
+      profileId: '222',
+      groupId: '777',
+      uploadTarget: 'Alt Group',
+      session: 'expired',
+    });
+    expect(String((result as { warnings: string[] }).warnings)).toContain('import_studio_accounts');
+    expect(useConfigStore.getState().config.spoofing).toMatchObject({
+      selectedUser: '222',
+      selectedGroup: '777',
+    });
+    await expect(handlers.list_profiles({})).resolves.toEqual([
+      expect.objectContaining({ id: '111', active: false, session: 'ok' }),
+      expect.objectContaining({
+        id: '222',
+        username: 'alt_user',
+        active: true,
+        groupId: '777',
+        groups: [{ id: '777', name: 'Alt Group' }],
+      }),
+    ]);
+  });
+
+  it('rejects unknown groups and profiles with the valid choices, without switching', async () => {
+    const group = await handlers.select_profile({ profile: '222', groupId: '900' }).catch((e) => e);
+    expect(classifyError(group)).toMatchObject({
+      code: 'NOT_FOUND',
+      availableGroups: [{ id: '777', name: 'Alt Group' }],
+    });
+    const missing = classifyError(
+      await handlers.select_profile({ profile: 'ghost' }).catch((e) => e),
+    );
+    expect(missing).toMatchObject({ code: 'NOT_FOUND' });
+    expect(missing.message).toContain('Main (111)');
+    expect(missing.action).toContain('import_studio_accounts');
+    useConfigStore
+      .getState()
+      .updateAccountsList([
+        ...useConfigStore.getState().config.accounts,
+        account('333', 'Alt', true),
+      ]);
+    const ambiguous = await handlers.select_profile({ profile: 'alt' }).catch((e) => e);
+    expect(classifyError(ambiguous)).toMatchObject({ code: 'INVALID_INPUT' });
+    expect(useConfigStore.getState().config.spoofing.selectedUser).toBe('111');
+  });
+
+  it('imports Studio accounts and switches to the one signed in to Studio', async () => {
+    vi.spyOn(studioAccounts, 'importStudioAccounts').mockResolvedValue({
+      importedCount: 1,
+      importedIds: ['222'],
+      currentAccountId: '222',
+      activatedId: null,
+      rejectedCount: 1,
+      failedCount: 0,
+      users: [{ id: 222, name: 'alt_user', displayName: 'Alt' }],
+    });
+    await expect(handlers.import_studio_accounts({ activateCurrent: true })).resolves.toMatchObject(
+      {
+        imported: [{ id: '222', name: 'Alt', username: 'alt_user' }],
+        currentStudioAccount: '222',
+        activeProfile: { id: '222', groupId: null },
+        expiredSkipped: 1,
+      },
+    );
+  });
+
+  it('rejects a numeric group the profile does not manage, accepting it only when unlisted', async () => {
+    vi.spyOn(tauriRuntime, 'isTauriRuntime').mockReturnValue(true);
+    localStorage.removeItem('TrapSpoofer_DetectedGroups_222');
+    let groupsFail = false;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'get_manageable_groups') {
+        if (groupsFail) throw new Error('HTTP 503');
+        return [];
+      }
+      if (command === 'get_authenticated_user_id') return '222';
+      return {};
+    });
+    const error = await handlers
+      .select_profile({ profile: '222', groupId: '764544807' })
+      .catch((e) => e);
+    expect(classifyError(error)).toMatchObject({ code: 'NOT_FOUND' });
+    expect(classifyError(error).action).toContain('manages no groups');
+    expect(useConfigStore.getState().config.spoofing.selectedUser).toBe('111');
+    localStorage.removeItem('TrapSpoofer_DetectedGroups_222');
+    groupsFail = true;
+    const result = await handlers.select_profile({ profile: '222', groupId: '764544807' });
+    expect(result).toMatchObject({ groupId: '764544807', session: 'ok' });
+    expect(String((result as { warnings: string[] }).warnings)).toContain('not verified');
+  });
+
+  it('warns when the upload key the profile will use failed validation', async () => {
+    const store = useConfigStore.getState();
+    store.updateAccountsList(
+      store.config.accounts.map((a) => (a.id === '111' ? { ...a, apiKeyValidated: false } : a)),
+    );
+    useConfigStore.setState({
+      accountSecrets: { ...store.accountSecrets, '111': { cookie: 'a'.repeat(60), apiKey: 'k' } },
+    });
+    const result = await handlers.select_profile({ profile: '111' });
+    expect(result).toMatchObject({ uploadAuth: 'personal_key', session: 'ok' });
+    expect(String((result as { warnings: string[] }).warnings)).toContain('personal Open Cloud');
+  });
+
+  it('keeps the selection unless activateCurrent, and keeps the group of the same profile', async () => {
+    // The import itself re-selects an account (with no group) when the selection looks invalid.
+    vi.spyOn(studioAccounts, 'importStudioAccounts').mockImplementation(async () => {
+      await spoofer.activateProfile('222', null);
+      return {
+        importedCount: 1,
+        importedIds: ['222'],
+        currentAccountId: '222',
+        activatedId: '222',
+        rejectedCount: 0,
+        failedCount: 0,
+        users: [{ id: 222, name: 'alt_user', displayName: 'Alt' }],
+      };
+    });
+    await expect(handlers.import_studio_accounts({})).resolves.toMatchObject({
+      activeProfile: { id: '111', groupId: '900' },
+    });
+    await spoofer.activateProfile('222', '777');
+    await expect(handlers.import_studio_accounts({ activateCurrent: true })).resolves.toMatchObject(
+      { activeProfile: { id: '222', groupId: '777' } },
+    );
+  });
+
+  it('rechecks the session when an import replaces the cookie mid-check', async () => {
+    vi.spyOn(tauriRuntime, 'isTauriRuntime').mockReturnValue(true);
+    let calls = 0;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command !== 'get_authenticated_user_id') return {};
+      if (calls++ > 0) return '111';
+      useConfigStore.setState({
+        accountSecrets: {
+          ...useConfigStore.getState().accountSecrets,
+          '111': { cookie: 'c'.repeat(60) },
+        },
+      });
+      throw new Error('Unable to authenticate with Roblox (HTTP 401).');
+    });
+    await expect(handlers.select_profile({ profile: '111' })).resolves.toMatchObject({
+      session: 'ok',
+    });
+    expect(useConfigStore.getState().config.accounts[0].cookieValidated).toBe(true);
+  });
+
+  it('checks the session live and only marks it expired when Roblox rejects it', async () => {
+    vi.spyOn(tauriRuntime, 'isTauriRuntime').mockReturnValue(true);
+    vi.mocked(invoke).mockRejectedValueOnce('Could not reach Roblox authentication servers');
+    await expect(handlers.select_profile({ profile: '111' })).resolves.toMatchObject({
+      session: 'ok',
+    });
+    vi.mocked(invoke).mockRejectedValueOnce('Unable to authenticate with Roblox (HTTP 401).');
+    await expect(handlers.select_profile({ profile: '111' })).resolves.toMatchObject({
+      session: 'expired',
+    });
+    expect(invoke).toHaveBeenLastCalledWith('get_authenticated_user_id', {
+      cookie: 'a'.repeat(60),
+    });
+    expect(useConfigStore.getState().config.accounts[0].cookieValidated).toBe(false);
   });
 });

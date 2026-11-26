@@ -122,6 +122,8 @@ TrapSpoofer runs a local [MCP](https://modelcontextprotocol.io) server so an AI 
 
 The server only accepts local connections and can be turned off in Settings.
 
+**Switching accounts.** `list_profiles` lists each saved profile with its id, name, `@username`, `active`, `session` (`ok`, `expired`, `missing` or `unchecked`), upload method and groups (`refreshGroups:true` refetches groups from Roblox). `select_profile({"profile":"@username","groupId":"Group name"})` switches the profile used by the app; `profile` accepts an id, display name or `@username`, and `groupId` accepts a group id or exact name checked against that profile's groups (omit it for the user account). It validates the session and returns `warnings` when the profile cannot upload. To add an account, sign in to it in Roblox Studio and call `import_studio_accounts({"activateCurrent":true})`; sessions are validated and never returned. `publish_assets` and `publish_folder` also accept `profile`/`groupId` for a single call: another profile uploads to its user account unless `groupId` is given. `spoof_assets` and `grant_permissions` always use the selected profile.
+
 ### Transporte Roblox → Blender (3.5.0)
 
 `download_assets` baixa os arquivos originais sem publicá-los. `export_scene_bundle` captura hierarquia, transforms, materiais e referências de uma sessão explícita do Studio, com manifesto JSON e relatório de pendências. Atualize o plugin antes de exportar. A versão 3.5.0 fornece os arquivos de transporte; não inclui importador para Blender.
@@ -223,7 +225,7 @@ Use `get_status` to compare the active upload destination with each connected St
     { "path": "/absolute/texture.png", "name": "Example texture" },
     { "path": "/absolute/body.mesh", "type": "Mesh" }
   ],
-  "profile": "<saved profile ID or name>",
+  "profile": "<saved profile ID, name or @username>",
   "groupId": "764544807",
   "grantPermissions": { "enabled": true, "subjectType": "Group", "ids": ["764544807"] },
   "studioPathMap": { "/absolute/texture.png": "rbxasset://textures/example.png" },
@@ -247,7 +249,7 @@ Animations are published from local clip files, without Studio placement or `stu
 }
 ```
 
-A clip file contains exactly one root `KeyframeSequence` (with at least one `Keyframe`) or `CurveAnimation` (with at least one curve). Binary `.rbxm` files are uploaded byte-for-byte, so `Loop`, `Priority`, keyframes, poses and markers stay as exported. XML `.rbxmx` files are re-encoded as binary and decoded again; the upload stops if Loop, Priority, keyframes or the instance count would change. Files whose root is a Model, Folder or several instances fail with a clear reason. Without `assetType`, `publish_folder` includes `.rbxm`/`.rbxmx` files only when their contents are animation clips, so folders of other Roblox models keep their earlier behavior. The asset name is `name`, otherwise the file name; the creator is the active profile's group unless `groupId` or `profile` says otherwise.
+A clip file contains exactly one root `KeyframeSequence` (with at least one `Keyframe`) or `CurveAnimation` (with at least one curve). Binary `.rbxm` files are uploaded byte-for-byte, so `Loop`, `Priority`, keyframes, poses and markers stay as exported. XML `.rbxmx` files are re-encoded as binary and decoded again; the upload stops if Loop, Priority, keyframes or the instance count would change. Files whose root is a Model, Folder or several instances fail with a clear reason. Without `assetType`, `publish_folder` includes `.rbxm`/`.rbxmx` files only when their contents are animation clips, so folders of other Roblox models keep their earlier behavior. The asset name is `name`, otherwise the file name; the creator is the active profile's group unless `groupId` or `profile` says otherwise (another `profile` uploads to its user account unless `groupId` is given).
 
 Dry runs and results include `animation: {className, clipName, loop, priority, keyframes, curves, durationSeconds, sourceFormat, convertedToBinary}`, and dry runs add `byType` and `errors` counts. Each published file reports `path`, `assetId`, `assetType: "Animation"`, `moderation` and `permission.status`; `recheck_moderation` and `retry_failed` handle animations like other uploads.
 

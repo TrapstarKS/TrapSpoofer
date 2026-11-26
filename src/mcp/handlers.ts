@@ -5,6 +5,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { z } from 'zod';
 
+import { type SessionStatus, sessionStatus } from '../components/views/accounts/profileActions';
 import {
   countByType,
   PUBLIC_NAME_OF,
@@ -12,12 +13,15 @@ import {
   type SpoofAssetType,
 } from '../services/assets';
 import * as spoofer from '../services/spoofer';
+import * as studioAccounts from '../services/studioAccounts';
 import { useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
 import { useStudioSessionsStore } from '../stores/studioSessionsStore';
 import type { SpooferAssetResult } from '../types/tauriEvents';
-import { loadCachedGroups } from '../utils/robloxProfiles';
+import { loadCachedGroups, loadCachedUsers, normalizeId } from '../utils/robloxProfiles';
+import { isTauriRuntime } from '../utils/tauriRuntime';
+import { profileUploadAuth } from '../utils/uploadAuth';
 import { classifyError, McpError } from './errors';
 import { historicalJob, historyResponse, jobResponse } from './jobs';
 import {
@@ -359,6 +363,32 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
   };
 }
 
+/** Live, read-only session check; a network failure keeps the stored status. */
+async function checkSession(accountId: string): Promise<SessionStatus> {
+  const store = useConfigStore.getState();
+  const account = store.config.accounts.find((a) => a.id === accountId);
+  const cookie = store.accountSecrets[accountId]?.cookie?.trim();
+  if (!account) return 'missing';
+  const stored = sessionStatus(account, cookie);
+  if (!cookie || !isTauriRuntime()) return stored;
+  const live: SessionStatus = await invoke<string>('get_authenticated_user_id', { cookie }).then(
+    (id) => (normalizeId(id) === accountId ? 'ok' : 'expired'),
+    (error) => (/HTTP 401/.test(String(error)) ? 'expired' : stored),
+  );
+  // An import replaced the cookie while this check was in flight: check the new one instead.
+  if (useConfigStore.getState().accountSecrets[accountId]?.cookie?.trim() !== cookie)
+    return checkSession(accountId);
+  if (live !== stored)
+    store.updateAccountsList(
+      useConfigStore
+        .getState()
+        .config.accounts.map((a) =>
+          a.id === accountId ? { ...a, cookieValidated: live === 'ok' } : a,
+        ),
+    );
+  return live;
+}
+
 function publishTypeCounts(files: Array<Record<string, unknown>>) {
   const counts: Record<string, number> = {};
   for (const file of files) {
@@ -378,8 +408,12 @@ export const handlers: Record<string, ToolHandler> = {
       const selected = studio.sessions.find(
         (session) => session.sessionId === studio.selectedSessionId,
       );
+      const noProfile = target.userId === 'none';
+      const account = useConfigStore.getState().config.accounts.find((a) => a.id === target.userId);
       return {
-        profile: target.accountName,
+        profile: noProfile ? null : target.accountName,
+        profileId: noProfile ? null : target.userId,
+        session: account ? sessionStatus(account, target.cookie) : undefined,
         uploadTarget:
           target.groupId === 'none'
             ? 'user'
@@ -395,13 +429,16 @@ export const handlers: Record<string, ToolHandler> = {
         job: job.running
           ? { jobId: job.jobId, status: job.status, progress: `${job.current}/${job.total}` }
           : undefined,
+        next: noProfile
+          ? 'No profile selected: call list_profiles, then select_profile (or import_studio_accounts).'
+          : undefined,
       };
     }
     return {
       studio,
       profile: {
         userId: target.userId === 'none' ? null : target.userId,
-        name: target.accountName,
+        name: target.userId === 'none' ? null : target.accountName,
         uploadTarget: target.groupId === 'none' ? 'user' : 'group',
         groupId: target.groupId === 'none' ? null : target.groupId,
         groupName: target.groupName,
@@ -985,30 +1022,137 @@ export const handlers: Record<string, ToolHandler> = {
     });
   },
 
-  async list_profiles() {
+  async list_profiles(args) {
+    const input = z.object({ refreshGroups: z.boolean().optional() }).strict().parse(args);
     const { config, accountSecrets } = useConfigStore.getState();
-    const active = config.spoofing.selectedUser;
-    return config.accounts.map((a) => ({
-      id: a.id,
-      name: a.name,
-      active: a.id === active,
-      hasCookie: Boolean(accountSecrets[a.id]?.cookie),
-      hasApiKey: Boolean(accountSecrets[a.id]?.apiKey || accountSecrets[a.id]?.groupApiKey),
-      groups: loadCachedGroups(a.id).map((g) => ({ id: String(g.id), name: g.name })),
-    }));
+    const { selectedUser, selectedGroup } = config.spoofing;
+    const users = loadCachedUsers();
+    return Promise.all(
+      config.accounts.map(async (a) => {
+        const secrets = accountSecrets[a.id] ?? {};
+        const active = a.id === selectedUser;
+        const groupId = active ? selectedGroup : 'none';
+        const groups = input.refreshGroups
+          ? await spoofer.fetchGroups(a.id)
+          : loadCachedGroups(a.id);
+        return {
+          id: a.id,
+          name: a.name,
+          username: users.find((u) => normalizeId(u.id) === a.id)?.name,
+          active,
+          groupId: groupId === 'none' ? undefined : groupId,
+          session: sessionStatus(a, secrets.cookie),
+          uploadAuth: profileUploadAuth(config, accountSecrets, a.id, groupId).method,
+          hasCookie: Boolean(secrets.cookie),
+          hasApiKey: Boolean(secrets.apiKey || secrets.groupApiKey),
+          groups: groups.map((g) => ({ id: String(g.id), name: g.name })),
+        };
+      }),
+    );
   },
 
   async select_profile(args) {
-    const wanted = str(args.profile)?.toLowerCase();
-    const { config } = useConfigStore.getState();
-    const account = config.accounts.find((a) => a.id === wanted || a.name.toLowerCase() === wanted);
-    if (!account) throw new Error(`Profile not found: ${args.profile}`);
-    const groupId =
-      args.groupId === null || args.groupId === undefined ? null : String(args.groupId);
+    const input = z
+      .object({
+        profile: z.string().min(1),
+        groupId: z
+          .union([z.string().min(1), z.number()])
+          .nullable()
+          .optional(),
+      })
+      .strict()
+      .parse(args);
+    const account = spoofer.findProfile(input.profile);
+    const warnings: string[] = [];
+    let groupId: string | null = null;
+    if (input.groupId != null && input.groupId !== 'none') {
+      const wanted = String(input.groupId).trim();
+      // `fresh` is false only when Roblox could not be asked; then the cache is the best guess.
+      let fresh = true;
+      const groups = await spoofer.fetchGroups(account.id, true).catch(() => {
+        fresh = false;
+        return loadCachedGroups(account.id);
+      });
+      const byName = groups.filter((g) => g.name.toLowerCase() === wanted.toLowerCase());
+      const group =
+        groups.find((g) => normalizeId(g.id) === wanted) ??
+        (byName.length === 1 ? byName[0] : undefined);
+      if (group) groupId = normalizeId(group.id);
+      else if (fresh || groups.length || !/^[1-9]\d*$/.test(wanted))
+        throw new McpError('NOT_FOUND', `Group not found for ${account.name}: ${wanted}.`, {
+          action: groups.length
+            ? 'Pass a group id or exact name from availableGroups, or omit groupId to upload as the user.'
+            : 'This profile manages no groups: omit groupId to upload as the user.',
+          availableGroups: groups.map((g) => ({ id: String(g.id), name: g.name })),
+        });
+      else {
+        groupId = wanted;
+        warnings.push("Could not list this profile's groups, so the group was not verified.");
+      }
+    }
     await spoofer.activateProfile(account.id, groupId);
-    if (groupId) await spoofer.fetchGroups(account.id);
+    const session = await checkSession(account.id);
+    if (session !== 'ok')
+      warnings.push(
+        `Roblox session is ${session}: downloads and session uploads will fail. Sign in to this account in Roblox Studio and call import_studio_accounts, or fix it in the app's Accounts page.`,
+      );
     const target = spoofer.getActiveTarget();
-    return { profile: target.accountName, uploadTarget: target.groupName ?? 'user account' };
+    const badKey =
+      (target.uploadAuthMethod === 'personal_key' && account.apiKeyValidated === false) ||
+      (target.uploadAuthMethod === 'group_key' && account.groupApiKeyValidated === false);
+    if (badKey)
+      warnings.push(
+        `The saved ${target.uploadAuthMethod === 'group_key' ? 'group' : 'personal'} Open Cloud API key failed validation, so uploads will fail. Fix it in the app's Accounts page.`,
+      );
+    return {
+      profileId: target.userId,
+      profile: target.accountName,
+      uploadTarget: target.groupName ?? 'user account',
+      groupId: target.groupId === 'none' ? null : target.groupId,
+      uploadAuth: target.uploadAuthMethod,
+      session,
+      warnings,
+    };
+  },
+
+  async import_studio_accounts(args) {
+    const input = z.object({ activateCurrent: z.boolean().optional() }).strict().parse(args);
+    const before = useConfigStore.getState().config;
+    const { selectedUser, selectedGroup } = before.spoofing;
+    const hadProfile = before.accounts.some((a) => a.id === selectedUser);
+    const result = await studioAccounts.importStudioAccounts();
+    const current = result.currentAccountId;
+    // The import may re-select an account on its own; only activateCurrent switches profiles,
+    // and re-selecting the same profile keeps its upload group.
+    const wanted = input.activateCurrent && current ? current : hadProfile ? selectedUser : null;
+    if (wanted) {
+      const group = wanted === selectedUser ? selectedGroup : 'none';
+      const now = useConfigStore.getState().config.spoofing;
+      if (now.selectedUser !== wanted || now.selectedGroup !== group)
+        await spoofer.activateProfile(wanted, group === 'none' ? null : group);
+    }
+    const target = spoofer.getActiveTarget();
+    return {
+      imported: result.users.map((u) => ({
+        id: normalizeId(u.id),
+        name: u.displayName || u.name,
+        username: u.name,
+      })),
+      currentStudioAccount: current,
+      activeProfile:
+        target.userId === 'none'
+          ? null
+          : {
+              id: target.userId,
+              name: target.accountName,
+              groupId: target.groupId === 'none' ? null : target.groupId,
+            },
+      expiredSkipped: result.rejectedCount,
+      failed: result.failedCount,
+      next: result.importedCount
+        ? 'Call select_profile with an imported id to switch, or list_profiles to see every profile.'
+        : 'No signed-in Roblox Studio account was found. Sign in to the account in Roblox Studio, then call this again.',
+    };
   },
 
   async get_history(args) {

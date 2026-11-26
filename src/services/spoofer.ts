@@ -5,6 +5,7 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 
+import { McpError } from '../mcp/errors';
 import {
   configuredPermissions,
   type GrantPermissions,
@@ -270,20 +271,45 @@ export interface ActiveTarget {
   groupName: string | null;
 }
 
+/** Find a saved profile by id, display name or Roblox username (`@` optional, any case). */
+export function findProfile(query: string) {
+  const { accounts } = useConfigStore.getState().config;
+  const wanted = query.trim().replace(/^@/, '').toLowerCase();
+  const byId = accounts.find((a) => a.id === wanted);
+  if (byId) return byId;
+  const users = loadCachedUsers();
+  const matches = accounts.filter(
+    (a) =>
+      a.name.toLowerCase() === wanted ||
+      users.some((u) => normalizeId(u.id) === a.id && u.name?.toLowerCase() === wanted),
+  );
+  if (matches.length === 1) return matches[0];
+  const list = (matches.length ? matches : accounts).map((a) => `${a.name} (${a.id})`).join(', ');
+  throw matches.length
+    ? new McpError('INVALID_INPUT', `Profile "${query}" is ambiguous: ${list}.`, {
+        action: 'Pass the profile id instead.',
+      })
+    : new McpError('NOT_FOUND', `Profile not found: ${query}. Saved profiles: ${list || 'none'}.`, {
+        action:
+          'Use an id, name or @username from list_profiles. To add an account, sign in to it in Roblox Studio and call import_studio_accounts.',
+      });
+}
+
 export function getActiveTarget(
   options: { profile?: string; groupId?: string | null } = {},
 ): ActiveTarget {
   const { config, accountSecrets } = useConfigStore.getState();
-  const wanted = options.profile?.toLowerCase();
-  const accountId = wanted
-    ? config.accounts.find((a) => a.id === wanted || a.name.toLowerCase() === wanted)?.id
+  const accountId = options.profile
+    ? findProfile(options.profile).id
     : config.spoofing.selectedUser;
   if (!accountId) throw new Error('Profile not found');
+  // Another profile never inherits the active profile's group: it may not belong to it.
+  const inheritedGroup =
+    accountId === config.spoofing.selectedUser ? config.spoofing.selectedGroup : 'none';
   const s = {
     ...config.spoofing,
     selectedUser: accountId,
-    selectedGroup:
-      options.groupId === undefined ? config.spoofing.selectedGroup : (options.groupId ?? 'none'),
+    selectedGroup: options.groupId === undefined ? inheritedGroup : (options.groupId ?? 'none'),
   };
   const isGroup = s.selectedGroup !== 'none';
   const secrets = accountSecrets[s.selectedUser] ?? {};
@@ -350,7 +376,8 @@ export async function setUploadGroup(groupId: string | null) {
   });
 }
 
-export async function fetchGroups(accountId?: string): Promise<RobloxGroup[]> {
+/** `fresh` throws instead of falling back to the cache, so `[]` means "no groups". */
+export async function fetchGroups(accountId?: string, fresh = false): Promise<RobloxGroup[]> {
   const store = useConfigStore.getState();
   const userId = accountId ?? store.config.spoofing.selectedUser;
   const cookie =
@@ -358,7 +385,10 @@ export async function fetchGroups(accountId?: string): Promise<RobloxGroup[]> {
     store.accountSecrets[userId]?.cookie ||
     '';
   const cached = loadCachedGroups(userId);
-  if (!cookie || !isTauriRuntime()) return cached;
+  if (!cookie || !isTauriRuntime()) {
+    if (fresh) throw new Error('Groups cannot be listed without a session.');
+    return cached;
+  }
   try {
     const raw = await invoke<RobloxGroup[]>('get_manageable_groups', { cookie });
     const icons = await invoke<Record<string, string>>('get_group_icons_batch', {
@@ -369,6 +399,7 @@ export async function fetchGroups(accountId?: string): Promise<RobloxGroup[]> {
     return groups;
   } catch (e) {
     addDebugLog('warn', ['get_manageable_groups failed', e]);
+    if (fresh) throw e;
     return cached;
   }
 }

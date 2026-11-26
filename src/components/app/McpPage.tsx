@@ -58,6 +58,7 @@ const KNOWN_TOOLS = [
   'replace_ids',
   'list_profiles',
   'select_profile',
+  'import_studio_accounts',
   'get_history',
 ];
 
