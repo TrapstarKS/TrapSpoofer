@@ -302,7 +302,7 @@ fn scene_bundle_schema() -> Value {
 }
 
 fn cancel_job_schema() -> Value {
-    json!({"type":"object","properties":{"jobId":{"type":"string","format":"uuid"}},"additionalProperties":false})
+    json!({"type":"object","properties":{"jobId":{"type":"string","format":"uuid"},"force":{"type":"boolean","description":"Abort in-flight work immediately and free the job slot. Use when get_job reports health.stalled or cancel did not finish."}},"additionalProperties":false})
 }
 
 pub const TOOLS: &[ToolDef] = &[
@@ -345,13 +345,13 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "get_job",
-        description: "Progress/results of spoof, publish or permission jobs: per-asset IDs, cache hits, moderation (rejections include source file/hash and Roblox's text), permission status (granted/failed/rate_limited/not_requested), path mappings and failures. Accepts historical jobId; waitSeconds<=600 or waitUntilDone.",
+        description: "Progress/results of spoof, publish or permission jobs: per-asset IDs, cache hits, moderation (rejections include source file/hash and Roblox's text), permission status (granted/failed/rate_limited/not_requested), path mappings and failures. Accepts historical jobId; waitSeconds<=600 or waitUntilDone. Live jobs include health {idleSeconds, stalled}: stalled means no asset progressed for 5 minutes; then cancel_job with force:true.",
         timeout_secs: 110,
         schema: job_schema,
     },
     ToolDef {
         name: "cancel_job",
-        description: "Cancel a download, scene bundle or spoof job. Optional jobId scopes the cancellation; completed local files are preserved.",
+        description: "Cancel a download, scene bundle, publish or spoof job; in-flight assets stop immediately and are reported as cancelled. Optional jobId scopes it; force:true also frees a stuck job slot. Completed assets and files are kept.",
         timeout_secs: 20,
         schema: cancel_job_schema,
     },

@@ -1,6 +1,6 @@
 [package]
 name         = "app"
-version      = "3.7.0"
+version      = "3.7.1"
 authors      = ["Trapstar", "IncredibroXP <incredibroxpdev@gmail.com>"]
 description  = "TrapSpoofer - Roblox asset spoofer"
 edition      = "2021"

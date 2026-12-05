@@ -56,6 +56,7 @@ macro_rules! specta_commands {
             crate::commands::ipc::job::spoofer_resume,
             crate::commands::ipc::job::spoofer_cancel,
             crate::commands::ipc::job::force_reset_spoofer_job,
+            crate::commands::ipc::job::spoofer_job_status,
             crate::commands::ipc::logging::append_debug_log,
             crate::commands::ipc::logging::open_logs_folder,
             crate::commands::ipc::logging::open_plugins_folder,

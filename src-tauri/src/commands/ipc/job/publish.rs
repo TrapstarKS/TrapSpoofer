@@ -1,5 +1,8 @@
 use super::animation::{self, AnimationInfo};
-use super::state::{begin_spoofer_job, finish_spoofer_job, wait_if_paused};
+use super::state::{begin_spoofer_job, cancellation, finish_spoofer_job, wait_if_paused};
+
+/// Hard cap per published file (upload + moderation polling + permissions).
+const PUBLISH_FILE_TIMEOUT_SECS: u64 = 600;
 use super::types::SpooferActionRequest;
 use crate::commands::spoofer::mesh::{prepare_upload, MeshBounds};
 use crate::commands::spoofer::permissions::{
@@ -829,7 +832,7 @@ async fn run_publish_job(
         }
         let _ = app
             .emit("spoofer-status", json!({"jobId":job_id,"id":file.path,"status":"processing"}));
-        let outcome = publish_one(
+        let publish = publish_one(
             app,
             data,
             file,
@@ -840,8 +843,16 @@ async fn run_publish_job(
             cookie,
             api_key,
             &csrf,
-        )
-        .await;
+        );
+        let outcome = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(PUBLISH_FILE_TIMEOUT_SECS), publish) => {
+                result.unwrap_or_else(|_| Err(format!("Timed out after {PUBLISH_FILE_TIMEOUT_SECS}s; giving up so the job can finish")))
+            }
+            () = cancellation(job_id) => {
+                cancelled = true;
+                break;
+            }
+        };
         let mut result = match outcome {
             Ok(value) => value,
             Err(error) => {
@@ -865,7 +876,15 @@ async fn run_publish_job(
             break;
         }
         let permission = if let Some(grant) = &data.grant_permissions {
-            permission_status(app, asset_id, grant, cookie, api_key).await
+            tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(60), permission_status(app, asset_id, grant, cookie, api_key)) => {
+                    result.unwrap_or_else(|_| json!({"status":"failed","reason":"Permission grant timed out"}))
+                }
+                () = cancellation(job_id) => {
+                    cancelled = true;
+                    break;
+                }
+            }
         } else {
             json!({"status":"not_requested"})
         };
@@ -935,6 +954,7 @@ fn log_result(app: &AppHandle, path: &Path, result: &Value) {
 }
 
 fn emit_progress(app: &AppHandle, job_id: &str, current: usize, total: usize) {
+    super::state::mark_progress(job_id);
     let _=app.emit("spoofer-progress",json!({"jobId":job_id,"current":current,"total":total,"progress":if total==0{100}else{current*100/total}}));
 }
 

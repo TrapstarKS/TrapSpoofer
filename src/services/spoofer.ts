@@ -890,7 +890,7 @@ export async function forceReset() {
   spoofer.setIsSpoofing(false);
   spoofer.setActiveSpooferJobId(null);
   spoofer.setIsJobPaused(false);
-  useSpooferStore.setState({ jobTarget: null, lastJobTarget: null });
+  useSpooferStore.setState({ jobTarget: null, lastJobTarget: null, isPreparingJob: false });
 }
 
 /** Resolves true when no job is running (or false on timeout). */

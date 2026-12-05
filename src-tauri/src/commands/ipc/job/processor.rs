@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Semaphore;
 
-use super::state::{finish_spoofer_job, wait_if_paused};
+use super::state::{cancellation, finish_spoofer_job, is_stopped, mark_progress, wait_if_paused};
 use super::types::{AssetDetails, SpooferActionRequest};
 use crate::commands::ipc::{append_log_entry, logging, redact_log_message};
 
@@ -101,13 +101,15 @@ impl JobContext {
         }
         self.log(&format!("Finishing {} universe permission grant(s)...", tasks.len()), "info");
         let drain = async { while tasks.join_next().await.is_some() {} };
-        if tokio::time::timeout(
-            std::time::Duration::from_secs(PERMISSION_DRAIN_TIMEOUT_SECS),
-            drain,
-        )
-        .await
-        .is_err()
-        {
+        let finished = tokio::select! {
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(PERMISSION_DRAIN_TIMEOUT_SECS),
+                drain,
+            ) => result.is_ok(),
+            () = cancellation(&self.job_id) => false,
+        };
+        if !finished {
+            tasks.abort_all();
             self.log("Some universe permission grants did not finish in time.", "warn");
         }
     }
@@ -141,6 +143,7 @@ impl JobContext {
     }
 
     fn transition(&self, asset_id: &str, stage: &str, message: &str) {
+        mark_progress(&self.job_id);
         let _ = self.app.emit(
             "spoofer-asset-status",
             serde_json::json!({
@@ -270,6 +273,32 @@ async fn resolve_creator_place_ids(ctx: Arc<JobContext>, asset_id: String) -> Ve
     }
     ctx.creator_place_ids_cache.insert(cache_key, fallback_ids.clone());
     fallback_ids
+}
+
+/// Per-asset cap for end-of-job permission checks, so a slow Roblox endpoint
+/// cannot keep a finished job "running" for minutes per asset.
+const PERMISSION_STATUS_TIMEOUT_SECS: u64 = 30;
+
+async fn bounded_permission_status(
+    app: &AppHandle,
+    asset_id: &str,
+    grant: &super::publish::GrantPermissions,
+    ctx: &JobContext,
+) -> serde_json::Value {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(PERMISSION_STATUS_TIMEOUT_SECS),
+        crate::commands::spoofer::permissions::permission_status(
+            app,
+            asset_id,
+            grant,
+            &ctx.cookie,
+            &ctx.api_key,
+        ),
+    )
+    .await
+    .unwrap_or_else(
+        |_| serde_json::json!({"status": "failed", "reason": "Permission check timed out"}),
+    )
 }
 
 fn result_stage(result: &serde_json::Value) -> &'static str {
@@ -1232,13 +1261,20 @@ pub async fn process_spoofer_action(
                 }
                 };
 
-                if tokio::time::timeout(
-                    std::time::Duration::from_secs(PER_ASSET_TIMEOUT_SECS),
-                    task_body,
-                )
-                .await
-                .is_err()
-                {
+                // Racing against cancellation drops the in-flight work (and its
+                // global concurrency permits) right away; the loop after the
+                // stream records the asset as cancelled.
+                let timed_out = tokio::select! {
+                    result = tokio::time::timeout(
+                        std::time::Duration::from_secs(PER_ASSET_TIMEOUT_SECS),
+                        task_body,
+                    ) => result.is_err(),
+                    () = cancellation(&ctx_for_timeout.job_id) => {
+                        ctx_for_timeout.interrupted.store(true, Ordering::Relaxed);
+                        false
+                    }
+                };
+                if timed_out {
 
                     if ctx_for_timeout.replacements.contains_key(&asset_id_for_timeout) {
                         ctx_for_timeout.log(
@@ -1276,14 +1312,10 @@ pub async fn process_spoofer_action(
     ctx.drain_permission_grants().await;
     if let (Some(ids), Some(grant)) = (&data.permission_asset_ids, &data.grant_permissions) {
         for id in ids {
-            let permission = crate::commands::spoofer::permissions::permission_status(
-                &app,
-                id,
-                grant,
-                &ctx.cookie,
-                &ctx.api_key,
-            )
-            .await;
+            if is_stopped(&job_id) {
+                break;
+            }
+            let permission = bounded_permission_status(&app, id, grant, &ctx).await;
             ctx.record_result(
                 serde_json::json!({"id":id,"type":"permission","name":format!("Asset {id}"),
                 "assetId":id,"newId":id,"success":permission["status"]=="granted",
@@ -1326,19 +1358,15 @@ pub async fn process_spoofer_action(
             if result["type"] == "permission" {
                 continue;
             }
+            if is_stopped(&job_id) {
+                break;
+            }
             let Some(new_id) =
                 result.get("newId").and_then(serde_json::Value::as_str).map(str::to_string)
             else {
                 continue;
             };
-            result["permission"] = crate::commands::spoofer::permissions::permission_status(
-                &app,
-                &new_id,
-                grant,
-                &ctx.cookie,
-                &ctx.api_key,
-            )
-            .await;
+            result["permission"] = bounded_permission_status(&app, &new_id, grant, &ctx).await;
         }
     }
     let final_replacements: serde_json::Map<String, serde_json::Value> =

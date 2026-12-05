@@ -79,3 +79,32 @@ pub fn force_reset_spoofer_job() {
         *control = state::SpooferControl::default();
     }
 }
+
+#[derive(serde::Serialize, specta::Type)]
+pub struct SpooferJobStatus {
+    #[serde(rename = "jobId")]
+    pub job_id: Option<String>,
+    pub paused: bool,
+    pub cancelled: bool,
+    /// Seconds since the running job last reported progress.
+    #[serde(rename = "idleSeconds")]
+    pub idle_seconds: Option<u32>,
+}
+
+/// Backend view of the job slot, independent of the UI store, so callers can
+/// detect a stalled job or a slot that is still held after the UI gave up.
+#[tauri::command]
+#[specta::specta]
+#[must_use]
+pub fn spoofer_job_status() -> SpooferJobStatus {
+    let control = state::spoofer_control().lock().ok();
+    SpooferJobStatus {
+        job_id: control.as_ref().and_then(|c| c.active_job_id.clone()),
+        paused: control.as_ref().is_some_and(|c| c.paused),
+        cancelled: control.as_ref().is_some_and(|c| c.cancelled),
+        idle_seconds: control
+            .as_ref()
+            .and_then(|c| c.last_progress_at)
+            .map(|at| u32::try_from(at.elapsed().as_secs()).unwrap_or(u32::MAX)),
+    }
+}

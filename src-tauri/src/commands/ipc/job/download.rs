@@ -1,4 +1,4 @@
-use super::state::{finish_spoofer_job, wait_if_paused};
+use super::state::{cancellation, finish_spoofer_job, mark_progress, wait_if_paused};
 use super::types::SpooferActionRequest;
 use crate::commands::spoofer::download::originals::{
     cached_original, prepare_directory, save_original,
@@ -72,19 +72,11 @@ fn record_result(
     let _ =
         app.emit("spoofer-asset-result", serde_json::json!({"jobId": job_id, "result": result}));
     results.push(result);
+    mark_progress(job_id);
     let _ = app.emit(
         "spoofer-progress",
         serde_json::json!({"jobId": job_id, "current": results.len(), "total": total}),
     );
-}
-
-async fn cancellation(job_id: &str) {
-    loop {
-        if wait_if_paused(job_id).await.is_err() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
 }
 
 async fn download_one(

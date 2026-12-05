@@ -56,6 +56,33 @@ const outputDirectory = z
     'outputDir must be an absolute path without parent traversal',
   );
 
+interface BackendJobStatus {
+  jobId: string | null;
+  paused: boolean;
+  cancelled: boolean;
+  idleSeconds: number | null;
+}
+
+/** No asset changed stage for this long: treat the job as stuck. */
+const STALL_SECONDS = 300;
+
+async function jobHealth(running: boolean) {
+  const backend = await invoke<BackendJobStatus>('spoofer_job_status').catch(() => null);
+  if (!backend?.jobId) return undefined;
+  const stalled = !backend.paused && (backend.idleSeconds ?? 0) >= STALL_SECONDS;
+  return {
+    backendJobId: backend.jobId,
+    idleSeconds: backend.idleSeconds,
+    cancelRequested: backend.cancelled,
+    stalled,
+    hint: stalled
+      ? 'No progress for over 5 minutes. Call cancel_job with force:true; completed assets are kept and retry_failed can resume the rest.'
+      : running
+        ? undefined
+        : 'Backend still holds a job the UI finished; call cancel_job with force:true to free the slot.',
+  };
+}
+
 async function requireExplicitStudio(sessionId: string) {
   const health = await invoke<{ sessionId?: string; synced?: boolean }>(
     'get_studio_health_status',
@@ -938,16 +965,29 @@ export const handlers: Record<string, ToolHandler> = {
       if (!job) throw new Error('Job not found');
       return jobResponse(historicalJob(job), input);
     }
-    return jobResponse(snapshot, input);
+    return { ...jobResponse(snapshot, input), health: await jobHealth(snapshot.running) };
   },
 
   async cancel_job(args) {
-    const input = z.object({ jobId: z.string().uuid().optional() }).strict().parse(args);
+    const input = z
+      .object({ jobId: z.string().uuid().optional(), force: z.boolean().optional() })
+      .strict()
+      .parse(args);
     const bundle = await cancelSceneBundle(input.jobId);
     if (bundle) return bundle;
-    if (input.jobId && spoofer.jobSnapshot().jobId !== input.jobId)
+    const backend = await invoke<BackendJobStatus>('spoofer_job_status').catch(() => ({
+      jobId: null,
+    }));
+    const uiJobId = spoofer.jobSnapshot().jobId;
+    if (input.jobId && uiJobId !== input.jobId && backend.jobId !== input.jobId)
       return { cancelled: false, jobId: input.jobId };
-    return { cancelled: await spoofer.cancelJob(), jobId: spoofer.jobSnapshot().jobId };
+    // Force stop aborts in-flight work and frees the job slot; also used when the
+    // backend still holds a job the UI no longer tracks.
+    if (input.force || (backend.jobId && backend.jobId !== uiJobId)) {
+      await spoofer.forceReset();
+      return { cancelled: true, forced: true, jobId: backend.jobId ?? uiJobId };
+    }
+    return { cancelled: await spoofer.cancelJob(), jobId: uiJobId };
   },
 
   async push_to_studio(args, ctx) {
