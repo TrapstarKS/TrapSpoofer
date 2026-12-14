@@ -4,14 +4,15 @@ use super::state::{begin_spoofer_job, cancellation, finish_spoofer_job, wait_if_
 /// Hard cap per published file (upload + moderation polling + permissions).
 const PUBLISH_FILE_TIMEOUT_SECS: u64 = 600;
 use super::types::SpooferActionRequest;
-use crate::commands::spoofer::mesh::{prepare_upload, MeshBounds};
+use crate::commands::spoofer::mesh::{prepare_upload, MeshBounds, PreparedMesh};
 use crate::commands::spoofer::permissions::{
-    permission_status, sanitize_response, validate_permission_targets,
+    permission_status, request_concurrency, sanitize_response, validate_permission_targets,
 };
 use crate::commands::spoofer::upload_auth::UploadAuth;
 use crate::commands::spoofer::{publish_asset_with_hooks, PublishHooks};
 use crate::commands::AnyValue;
 use base64::Engine;
+use futures::stream::{self, StreamExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -172,8 +173,15 @@ async fn read_local(file: &PublishFile) -> Result<(PathBuf, Vec<u8>, &'static st
         return Err("Choose a nonempty regular file no larger than 20 MiB".into());
     }
     let kind = kind_from_path(&path, file.asset_type.as_deref())?;
-    let mut bytes = tokio::fs::read(&path).await.map_err(|_| "Could not read local file")?;
-    validate_payload(&path, &bytes, kind)?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| "Could not read local file")?;
+    let validated_path = path.clone();
+    let (mut bytes, validation) = tokio::task::spawn_blocking(move || {
+        let validation = validate_payload(&validated_path, &bytes, kind);
+        (bytes, validation)
+    })
+    .await
+    .map_err(|_| "Could not validate local file")?;
+    validation?;
     if path
         .extension()
         .and_then(|value| value.to_str())
@@ -253,90 +261,181 @@ pub async fn inspect_publish_files(
         return Err("Inspect at most 1000 files at a time".into());
     }
     let cache_path = app.path().app_data_dir()?.join("publish-cache.sqlite3");
-    let mut result = Vec::new();
-    for file in files {
-        let name = file.name.clone().unwrap_or_else(|| {
-            Path::new(&file.path)
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Asset")
-                .into()
-        });
-        let mut inspection = PublishFileInspection {
-            path: file.path.clone(),
-            name,
-            asset_type: String::new(),
-            size: 0,
-            sha256: None,
-            cache_hit: false,
-            cached_asset_id: None,
-            error: None,
-            warnings: vec![],
-            bounds: None,
-            source_bounds: None,
-            axis_conversion: None,
-            animation: None,
-        };
-        match read_local(&file).await {
-            Ok((path, bytes, kind)) => {
-                let hash = hex::encode(Sha256::digest(&bytes));
-                inspection.asset_type = kind.into();
-                inspection.size = bytes.len() as u64;
-                inspection.sha256 = Some(hash.clone());
-                match cache_read(
-                    &cache_path,
-                    &cache_key(
-                        &hash,
-                        profile_id.as_deref(),
-                        group_id.as_deref(),
-                        kind,
-                        normalize_center.unwrap_or(false),
-                    ),
-                ) {
-                    Ok(Some(cached)) => {
-                        inspection.cache_hit = cached.asset_id.is_some()
-                            || cached.operation_path.is_some()
-                            || cached.uncertain;
-                        inspection.cached_asset_id = cached.asset_id;
-                        if cached.uncertain {
-                            inspection.warnings.push("An earlier request has an uncertain outcome; verify Creator Hub before retrying".into());
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => inspection.error = Some(error),
-                }
-                let ext = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
-                if kind == "Animation" {
-                    match animation::prepare(&bytes) {
-                        Ok(clip) => {
-                            inspection.animation = Some(clip.info);
-                            inspection.warnings.extend(clip.warnings);
-                        }
-                        Err(error) => inspection.error = Some(error),
-                    }
-                }
-                if kind == "Mesh" {
-                    match prepare_upload(&bytes, ext, normalize_center.unwrap_or(false)) {
-                        Ok(mesh) => {
-                            if mesh.bytes.len() as u64 > MAX_UPLOAD_BYTES {
-                                inspection.error = Some("Converted file exceeds Roblox's 20 MiB upload limit".into());
-                            }
-                            inspection.bounds = Some(mesh.bounds);
-                            inspection.source_bounds = Some(mesh.source_bounds);
-                            inspection.axis_conversion = Some(mesh.axis_conversion);
-                            inspection.warnings.extend(mesh.warnings);
-                            inspection.warnings.push("Inspection bounds are local source/default-pose previews using numeric Studs scale. Published bounds are measured from the uploaded Roblox mesh after import".into());
-                        }
-                        Err(error) if normalize_center.unwrap_or(false) => inspection.error = Some(error),
-                        Err(error) => inspection.warnings.push(format!("Local mesh bounds unavailable; uploaded Roblox geometry will be measured: {error}")),
-                    }
-                }
+    let scope = InspectionScope {
+        cache_path,
+        profile_id,
+        group_id,
+        normalize_center: normalize_center.unwrap_or(false),
+    };
+    let scope = &scope;
+    let inspections = stream::iter(files)
+        .map(|file| inspect_one(file, scope))
+        .buffered(INSPECTION_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    Ok(inspections)
+}
+
+/// Files inspected at once. Inspection is local (disk, hashing, mesh and
+/// animation parsing) and makes no Roblox requests.
+const INSPECTION_CONCURRENCY: usize = 4;
+
+struct InspectionScope {
+    cache_path: PathBuf,
+    profile_id: Option<String>,
+    group_id: Option<String>,
+    normalize_center: bool,
+}
+
+fn blank_inspection(file: &PublishFile) -> PublishFileInspection {
+    let name = file.name.clone().unwrap_or_else(|| {
+        Path::new(&file.path).file_stem().and_then(|name| name.to_str()).unwrap_or("Asset").into()
+    });
+    PublishFileInspection {
+        path: file.path.clone(),
+        name,
+        asset_type: String::new(),
+        size: 0,
+        sha256: None,
+        cache_hit: false,
+        cached_asset_id: None,
+        error: None,
+        warnings: vec![],
+        bounds: None,
+        source_bounds: None,
+        axis_conversion: None,
+        animation: None,
+    }
+}
+
+async fn inspect_one(file: PublishFile, scope: &InspectionScope) -> PublishFileInspection {
+    let mut inspection = blank_inspection(&file);
+    let (path, bytes, kind) = match read_local(&file).await {
+        Ok(local) => local,
+        Err(error) => {
+            inspection.error = Some(error);
+            return inspection;
+        }
+    };
+    let cache_path = scope.cache_path.clone();
+    let profile_id = scope.profile_id.clone();
+    let group_id = scope.group_id.clone();
+    let normalize_center = scope.normalize_center;
+    tokio::task::spawn_blocking(move || {
+        inspect_bytes(
+            &mut inspection,
+            &cache_path,
+            &path,
+            &bytes,
+            kind,
+            profile_id.as_deref(),
+            group_id.as_deref(),
+            normalize_center,
+        );
+        inspection
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let mut inspection = blank_inspection(&file);
+        inspection.error = Some("Could not inspect this file".into());
+        inspection
+    })
+}
+
+fn inspect_bytes(
+    inspection: &mut PublishFileInspection,
+    cache_path: &Path,
+    path: &Path,
+    bytes: &[u8],
+    kind: &str,
+    profile_id: Option<&str>,
+    group_id: Option<&str>,
+    normalize_center: bool,
+) {
+    let hash = hex::encode(Sha256::digest(bytes));
+    inspection.asset_type = kind.into();
+    inspection.size = bytes.len() as u64;
+    inspection.sha256 = Some(hash.clone());
+    match cache_read(cache_path, &cache_key(&hash, profile_id, group_id, kind, normalize_center)) {
+        Ok(Some(cached)) => {
+            inspection.cache_hit =
+                cached.asset_id.is_some() || cached.operation_path.is_some() || cached.uncertain;
+            inspection.cached_asset_id = cached.asset_id;
+            if cached.uncertain {
+                inspection.warnings.push("An earlier request has an uncertain outcome; verify Creator Hub before retrying".into());
+            }
+        }
+        Ok(None) => {}
+        Err(error) => inspection.error = Some(error),
+    }
+    let ext = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
+    if kind == "Animation" {
+        match animation::prepare(bytes) {
+            Ok(clip) => {
+                inspection.animation = Some(clip.info);
+                inspection.warnings.extend(clip.warnings);
             }
             Err(error) => inspection.error = Some(error),
         }
-        result.push(inspection);
     }
-    Ok(result)
+    if kind == "Mesh" {
+        match prepare_upload(bytes, ext, normalize_center) {
+            Ok(mesh) => {
+                if mesh.bytes.len() as u64 > MAX_UPLOAD_BYTES {
+                    inspection.error =
+                        Some("Converted file exceeds Roblox's 20 MiB upload limit".into());
+                }
+                inspection.bounds = Some(mesh.bounds);
+                inspection.source_bounds = Some(mesh.source_bounds);
+                inspection.axis_conversion = Some(mesh.axis_conversion);
+                inspection.warnings.extend(mesh.warnings);
+                inspection.warnings.push("Inspection bounds are local source/default-pose previews using numeric Studs scale. Published bounds are measured from the uploaded Roblox mesh after import".into());
+            }
+            Err(error) if normalize_center => inspection.error = Some(error),
+            Err(error) => inspection.warnings.push(format!(
+                "Local mesh bounds unavailable; uploaded Roblox geometry will be measured: {error}"
+            )),
+        }
+    }
+}
+
+/// Hash plus mesh and animation preparation for a file about to be published.
+struct PreparedLocal {
+    bytes: Vec<u8>,
+    hash: String,
+    mesh: Option<PreparedMesh>,
+    clip: Option<animation::PreparedAnimation>,
+    warnings: Vec<String>,
+}
+
+fn prepare_local(
+    bytes: Vec<u8>,
+    extension: &str,
+    kind: &str,
+    normalize_center: bool,
+) -> Result<PreparedLocal, String> {
+    let hash = hex::encode(Sha256::digest(&bytes));
+    let mut warnings = Vec::new();
+    let mesh = if kind == "Mesh" {
+        match prepare_upload(&bytes, extension, normalize_center) {
+            Ok(mesh) => Some(mesh),
+            Err(error) if normalize_center => return Err(error),
+            Err(error) => {
+                warnings.push(format!("Local mesh bounds unavailable: {error}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(mesh) = &mesh {
+        warnings.extend_from_slice(&mesh.warnings);
+    }
+    let clip = if kind == "Animation" { Some(animation::prepare(&bytes)?) } else { None };
+    if let Some(clip) = &clip {
+        warnings.extend_from_slice(&clip.warnings);
+    }
+    Ok(PreparedLocal { bytes, hash, mesh, clip, warnings })
 }
 
 #[tauri::command]
@@ -822,7 +921,7 @@ async fn run_publish_job(
     };
     let cache_path = app_data.join("publish-cache.sqlite3");
     let staging = app_data.join("downloads").join("local-publish").join(job_id);
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(total);
     let mut cancelled = false;
     let mut replacements = serde_json::Map::new();
     for file in &files {
@@ -870,28 +969,37 @@ async fn run_publish_job(
         results.push(result);
         emit_progress(app, job_id, results.len(), total);
     }
-    for asset_id in &permission_ids {
-        if wait_if_paused(job_id).await.is_err() {
-            cancelled = true;
-            break;
+    if !cancelled && !permission_ids.is_empty() {
+        // Owned ids keep the spawned job future `Send`: a closure over `&String`
+        // is not general enough once it sits inside `async_runtime::spawn`.
+        let statuses = stream::iter(permission_ids.iter().cloned())
+            .map(|asset_id| async move {
+                if wait_if_paused(job_id).await.is_err() {
+                    return None;
+                }
+                let Some(grant) = &data.grant_permissions else {
+                    return Some(json!({"status":"not_requested"}));
+                };
+                tokio::select! {
+                    result = tokio::time::timeout(Duration::from_secs(60), permission_status(app, &asset_id, grant, cookie, api_key)) => {
+                        Some(result.unwrap_or_else(|_| json!({"status":"failed","reason":"Permission grant timed out"})))
+                    }
+                    () = cancellation(job_id) => None,
+                }
+            })
+            .buffered(request_concurrency());
+        let mut statuses = std::pin::pin!(statuses);
+        let mut asset_ids = permission_ids.iter();
+        while let Some(permission) = statuses.next().await {
+            let (Some(permission), Some(asset_id)) = (permission, asset_ids.next()) else {
+                cancelled = true;
+                break;
+            };
+            let result = json!({"jobId":job_id,"id":asset_id,"assetId":asset_id,"newId":asset_id,"type":"permission","name":format!("Asset {asset_id}"),"success":permission["status"]=="granted","errorReason":permission.get("reason"),"permission":permission});
+            log_result(app, &log_path, &result);
+            results.push(result);
+            emit_progress(app, job_id, results.len(), total);
         }
-        let permission = if let Some(grant) = &data.grant_permissions {
-            tokio::select! {
-                result = tokio::time::timeout(Duration::from_secs(60), permission_status(app, asset_id, grant, cookie, api_key)) => {
-                    result.unwrap_or_else(|_| json!({"status":"failed","reason":"Permission grant timed out"}))
-                }
-                () = cancellation(job_id) => {
-                    cancelled = true;
-                    break;
-                }
-            }
-        } else {
-            json!({"status":"not_requested"})
-        };
-        let result = json!({"jobId":job_id,"id":asset_id,"assetId":asset_id,"newId":asset_id,"type":"permission","name":format!("Asset {asset_id}"),"success":permission["status"]=="granted","errorReason":permission.get("reason"),"permission":permission});
-        log_result(app, &log_path, &result);
-        results.push(result);
-        emit_progress(app, job_id, results.len(), total);
     }
     if cancelled {
         for file in files.iter().skip(results.len().min(files.len())) {
@@ -955,7 +1063,7 @@ fn log_result(app: &AppHandle, path: &Path, result: &Value) {
 
 fn emit_progress(app: &AppHandle, job_id: &str, current: usize, total: usize) {
     super::state::mark_progress(job_id);
-    let _=app.emit("spoofer-progress",json!({"jobId":job_id,"current":current,"total":total,"progress":if total==0{100}else{current*100/total}}));
+    let _=app.emit("spoofer-progress",json!({"jobId":job_id,"current":current,"total":total,"progress":(current*100).checked_div(total).unwrap_or(100)}));
 }
 
 async fn publish_one(
@@ -971,33 +1079,18 @@ async fn publish_one(
     csrf: &str,
 ) -> Result<Value, String> {
     let (path, bytes, kind) = read_local(file).await?;
-    let hash = hex::encode(Sha256::digest(&bytes));
     let normalize_center = data.normalize_center.unwrap_or(false) && kind == "Mesh";
-    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
-    let mut warnings = Vec::new();
-    let mesh = if kind == "Mesh" {
-        match prepare_upload(&bytes, extension, normalize_center) {
-            Ok(mesh) => Some(mesh),
-            Err(error) if normalize_center => return Err(error),
-            Err(error) => {
-                warnings.push(format!("Local mesh bounds unavailable: {error}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let extension =
+        path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_owned();
+    let preparation = tokio::task::spawn_blocking(move || {
+        prepare_local(bytes, &extension, kind, normalize_center)
+    });
+    let PreparedLocal { bytes, hash, mesh, clip, warnings } =
+        preparation.await.map_err(|_| "Could not prepare local file")??;
     let mut bounds = None;
     let source_bounds = mesh.as_ref().map(|mesh| mesh.source_bounds);
     let mut axis_conversion = mesh.as_ref().map(|mesh| mesh.axis_conversion.clone());
-    if let Some(mesh) = &mesh {
-        warnings.extend(mesh.warnings.clone());
-    }
-    let clip = if kind == "Animation" { Some(animation::prepare(&bytes)?) } else { None };
     let animation_info = clip.as_ref().map(|clip| clip.info.clone());
-    if let Some(clip) = &clip {
-        warnings.extend(clip.warnings.clone());
-    }
     let key = cache_key(&hash, user_id, data.group_id.as_deref(), kind, normalize_center);
     let previous = cache_read(cache_path, &key)?;
     let cache_hit = previous.as_ref().is_some_and(|cached| {
@@ -1247,6 +1340,64 @@ mod tests {
             Some("operations/test")
         );
         let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn local_preparation_hashes_bytes_and_keeps_failure_rules() {
+        let image = prepare_local(b"payload".to_vec(), "png", "Image", false).expect("image");
+        assert_eq!(image.hash, hex::encode(Sha256::digest(b"payload")));
+        assert_eq!(image.bytes, b"payload");
+        assert!(image.mesh.is_none() && image.clip.is_none() && image.warnings.is_empty());
+        let mesh = prepare_local(b"junk".to_vec(), "glb", "Mesh", false).expect("lenient mesh");
+        assert!(mesh.mesh.is_none());
+        let warned = mesh.warnings.iter().any(|warning| warning.starts_with("Local mesh bounds"));
+        assert!(warned);
+        assert!(prepare_local(b"junk".to_vec(), "glb", "Mesh", true).is_err());
+        assert!(prepare_local(b"not a clip".to_vec(), "rbxm", "Animation", false).is_err());
+    }
+    #[tokio::test]
+    async fn inspection_keeps_input_order_and_reports_errors_per_file() {
+        let directory =
+            std::env::temp_dir().join(format!("trap-inspect-order-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.expect("directory");
+        let image_bytes = b"\x89PNG\r\n\x1a\nrest";
+        let image = directory.join("b.png");
+        tokio::fs::write(&image, image_bytes).await.expect("image");
+        let broken = directory.join("a.png");
+        tokio::fs::write(&broken, b"not an image").await.expect("broken");
+        let missing = directory.join("gone.png");
+        let cache_path = directory.join("cache.sqlite3");
+        let scope = InspectionScope {
+            cache_path: cache_path.clone(),
+            profile_id: Some("1".into()),
+            group_id: None,
+            normalize_center: false,
+        };
+        let files = [&image, &broken, &missing].map(|path| PublishFile {
+            path: path.to_string_lossy().into_owned(),
+            asset_type: None,
+            name: None,
+            description: None,
+        });
+        let inspected: Vec<_> = stream::iter(files)
+            .map(|file| inspect_one(file, &scope))
+            .buffered(INSPECTION_CONCURRENCY)
+            .collect()
+            .await;
+        assert_eq!(
+            inspected.iter().map(|inspection| inspection.name.as_str()).collect::<Vec<_>>(),
+            ["b", "a", "gone"]
+        );
+        assert_eq!(inspected[0].asset_type, "Image");
+        assert_eq!(inspected[0].size, image_bytes.len() as u64);
+        assert_eq!(
+            inspected[0].sha256.as_deref(),
+            Some(hex::encode(Sha256::digest(image_bytes)).as_str())
+        );
+        assert!(inspected[0].error.is_none() && !inspected[0].cache_hit);
+        assert!(inspected[1].error.is_some());
+        assert!(inspected[2].error.is_some());
+        assert!(!cache_path.exists(), "inspection must not create a cache file");
+        let _ = tokio::fs::remove_dir_all(directory).await;
     }
     #[test]
     fn moderation_states_remain_pending_until_explicit_approval() {

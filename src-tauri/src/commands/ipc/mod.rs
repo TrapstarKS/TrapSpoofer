@@ -68,7 +68,9 @@ pub(super) fn redact_log_message(message: &str) -> String {
     });
 
     for value in env_vars {
-        redacted = redacted.replace(value, "####");
+        if redacted.contains(value.as_str()) {
+            redacted = redacted.replace(value.as_str(), "####");
+        }
     }
 
     let regexes = REDACTION_REGEXES.get_or_init(|| {
@@ -87,9 +89,30 @@ pub(super) fn redact_log_message(message: &str) -> String {
     });
 
     for (regex, replacement) in regexes {
-        redacted = regex.replace_all(&redacted, *replacement).into_owned();
+        let replaced = match regex.replace_all(&redacted, *replacement) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(value) => Some(value),
+        };
+        if let Some(value) = replaced {
+            redacted = value;
+        }
     }
     redacted
+}
+
+/// Expired log files are swept at most this often; scanning the whole logs
+/// folder on every log line made logging cost grow with the number of jobs.
+const LOG_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn log_cleanup_due(last_cleanup: &std::sync::Mutex<Option<std::time::Instant>>) -> bool {
+    let Ok(mut last) = last_cleanup.lock() else {
+        return false;
+    };
+    if last.is_some_and(|at| at.elapsed() < LOG_CLEANUP_INTERVAL) {
+        return false;
+    }
+    *last = Some(std::time::Instant::now());
+    true
 }
 
 pub fn append_log_entry(
@@ -98,25 +121,65 @@ pub fn append_log_entry(
     source: &str,
     message: &str,
 ) -> crate::error::Result<()> {
+    append_redacted_log_entry(app, level, source, &redact_log_message(message))
+}
+
+/// Same as [`append_log_entry`] for a message that already went through
+/// [`redact_log_message`].
+pub(crate) fn append_redacted_log_entry(
+    app: &AppHandle,
+    level: &str,
+    source: &str,
+    redacted_message: &str,
+) -> crate::error::Result<()> {
+    static LAST_CLEANUP: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let logs_dir = app.path().app_data_dir()?.join("trapspoofer_logs");
-    std::fs::create_dir_all(&logs_dir)?;
-    logging::cleanup_logs_dir(&logs_dir);
-    let file_path = logs_dir.join(format!("debug-{}.txt", chrono::Local::now().format("%Y-%m-%d")));
-    let mut file = OpenOptions::new().create(true).append(true).open(file_path)?;
+    if log_cleanup_due(&LAST_CLEANUP) {
+        std::fs::create_dir_all(&logs_dir)?;
+        logging::cleanup_logs_dir(&logs_dir);
+    }
+    let now = chrono::Local::now();
+    let file_path = logs_dir.join(format!("debug-{}.txt", now.format("%Y-%m-%d")));
+    let mut file = match OpenOptions::new().create(true).append(true).open(&file_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&logs_dir)?;
+            OpenOptions::new().create(true).append(true).open(&file_path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     writeln!(
         file,
         "[{}] [{}] [{}] {}",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        now.format("%Y-%m-%d %H:%M:%S"),
         level.to_uppercase(),
         source,
-        redact_log_message(message)
+        redacted_message
     )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{logging::sanitized_context_pub, redact_log_message};
+    use super::{log_cleanup_due, logging::sanitized_context_pub, redact_log_message};
+
+    #[test]
+    fn log_cleanup_runs_at_most_once_per_interval() {
+        let last = std::sync::Mutex::new(None);
+        assert!(log_cleanup_due(&last));
+        assert!(!log_cleanup_due(&last));
+        if let Some(past) = std::time::Instant::now().checked_sub(super::LOG_CLEANUP_INTERVAL) {
+            *last.lock().expect("cleanup clock") = Some(past);
+            assert!(log_cleanup_due(&last));
+            assert!(!log_cleanup_due(&last));
+        }
+    }
+
+    #[test]
+    fn redaction_leaves_clean_messages_untouched() {
+        let message = "Processing asset 123 (4/10)";
+        assert_eq!(redact_log_message(message), message);
+    }
 
     #[test]
     fn redacts_identifying_paths_and_cookie_values() {

@@ -1,8 +1,10 @@
 import {
+  ArrowDownUp,
   ArrowLeft,
   ArrowRight,
   Eye,
   EyeOff,
+  ListChecks,
   ListTree,
   Loader2,
   MapPinned,
@@ -30,15 +32,65 @@ import { useSpooferStore } from '../../../stores/spooferStore';
 import { Button } from '../../ui/button';
 import { Checkbox } from '../../ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '../../ui/popover';
-import { Badge, CopyButton, EmptyState, TYPE_META, TypeIcon } from '../ui';
+import { Badge, CopyButton, EmptyState, Kbd, TYPE_META, TypeIcon } from '../ui';
 import { VirtualList } from '../VirtualList';
 import { useFlowStore } from './flowStore';
+import {
+  countQuickFilters,
+  filterReviewAssets,
+  type Ownership,
+  parseReviewSort,
+  QUICK_FILTERS,
+  type QuickCounts,
+  type QuickFilter,
+  quickUsesOwnership,
+  quickUsesSelection,
+  REVIEW_SORTS,
+  type ReviewSort,
+  selectType,
+  sortReviewAssets,
+  typeSelection,
+} from './reviewFilters';
+import {
+  ariaModShortcut,
+  ariaShortcut,
+  shortcutLabel,
+  useListShortcuts,
+  useWizardShortcuts,
+} from './shortcuts';
 
 const AssetExplorer = lazy(() => import('../../views/AssetExplorer'));
 
 const ROW_HEIGHT = 52;
+const SEARCH_ID = 'ts-review-search';
+const NO_IDS: ReadonlySet<string> = new Set();
+const NO_OWNERS: ReadonlyMap<string, Ownership> = new Map();
 
-type Ownership = 'own' | 'third' | 'checking' | 'unknown';
+const QUICK_LABEL: Record<QuickFilter, string> = {
+  all: 'flow.review.quickAll',
+  selected: 'flow.review.quickSelected',
+  unselected: 'flow.review.quickUnselected',
+  notOwn: 'flow.review.quickNotOwn',
+  own: 'flow.review.quickOwn',
+  script: 'flow.review.quickScript',
+};
+
+const SORT_LABEL: Record<ReviewSort, string> = {
+  found: 'flow.review.sortFound',
+  name: 'flow.review.sortName',
+  type: 'flow.review.sortType',
+  usage: 'flow.review.sortUsage',
+  id: 'flow.review.sortId',
+};
+
+const numberLocale = (lang: string) => (lang === 'pt' ? 'pt-BR' : lang);
+
+function focusSearch() {
+  const input = document.getElementById(SEARCH_ID);
+  if (!(input instanceof HTMLInputElement)) return;
+  input.focus();
+  input.select();
+}
 
 /* ------------------------------------------------------------------ */
 /* Row                                                                 */
@@ -211,6 +263,134 @@ function MoreMenu() {
   );
 }
 
+function QuickFilters({
+  value,
+  counts,
+  onChange,
+}: {
+  value: QuickFilter;
+  counts: QuickCounts;
+  onChange: (value: QuickFilter) => void;
+}) {
+  const { t, lang } = useLanguage();
+  const locale = numberLocale(lang);
+  return (
+    <div
+      role="group"
+      aria-label={t('flow.review.quickLabel')}
+      className="flex flex-wrap items-center gap-0.5 rounded-lg border border-border-subtle bg-bg-base/30 p-0.5"
+    >
+      {QUICK_FILTERS.filter((key) => key === 'all' || key === value || counts[key] > 0).map(
+        (key) => {
+          const on = key === value;
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={on}
+              onClick={() => onChange(key)}
+              className={cn(
+                'flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40 motion-reduce:transition-none',
+                on ? 'bg-bg-elevated text-text-primary' : 'text-text-muted hover:text-text-primary',
+              )}
+            >
+              {t(QUICK_LABEL[key])}{' '}
+              <span className="tabular-nums text-text-muted">
+                {counts[key].toLocaleString(locale)}
+              </span>
+            </button>
+          );
+        },
+      )}
+    </div>
+  );
+}
+
+function TypeSelectList({
+  assets,
+  selected,
+  onChange,
+}: {
+  assets: SpoofAsset[];
+  selected: Set<string>;
+  onChange: (next: Set<string>) => void;
+}) {
+  const { t, tf, lang } = useLanguage();
+  const locale = numberLocale(lang);
+  const rows = useMemo(() => typeSelection(assets, selected), [assets, selected]);
+  return (
+    <>
+      <p className="px-2 pt-1 pb-1 text-[12px] font-medium text-text-muted">
+        {t('flow.review.byTypeTitle')}
+      </p>
+      {rows.map((row) => {
+        const label = t(TYPE_META[row.type].key);
+        return (
+          <div key={row.type} className="flex items-center gap-2 rounded-md px-2 py-1.5">
+            <TypeIcon type={row.type} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[13px] font-medium text-text-primary">
+                {label}
+              </span>
+              <span className="block text-[11.5px] tabular-nums text-text-muted">
+                {tf('flow.review.typeCount', {
+                  selected: row.selected.toLocaleString(locale),
+                  total: row.total.toLocaleString(locale),
+                })}
+              </span>
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={row.selected === row.total}
+              aria-label={tf('flow.review.typeAllLabel', { type: label })}
+              onClick={() => onChange(selectType(assets, selected, row.type, true))}
+            >
+              {t('flow.review.typeAll')}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={row.selected === 0}
+              aria-label={tf('flow.review.typeNoneLabel', { type: label })}
+              onClick={() => onChange(selectType(assets, selected, row.type, false))}
+            >
+              {t('flow.review.typeNone')}
+            </Button>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+function TypeSelectMenu(props: {
+  assets: SpoofAsset[];
+  selected: Set<string>;
+  onChange: (next: Set<string>) => void;
+}) {
+  const { t } = useLanguage();
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <Button variant="outline" size="default">
+            <ListChecks />
+            {t('flow.review.byType')}
+          </Button>
+        }
+      />
+      <PopoverContent
+        align="end"
+        aria-label={t('flow.review.byTypeTitle')}
+        className="w-80 gap-0.5 border border-border-subtle bg-bg-surface p-1.5"
+      >
+        <TypeSelectList {...props} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* Tree mode (legacy explorer)                                         */
 /* ------------------------------------------------------------------ */
@@ -274,7 +454,7 @@ function TreeView({ query }: { query: string }) {
 /* ------------------------------------------------------------------ */
 
 export default function ReviewStep() {
-  const { t, lang } = useLanguage();
+  const { t, tf, lang } = useLanguage();
   const assets = useSessionStore((s) => s.assets);
   const owners = useSessionStore((s) => s.owners);
   const ownersLoading = useSessionStore((s) => s.ownersLoading);
@@ -291,6 +471,10 @@ export default function ReviewStep() {
 
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
+  const [quick, setQuick] = useState<QuickFilter>('all');
+  const [sort, setSort] = useState<ReviewSort>('found');
+  const locale = numberLocale(lang);
+  const fmt = (n: number) => n.toLocaleString(locale);
 
   const counts = useMemo(() => countByType(assets), [assets]);
 
@@ -306,24 +490,28 @@ export default function ReviewStep() {
     return map;
   }, [assets, owners, ownersLoading, userId, groupId]);
 
-  const visible = useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase();
-    return assets.filter((a) => {
-      if (!typeFilter.has(a.type)) return false;
-      if (!q) return true;
-      return (
-        a.id.includes(q) ||
-        a.name.toLowerCase().includes(q) ||
-        a.usages.some((u) => u.path.toLowerCase().includes(q))
-      );
-    });
-  }, [assets, typeFilter, deferredQuery]);
+  // Only hand the selection/ownership to the filter when the quick filter reads them,
+  // so ticking a checkbox does not re-filter thousands of rows.
+  const filterSelection = quickUsesSelection(quick) ? selected : NO_IDS;
+  const filterOwnership = quickUsesOwnership(quick) ? ownership : NO_OWNERS;
+  const visible = useMemo(
+    () =>
+      filterReviewAssets(assets, {
+        types: typeFilter,
+        query: deferredQuery,
+        quick,
+        selected: filterSelection,
+        ownership: filterOwnership,
+      }),
+    [assets, typeFilter, deferredQuery, quick, filterSelection, filterOwnership],
+  );
+  const rows = useMemo(() => sortReviewAssets(visible, sort), [visible, sort]);
 
-  const selectedCount = useMemo(() => {
-    let n = 0;
-    for (const a of assets) if (selected.has(a.id) && typeFilter.has(a.type)) n += 1;
-    return n;
-  }, [assets, selected, typeFilter]);
+  const quickCounts = useMemo(
+    () => countQuickFilters(assets, typeFilter, selected, ownership),
+    [assets, typeFilter, selected, ownership],
+  );
+  const selectedCount = quickCounts.selected;
 
   const ownCount = useMemo(() => {
     let n = 0;
@@ -331,7 +519,10 @@ export default function ReviewStep() {
     return n;
   }, [ownership]);
 
-  const allVisibleSelected = visible.length > 0 && visible.every((a) => selected.has(a.id));
+  const allVisibleSelected = useMemo(
+    () => visible.length > 0 && visible.every((a) => selected.has(a.id)),
+    [visible, selected],
+  );
 
   const selectVisible = (on: boolean) => {
     const next = new Set(selected);
@@ -345,6 +536,12 @@ export default function ReviewStep() {
   const selectThirdParty = () => {
     setSelected(new Set(assets.filter((a) => ownership.get(a.id) !== 'own').map((a) => a.id)));
   };
+
+  useWizardShortcuts({ primary: () => setStep(2) }, selectedCount > 0);
+  useListShortcuts(
+    { search: focusSearch, selectAll: () => selectVisible(true) },
+    !treeView && assets.length > 0,
+  );
 
   if (assets.length === 0) {
     return (
@@ -373,11 +570,11 @@ export default function ReviewStep() {
           </h1>
           <p className="truncate text-sm text-text-muted">
             {t('flow.review.subtitle')
-              .replace('{count}', assets.length.toLocaleString(lang === 'pt' ? 'pt-BR' : lang))
+              .replace('{count}', fmt(assets.length))
               .replace('{source}', source?.label ?? '—')}
             {ownersLoading && (
               <span className="ml-2 inline-flex items-center gap-1 text-text-muted">
-                <Loader2 size={12} className="animate-spin" />
+                <Loader2 size={12} className="animate-spin motion-reduce:animate-none" />
                 {t('flow.review.checkingOwners')}
               </span>
             )}
@@ -424,13 +621,24 @@ export default function ReviewStep() {
               className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-text-muted"
             />
             <input
+              id={SEARCH_ID}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Escape') return;
+                if (query) {
+                  e.preventDefault();
+                  setQuery('');
+                } else {
+                  e.currentTarget.blur();
+                }
+              }}
               placeholder={t('flow.review.search')}
               aria-label={t('flow.review.search')}
+              aria-keyshortcuts={treeView ? undefined : '/'}
               className="h-8 w-full rounded-lg border border-border-strong bg-bg-base/50 pr-8 pl-8 text-[13px] text-text-primary outline-none placeholder:text-text-muted/70 focus:border-brand/50 focus:ring-2 focus:ring-brand/15"
             />
-            {query && (
+            {query ? (
               <button
                 type="button"
                 onClick={() => setQuery('')}
@@ -439,17 +647,42 @@ export default function ReviewStep() {
               >
                 <X size={13} />
               </button>
+            ) : (
+              !treeView && (
+                <Kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-text-muted">
+                  /
+                </Kbd>
+              )
             )}
           </div>
           {!treeView && (
             <>
+              <label className="flex h-8 items-center gap-1.5 rounded-lg border border-border-strong bg-bg-base/50 pl-2.5 text-text-muted focus-within:border-brand/50 focus-within:ring-2 focus-within:ring-brand/15">
+                <ArrowDownUp size={13} aria-hidden />
+                <span className="sr-only">{t('flow.review.sortLabel')}</span>
+                <select
+                  value={sort}
+                  onChange={(e) => setSort(parseReviewSort(e.target.value))}
+                  className="h-full cursor-pointer bg-transparent pr-2 text-[12.5px] text-text-primary outline-none"
+                >
+                  {REVIEW_SORTS.map((key) => (
+                    <option key={key} value={key}>
+                      {t(SORT_LABEL[key])}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <Button
                 variant="outline"
                 size="default"
+                disabled={visible.length === 0}
+                aria-keyshortcuts={allVisibleSelected ? undefined : ariaModShortcut('A')}
                 onClick={() => selectVisible(!allVisibleSelected)}
               >
-                {allVisibleSelected ? t('flow.review.selectNone') : t('flow.review.selectAll')}
+                {allVisibleSelected ? t('flow.review.selectNone') : t('flow.review.selectAll')}{' '}
+                <span className="tabular-nums text-text-muted">{fmt(visible.length)}</span>
               </Button>
+              <TypeSelectMenu assets={assets} selected={selected} onChange={setSelected} />
               <Button
                 variant="outline"
                 size="default"
@@ -463,7 +696,15 @@ export default function ReviewStep() {
           )}
           <MoreMenu />
         </div>
-        <TypeChips counts={counts} />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <TypeChips counts={counts} />
+          {!treeView && <QuickFilters value={quick} counts={quickCounts} onChange={setQuick} />}
+        </div>
+        {!treeView && (
+          <p className="sr-only" aria-live="polite">
+            {tf('flow.review.showing', { shown: fmt(visible.length), total: fmt(assets.length) })}
+          </p>
+        )}
       </div>
 
       {/* List */}
@@ -483,7 +724,7 @@ export default function ReviewStep() {
             </div>
             <VirtualList
               className="min-h-0 flex-1 py-1"
-              items={visible}
+              items={rows}
               rowHeight={ROW_HEIGHT}
               getKey={(a) => a.id}
               ariaLabel={t('flow.review.title')}
@@ -514,8 +755,8 @@ export default function ReviewStep() {
       {/* Footer */}
       <div className="mb-5 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-b-xl border border-t-0 border-border-subtle bg-bg-surface/80 px-4 py-3">
         <p className="text-[13px] text-text-secondary">
-          <span className="font-semibold tabular-nums text-text-primary">{selectedCount}</span>{' '}
-          {t('flow.review.selectedOf').replace('{total}', String(assets.length))}
+          <span className="font-semibold tabular-nums text-text-primary">{fmt(selectedCount)}</span>{' '}
+          {t('flow.review.selectedOf').replace('{total}', fmt(assets.length))}
           {ownCount > 0 && (
             <span className="ml-2 text-text-muted">
               · {t('flow.review.ownHint').replace('{count}', String(ownCount))}
@@ -531,10 +772,12 @@ export default function ReviewStep() {
             size="lg"
             className="h-9 px-4"
             disabled={selectedCount === 0}
+            aria-keyshortcuts={ariaShortcut('primary')}
             onClick={() => setStep(2)}
           >
             {t('flow.review.next')}
             <ArrowRight />
+            <Kbd className="ml-0.5">{shortcutLabel('primary')}</Kbd>
           </Button>
         </div>
       </div>

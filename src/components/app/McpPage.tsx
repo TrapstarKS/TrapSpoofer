@@ -47,6 +47,12 @@ const KNOWN_TOOLS = [
   'grant_permissions',
   'get_permissions',
   'retry_failed',
+  'download_assets',
+  'export_scene_bundle',
+  'lookup_ids',
+  'check_access',
+  'recheck_moderation',
+  'apply_mesh_to_studio',
   'scan_studio',
   'scan_file',
   'list_assets',
@@ -56,6 +62,7 @@ const KNOWN_TOOLS = [
   'push_to_studio',
   'write_spoofed_file',
   'replace_ids',
+  'cancel_studio_operation',
   'list_profiles',
   'select_profile',
   'import_studio_accounts',
@@ -164,7 +171,10 @@ function ActivityFeed() {
                     {toolDescription(t, item.tool)}
                   </span>
                   {item.summary && (
-                    <span className="mt-0.5 block truncate font-mono text-[11px] text-text-muted/80">
+                    <span
+                      className="mt-0.5 block truncate font-mono text-[11px] text-text-muted/80"
+                      title={item.summary}
+                    >
                       {item.summary}
                     </span>
                   )}

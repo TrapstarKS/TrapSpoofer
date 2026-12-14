@@ -17,6 +17,7 @@ import { cn } from '../../lib/utils';
 import { useSpooferStore } from '../../stores/spooferStore';
 import type { TabId } from '../app/nav';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
+import { SIDEBAR_TOGGLE_EVENT } from './commandStore';
 import ProfilePopup from './ProfilePopup';
 
 const MAIN_TABS: { id: TabId; key: string; icon: LucideIcon }[] = [
@@ -173,6 +174,11 @@ export default function Sidebar({
       localStorage.setItem('TrapSpoofer_SidebarCollapsed', collapsed ? '0' : '1');
     } catch {}
   };
+
+  useEffect(() => {
+    window.addEventListener(SIDEBAR_TOGGLE_EVENT, toggleCollapsed);
+    return () => window.removeEventListener(SIDEBAR_TOGGLE_EVENT, toggleCollapsed);
+  });
 
   return (
     <nav

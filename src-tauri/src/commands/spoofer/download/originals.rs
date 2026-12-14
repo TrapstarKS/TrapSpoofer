@@ -182,6 +182,18 @@ pub struct OriginalDownload {
     pub success: bool,
 }
 
+/// Format detection (full image decode, Roblox model parse, mesh bounds) and
+/// the SHA-256 digest, run on the blocking pool so large assets do not stall
+/// the async workers that drive other downloads.
+async fn analyze_original(bytes: Vec<u8>) -> Result<(OriginalFormat, String), String> {
+    tokio::task::spawn_blocking(move || -> Result<(OriginalFormat, String), String> {
+        let detected = classify_original(&bytes)?;
+        Ok((detected, hex::encode(Sha256::digest(&bytes))))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub async fn prepare_directory(directory: &Path) -> Result<PathBuf, String> {
     if !directory.is_absolute()
         || directory.components().any(|part| matches!(part, std::path::Component::ParentDir))
@@ -229,11 +241,12 @@ pub async fn cached_original(
             return Err("Download cache path is outside the requested directory.".into());
         }
         let bytes = tokio::fs::read(&expected).await.map_err(|error| error.to_string())?;
-        let kind = classify_original(&bytes)?;
+        let byte_length = bytes.len() as u64;
+        let (kind, sha256) = analyze_original(bytes).await?;
         if kind.extension != entry.format
             || kind.kind != entry.kind
-            || entry.byte_length != bytes.len() as u64
-            || entry.sha256 != hex::encode(Sha256::digest(&bytes))
+            || entry.byte_length != byte_length
+            || entry.sha256 != sha256
         {
             return Err("Existing download failed file type, size, or SHA256 validation.".into());
         }
@@ -256,7 +269,7 @@ pub async fn save_original(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<OriginalDownload, String> {
-    let detected = classify_original(bytes)?;
+    let (detected, sha256) = analyze_original(bytes.to_vec()).await?;
     let parent = prepare_directory(&directory.join(detected.directory)).await?;
     if !parent.starts_with(directory) {
         return Err("Download output folder is outside the requested directory.".into());
@@ -283,7 +296,7 @@ pub async fn save_original(
         absolute_path: destination.to_string_lossy().into_owned(),
         local_path: destination.to_string_lossy().into_owned(),
         byte_length: bytes.len() as u64,
-        sha256: hex::encode(Sha256::digest(bytes)),
+        sha256,
         cache_hit: false,
         success: true,
     };

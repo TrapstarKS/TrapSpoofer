@@ -84,13 +84,45 @@ async fn cached_owner(place_id: String) -> (String, Instant, Option<PlaceOwner>)
     (place_id, resolved_at, owner)
 }
 
-pub async fn refresh_missing_owners(sessions: &[(String, Arc<RwLock<AssetServerStateData>>)]) {
-    let mut places = BTreeSet::new();
+type SessionList = [(String, Arc<RwLock<AssetServerStateData>>)];
+
+/// Places whose expired owner is being refreshed in the background.
+fn refreshing() -> &'static dashmap::DashSet<String> {
+    static REFRESHING: OnceLock<dashmap::DashSet<String>> = OnceLock::new();
+    REFRESHING.get_or_init(dashmap::DashSet::new)
+}
+
+async fn apply_owners(sessions: &SessionList, places: BTreeSet<String>) {
+    let mut lookups = stream::iter(places.into_iter().map(cached_owner)).buffer_unordered(3);
+    while let Some((place_id, resolved_at, owner)) = lookups.next().await {
+        let Some(owner) = owner else { continue };
+        for (_, data) in sessions {
+            let mut guard = data.write().await;
+            if guard.studio_place_id.as_deref() == Some(place_id.as_str())
+                && (guard.studio_creator_type.is_none()
+                    || guard.studio_creator_id.is_none()
+                    || guard.studio_creator_resolved_at.is_some())
+            {
+                guard.studio_creator_type = Some(owner.creator_type.clone());
+                guard.studio_creator_id = Some(owner.creator_id.clone());
+                guard.studio_creator_resolved_at = Some(resolved_at);
+            }
+        }
+    }
+}
+
+/// Resolves unknown place owners before returning. Owners that are only past
+/// their cache TTL keep their current value and refresh in the background, so
+/// status calls never wait on Roblox for data they already have.
+pub async fn refresh_missing_owners(sessions: &SessionList) {
+    let mut missing = BTreeSet::new();
+    let mut expired = BTreeSet::new();
     for (_, data) in sessions {
         let guard = data.read().await;
-        let expired =
+        let known = guard.studio_creator_type.is_some() && guard.studio_creator_id.is_some();
+        let stale =
             guard.studio_creator_resolved_at.is_some_and(|at| at.elapsed() >= OWNER_CACHE_TTL);
-        if guard.studio_creator_type.is_some() && guard.studio_creator_id.is_some() && !expired {
+        if known && !stale {
             continue;
         }
         if let Some(id) = guard
@@ -99,28 +131,31 @@ pub async fn refresh_missing_owners(sessions: &[(String, Arc<RwLock<AssetServerS
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|id| *id > 0)
         {
-            places.insert(id.to_string());
-        }
-    }
-    let refresh = async {
-        let mut lookups = stream::iter(places.into_iter().map(cached_owner)).buffer_unordered(3);
-        while let Some((place_id, resolved_at, owner)) = lookups.next().await {
-            let Some(owner) = owner else { continue };
-            for (_, data) in sessions {
-                let mut guard = data.write().await;
-                if guard.studio_place_id.as_deref() == Some(place_id.as_str())
-                    && (guard.studio_creator_type.is_none()
-                        || guard.studio_creator_id.is_none()
-                        || guard.studio_creator_resolved_at.is_some())
-                {
-                    guard.studio_creator_type = Some(owner.creator_type.clone());
-                    guard.studio_creator_id = Some(owner.creator_id.clone());
-                    guard.studio_creator_resolved_at = Some(resolved_at);
-                }
+            if known {
+                expired.insert(id.to_string());
+            } else {
+                missing.insert(id.to_string());
             }
         }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(10), refresh).await;
+    }
+    let expired: BTreeSet<String> = expired
+        .into_iter()
+        .filter(|id| !missing.contains(id) && refreshing().insert(id.clone()))
+        .collect();
+    if !expired.is_empty() {
+        let background = sessions.to_vec();
+        tauri::async_runtime::spawn(async move {
+            let refresh = apply_owners(&background, expired.clone());
+            let _ = tokio::time::timeout(Duration::from_secs(10), refresh).await;
+            for place in &expired {
+                refreshing().remove(place);
+            }
+        });
+    }
+    if !missing.is_empty() {
+        let refresh = apply_owners(sessions, missing);
+        let _ = tokio::time::timeout(Duration::from_secs(10), refresh).await;
+    }
 }
 
 #[cfg(test)]

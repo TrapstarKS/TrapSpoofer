@@ -14,7 +14,12 @@ import {
 } from '../mcp/settings';
 import { useConfigStore } from '../stores/configStore';
 import { isOwnedBy, type SessionSource, useSessionStore } from '../stores/sessionStore';
-import { applyReplacements, type LastJobTarget, useSpooferStore } from '../stores/spooferStore';
+import {
+  applyReplacements,
+  jobEventQueue,
+  type LastJobTarget,
+  useSpooferStore,
+} from '../stores/spooferStore';
 import { requireStudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 import { assertAppIsNotUpdating } from '../stores/updaterStore';
 import type { SpooferAssetResult } from '../types/tauriEvents';
@@ -703,6 +708,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
     activeSpooferJobId: jobId,
     assetStatuses: {},
     lastAssetResults: retry?.results ?? [],
+    lastJobStats: null,
     isJobPaused: false,
     spoofStartTime: Date.now(),
     lastJobTarget: retry?.target ?? null,
@@ -740,9 +746,11 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
   spoofer.setIsSpoofing(true);
   spoofer.setSpoofTotalCount(payload.length);
   spoofer.setSpoofCurrentCount(0);
-  for (const item of payload) {
-    spoofer.setAssetStatus(item.id, { stage: 'queued', message: 'Na fila...' });
-  }
+  useSpooferStore.setState({
+    assetStatuses: Object.fromEntries(
+      payload.map((item) => [item.id, { stage: 'queued' as const, message: 'Na fila...' }]),
+    ),
+  });
 
   try {
     const cachedUser = loadCachedUsers().find((u) => String(u.id) === target.userId);
@@ -928,6 +936,7 @@ export function waitForJob(
 }
 
 export function jobSnapshot() {
+  jobEventQueue.flush();
   const s = useSpooferStore.getState();
   const running = s.isSpoofing || (s.isPreparingJob && s.activeSpooferJobId !== null);
   const results = s.lastAssetResults.filter(

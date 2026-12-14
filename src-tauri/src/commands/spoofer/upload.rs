@@ -21,7 +21,7 @@ fn format_wait_seconds(milliseconds: u64) -> String {
 
 fn emit_spoofer_log(app: &AppHandle, level: &str, message: &str) {
     let message = crate::commands::ipc::redact_log_message(message);
-    let _ = crate::commands::ipc::append_log_entry(app, level, "spoofer", &message);
+    let _ = crate::commands::ipc::append_redacted_log_entry(app, level, "spoofer", &message);
     let _ = app.emit(
         "spoofer-log",
         serde_json::json!({

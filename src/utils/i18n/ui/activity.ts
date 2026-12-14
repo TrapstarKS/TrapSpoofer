@@ -7,6 +7,7 @@ export const en = {
     filter: {
       all: 'All',
       failed: 'With failures',
+      uploaded: 'Uploaded',
     },
     to: 'Sent to {name}',
     unknown: 'Unknown',
@@ -33,6 +34,14 @@ export const en = {
     loadFailed: 'Could not load the history:',
     deleteFailed: 'Could not delete the job:',
     logFailed: 'Could not open the log:',
+    sort: {
+      label: 'Sort jobs',
+      newest: 'Newest first',
+      oldest: 'Oldest first',
+      failures: 'Most failures first',
+    },
+    exportCsv: 'Save as CSV',
+    exportFailed: 'Could not save the report:',
   },
 };
 
@@ -45,6 +54,7 @@ export const pt = {
     filter: {
       all: 'Todos',
       failed: 'Com falhas',
+      uploaded: 'Enviados',
     },
     to: 'Enviado para {name}',
     unknown: 'Desconhecido',
@@ -72,5 +82,67 @@ export const pt = {
     loadFailed: 'Não foi possível carregar o histórico:',
     deleteFailed: 'Não foi possível excluir o job:',
     logFailed: 'Não foi possível abrir o log:',
+    sort: {
+      label: 'Ordenar jobs',
+      newest: 'Mais recentes primeiro',
+      oldest: 'Mais antigos primeiro',
+      failures: 'Mais falhas primeiro',
+    },
+    exportCsv: 'Salvar como CSV',
+    exportFailed: 'Não foi possível salvar o relatório:',
+  },
+};
+
+export const es = {
+  history: {
+    filter: {
+      all: 'Todos',
+      failed: 'Con fallos',
+      uploaded: 'Subidos',
+    },
+    sort: {
+      label: 'Ordenar trabajos',
+      newest: 'Más recientes primero',
+      oldest: 'Más antiguos primero',
+      failures: 'Más fallos primero',
+    },
+    exportCsv: 'Guardar como CSV',
+    exportFailed: 'No se pudo guardar el informe:',
+  },
+};
+
+export const fr = {
+  history: {
+    filter: {
+      all: 'Tous',
+      failed: 'Avec échecs',
+      uploaded: 'Envoyés',
+    },
+    sort: {
+      label: 'Trier les tâches',
+      newest: 'Plus récentes d’abord',
+      oldest: 'Plus anciennes d’abord',
+      failures: 'Plus d’échecs d’abord',
+    },
+    exportCsv: 'Enregistrer en CSV',
+    exportFailed: "Impossible d'enregistrer le rapport :",
+  },
+};
+
+export const ru = {
+  history: {
+    filter: {
+      all: 'Все',
+      failed: 'С ошибками',
+      uploaded: 'Загруженные',
+    },
+    sort: {
+      label: 'Сортировка заданий',
+      newest: 'Сначала новые',
+      oldest: 'Сначала старые',
+      failures: 'Сначала с ошибками',
+    },
+    exportCsv: 'Сохранить в CSV',
+    exportFailed: 'Не удалось сохранить отчёт:',
   },
 };

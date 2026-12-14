@@ -6,7 +6,7 @@ import * as studioAccounts from '../services/studioAccounts';
 import { DEFAULT_APP_CONFIG, useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
-import { useStudioSessionsStore } from '../stores/studioSessionsStore';
+import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 import * as tauriRuntime from '../utils/tauriRuntime';
 import { classifyError } from './errors';
 import { handlers } from './handlers';
@@ -462,5 +462,60 @@ describe('MCP account switching', () => {
       cookie: 'a'.repeat(60),
     });
     expect(useConfigStore.getState().config.accounts[0].cookieValidated).toBe(false);
+  });
+});
+
+describe('MCP Studio scan progress', () => {
+  const studio: StudioSession = {
+    sessionId: 'studio-a',
+    synced: true,
+    studioPlaceId: '1',
+    studioPlaceName: 'Place',
+    scanStatus: null,
+  };
+  const scanning = (scanned: number, service: string): StudioSession => ({
+    ...studio,
+    scanStatus: { scanning: true, current_service: service, scanned, total: 0 },
+  });
+
+  it('relays new scanned counts once each and stops when the scan ends', async () => {
+    useStudioSessionsStore.setState({ sessions: [], selectedSessionId: null });
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === 'get_studio_health_status' ? { sessions: [studio] } : [],
+    );
+    vi.spyOn(spoofer, 'scanStudio').mockImplementation(async () => {
+      const { updateSessions } = useStudioSessionsStore.getState();
+      updateSessions([scanning(0, 'Pending')]);
+      updateSessions([scanning(120, 'Workspace')]);
+      updateSessions([scanning(120, 'Workspace')]);
+      updateSessions([scanning(480, 'ReplicatedStorage')]);
+      return [];
+    });
+    const progress = vi.fn();
+    await handlers.scan_studio({ studioSessionId: 'studio-a' }, { progress });
+    expect(progress.mock.calls).toEqual([
+      [0, undefined, 'Scanned 0 instances'],
+      [120, undefined, 'Scanned 120 instances (Workspace)'],
+      [480, undefined, 'Scanned 480 instances (ReplicatedStorage)'],
+    ]);
+    useStudioSessionsStore.getState().updateSessions([scanning(900, 'Workspace')]);
+    expect(progress).toHaveBeenCalledTimes(3);
+    useStudioSessionsStore.setState({ sessions: [], selectedSessionId: null });
+  });
+
+  it('reports the scanned count of a scanning session in its status', async () => {
+    vi.spyOn(spoofer, 'getActiveTarget').mockReturnValue({
+      userId: 'none',
+      groupId: 'none',
+      cookie: '',
+      apiKey: '',
+    } as unknown as ReturnType<typeof spoofer.getActiveTarget>);
+    vi.spyOn(spoofer, 'jobSnapshot').mockReturnValue({} as ReturnType<typeof spoofer.jobSnapshot>);
+    vi.mocked(invoke).mockResolvedValue({ sessions: [scanning(42, 'Workspace')] });
+    const status = (await handlers.get_status({ summary: false })) as {
+      studio: { sessions: Array<{ scanning: boolean; scannedInstances?: number }> };
+    };
+    expect(status.studio.sessions[0]).toMatchObject({ scanning: true, scannedInstances: 42 });
+    useStudioSessionsStore.setState({ sessions: [], selectedSessionId: null });
   });
 });

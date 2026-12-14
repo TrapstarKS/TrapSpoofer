@@ -52,17 +52,12 @@ pub fn prewarm_creator_info_cache<I>(entries: I)
 where
     I: IntoIterator<Item = (String, (String, u64))>,
 {
-    for (asset_id, (creator_type, creator_id)) in entries {
-        if creator_id == 0 || creator_type.is_empty() {
-            continue;
-        }
-        crate::domain::asset_owners::remember(
-            &asset_id,
-            &creator_type,
-            &creator_id.to_string(),
-            None,
-        );
-    }
+    crate::domain::asset_owners::remember_many(entries.into_iter().filter_map(
+        |(asset_id, (creator_type, creator_id))| {
+            (creator_id != 0 && !creator_type.is_empty())
+                .then(|| (asset_id, creator_type, creator_id.to_string()))
+        },
+    ));
 }
 
 pub async fn resolve_asset_id_location(

@@ -1,5 +1,5 @@
 import { Info, SlidersHorizontal, UploadCloud, Wrench } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import type { ReactNode } from 'react';
 
 import { useLanguage } from '../../contexts/LanguageContext';
 import { cn } from '../../lib/utils';
@@ -13,13 +13,13 @@ import CredentialsCard from './settings/CredentialsCard';
 import DangerCard from './settings/DangerCard';
 import DebugCard from './settings/DebugCard';
 import PermissionsCard from './settings/PermissionsCard';
+import { type SettingsSectionId as SectionId, useSettingsNav } from './settings/settingsNav';
 import UpdatesCard from './settings/UpdatesCard';
-
-type SectionId = 'general' | 'uploads' | 'advanced';
 
 export default function SettingsView() {
   const { t } = useLanguage();
-  const [section, setSection] = useState<SectionId>('general');
+  const section = useSettingsNav((s) => s.section);
+  const setSection = useSettingsNav((s) => s.setSection);
 
   const sections: { id: SectionId; label: string; desc: string; icon: ReactNode }[] = [
     {

@@ -3,7 +3,12 @@
 -- luacheck: ignore
 ---@diagnostic disable: undefined-global, unused-local, unused-function, lowercase-global
 
-local function requestPollEndpoint(baseUrl: string, endpoint: string): (boolean, any, number?)
+-- The fourth result is how long the app held the request open.
+local function requestPollEndpoint(
+	baseUrl: string,
+	endpoint: string
+): (boolean, any, number?, number)
+	local startedAt = os.clock()
 	local ok, response = pcall(function()
 		return HttpService:RequestAsync({
 			Url = baseUrl .. endpoint,
@@ -11,6 +16,7 @@ local function requestPollEndpoint(baseUrl: string, endpoint: string): (boolean,
 			Headers = { ["x-trapspoofer-session"] = STUDIO_SESSION_ID },
 		})
 	end)
+	local elapsed = os.clock() - startedAt
 
 	if not ok or not response then
 		local errStr = string.lower(tostring(response))
@@ -19,24 +25,37 @@ local function requestPollEndpoint(baseUrl: string, endpoint: string): (boolean,
 			or string.find(errStr, "429")
 			or string.find(errStr, "exceed")
 		then
-			return false, "rate_limited", 429
+			return false, "rate_limited", 429, elapsed
 		end
-		return false, nil, nil
+		return false, nil, nil, elapsed
 	end
 
 	if not response.Success then
 		if response.StatusCode == 429 then
-			return false, "rate_limited", 429
+			return false, "rate_limited", 429, elapsed
 		end
-		return false, nil, response.StatusCode
+		return false, nil, response.StatusCode, elapsed
 	end
 
 	local decodeOk, decoded = decodeJsonResponseBody(response)
 	if not decodeOk then
-		return false, nil, response.StatusCode
+		return false, nil, response.StatusCode, elapsed
 	end
 
-	return true, decoded, response.StatusCode
+	return true, decoded, response.StatusCode, elapsed
+end
+
+-- The app holds polls open until it has work (long polling), so a poll that
+-- was held can be re-issued at once. A poll answered immediately (an older app,
+-- or work was just delivered) keeps the previous half-second pacing.
+local function nextPollDelay(succeeded: boolean, heldFor: number): number
+	if not BASE_URL then
+		return 2
+	end
+	if succeeded and heldFor >= 1 then
+		return 0.05
+	end
+	return 0.5
 end
 
 local fetchingApiDump = false
@@ -261,7 +280,7 @@ end
 
 local function markConnectionLost(baseUrl: string, reason: string)
 	logToPlugin("[Warning] [TrapSpoofer] Lost connection to " .. baseUrl .. " (" .. reason .. ")")
-	setConnectionStatus(false)
+	setConnectionStatus(false, "Lost connection to the app; reconnecting automatically...")
 	setPluginGuiStatus("Lost connection; reconnecting...")
 	BASE_URL = nil
 	deferredScanRequest = nil
@@ -313,7 +332,7 @@ function startPolling(): ()
 				lastDiscovery = os.clock()
 				if connected and changed and BASE_URL then
 					logToPlugin("[TrapSpoofer] Connected to " .. BASE_URL)
-					setConnectionStatus(true)
+					setConnectionStatus(true, BASE_URL)
 					setPluginGuiStatus("Waiting for scan or replacements...")
 					task.spawn(fetchApiDumpProperties)
 					wasConnected = true
@@ -321,7 +340,7 @@ function startPolling(): ()
 					pollFailureStreak = 0
 					patchFailureStreak = 0
 				elseif not connected then
-					setConnectionStatus(false)
+					setConnectionStatus(false, reason)
 
 					setPluginGuiStatus("Waiting for Desktop App...", true)
 
@@ -350,8 +369,10 @@ function startPolling(): ()
 			end
 
 			local baseUrl = BASE_URL
+			local pollOk, heldFor = false, 0
 			if baseUrl then
-				local pollOk, decoded, _statusCode = requestPollEndpoint(baseUrl, getPollUrl())
+				local decoded, _statusCode
+				pollOk, decoded, _statusCode, heldFor = requestPollEndpoint(baseUrl, getPollUrl())
 
 				if not pollOk then
 					if decoded == "rate_limited" or _statusCode == 429 then
@@ -399,7 +420,7 @@ function startPolling(): ()
 				end
 			end
 
-			task.wait(BASE_URL and 0.5 or 2)
+			task.wait(nextPollDelay(pollOk, heldFor))
 		end
 	end)
 
@@ -414,9 +435,13 @@ function startPolling(): ()
 			end
 
 			local baseUrl = BASE_URL
+			local patchOk, heldFor = false, 0
 			if baseUrl then
-				local patchOk, decoded, _statusCode =
-					requestPollEndpoint(baseUrl, "/poll-replacements")
+				local decoded, _statusCode
+				-- hold=1: wait for planned patches instead of echoing pending mappings
+				-- (older apps ignore it).
+				patchOk, decoded, _statusCode, heldFor =
+					requestPollEndpoint(baseUrl, "/poll-replacements?hold=1")
 
 				if not patchOk then
 					if decoded == "rate_limited" or _statusCode == 429 then
@@ -465,7 +490,7 @@ function startPolling(): ()
 				end
 			end
 
-			task.wait(BASE_URL and 0.5 or 2)
+			task.wait(nextPollDelay(patchOk, heldFor))
 		end
 	end)
 end

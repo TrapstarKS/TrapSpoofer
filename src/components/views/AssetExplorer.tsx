@@ -44,7 +44,7 @@ import { useStudioConnectionState } from '../../contexts/StudioConnectionContext
 import { useStudioAssetPoll } from '../../hooks/useStudioAssetPoll';
 import { cn } from '../../lib/utils';
 import { useSpooferStore } from '../../stores/spooferStore';
-import type { PluginAsset, PluginAssetStore } from '../../utils/pluginBridge';
+import type { PluginAssetStore } from '../../utils/pluginBridge';
 import { playRobloxAudio, stopRobloxAudio } from '../../utils/robloxAudio';
 import type { ParsedAssetRef, RbxInstance } from '../../utils/robloxPlaceParser/types';
 import { logIsm } from '../../utils/robloxProfiles';
@@ -54,13 +54,16 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Input } from '../ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
+import { buildDataModelTree, type TypedPluginAsset } from './asset-explorer/dataModelTree';
+import { ExplorerProgress } from './asset-explorer/ExplorerProgress';
 import {
-  ExplorerTreeNode,
+  ExplorerTree,
   formatShortId,
   getAssetId,
   getAssetKey,
   getBrightPlaceIdColor,
 } from './asset-explorer/ExplorerTree';
+import { applySelection, collectSubtree, idOfKey } from './asset-explorer/treeModel';
 
 interface AssetExplorerProps {
   isOpen: boolean;
@@ -71,134 +74,6 @@ interface AssetExplorerProps {
 
 const AnimationPreview = lazy(() => import('../shared/AnimationPreview'));
 
-function compactSingleChildFolders(nodes: RbxInstance[]): RbxInstance[] {
-  return nodes.map((node) => {
-    let current = node;
-    const isRootService =
-      [
-        'Workspace',
-        'ReplicatedStorage',
-        'Lighting',
-        'ServerScriptService',
-        'ServerStorage',
-        'StarterGui',
-        'StarterPack',
-        'StarterPlayer',
-        'SoundService',
-        'MaterialService',
-        'StudioSession',
-        'Place',
-      ].includes(current.className) ||
-      ['Workspace', 'ReplicatedStorage', 'Lighting', 'ReplicatedFirst', 'Studio Session'].includes(
-        current.name,
-      );
-
-    if (!isRootService) {
-      while (current.assets.length === 0 && current.children.length === 1) {
-        const onlyChild = current.children[0];
-        current = {
-          ...onlyChild,
-          referent: `${current.referent}->${onlyChild.referent}`,
-          name: `${current.name} / ${onlyChild.name}`,
-        };
-      }
-    }
-
-    return {
-      ...current,
-      children: compactSingleChildFolders(current.children),
-    };
-  });
-}
-
-function buildDataModelTree(
-  allAssets: { asset: PluginAsset; type: ParsedAssetRef['type'] }[],
-): RbxInstance[] {
-  const nodeMap = new Map<string, RbxInstance>();
-  const rootNodes: RbxInstance[] = [];
-
-  const getOrCreateNode = (pathParts: string[], className?: string): RbxInstance => {
-    const fullPath = pathParts.join('.');
-    if (nodeMap.has(fullPath)) {
-      const existing = nodeMap.get(fullPath)!;
-      if (className && (existing.className === 'Folder' || existing.className === 'Instance')) {
-        existing.className = className;
-      }
-      return existing;
-    }
-
-    const name = pathParts[pathParts.length - 1];
-    let resolvedClass = className || 'Folder';
-    if (pathParts.length === 1) {
-      resolvedClass = name;
-    }
-
-    const newNode: RbxInstance = {
-      referent: `datamodel-${fullPath}`,
-      className: resolvedClass,
-      name,
-      assets: [],
-      children: [],
-    };
-    nodeMap.set(fullPath, newNode);
-
-    if (pathParts.length === 1) {
-      rootNodes.push(newNode);
-    } else {
-      const parentParts = pathParts.slice(0, pathParts.length - 1);
-      const parentNode = getOrCreateNode(parentParts);
-      parentNode.children.push(newNode);
-    }
-
-    return newNode;
-  };
-
-  for (const item of allAssets) {
-    const a = item.asset;
-    const rawPath = a.fullName || a.script || a.name || 'Workspace';
-    const parts = rawPath.split('.').filter(Boolean);
-    if (parts.length === 0) continue;
-
-    const isScriptRef = item.type === 'script_ref';
-    const targetNode = isScriptRef
-      ? getOrCreateNode(parts.length > 1 ? parts.slice(0, -1) : parts, 'Script')
-      : getOrCreateNode(parts, a.kind || undefined);
-
-    const assetId = a.assetId ?? '';
-    const propName = a.property ?? a.callType ?? a.sourceHint ?? '';
-
-    if (
-      targetNode.assets.some(
-        (ref) => ref.assetId === assetId && ref.propertyName === propName && ref.type === item.type,
-      )
-    ) {
-      continue;
-    }
-
-    const isAliasProperty =
-      (propName === 'AnimationContent' &&
-        targetNode.assets.some((r) => r.propertyName === 'AnimationId')) ||
-      (propName === 'AudioContent' &&
-        targetNode.assets.some((r) => r.propertyName === 'SoundId')) ||
-      (propName === 'MeshContent' && targetNode.assets.some((r) => r.propertyName === 'MeshId'));
-    if (isAliasProperty) {
-      continue;
-    }
-
-    targetNode.assets.push({
-      type: item.type,
-      assetId,
-      rawValue: `rbxassetid://${assetId}`,
-      className: a.kind ?? targetNode.className,
-      instanceName: a.name ?? parts[parts.length - 1] ?? assetId,
-      propertyName: propName,
-      path: rawPath,
-    });
-  }
-
-  return compactSingleChildFolders(rootNodes);
-}
-
 export default function AssetExplorer({
   isOpen: _isOpen,
   setIsOpen: _setIsOpen,
@@ -207,11 +82,6 @@ export default function AssetExplorer({
 }: AssetExplorerProps) {
   const { t } = useLanguage();
   const [isDragOver] = useState(false);
-  const [, setEnlargedImage] = useState<{ id: string; name: string } | null>(null);
-  const [, setPreviewingAnimation] = useState<{
-    id: string;
-    name: string;
-  } | null>(null);
   const searchQuery = useSpooferStore((s) => s.searchQuery);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const activeAssetFilters = useSpooferStore((s) => s.activeAssetFilters);
@@ -285,79 +155,7 @@ export default function AssetExplorer({
   const lastReplacements = useSpooferStore((s) => s.lastReplacements) ?? {};
   const storedReplacementsCount = Object.keys(lastReplacements).length;
   const isDiscoveringPlaceIds = useSpooferStore((s) => s.isDiscoveringPlaceIds);
-  const spoofProgress = useSpooferStore((s) => s.spoofProgress);
-  const spoofStatusText = useSpooferStore((s) => s.spoofStatusText);
-  const spoofCurrentCount = useSpooferStore((s) => s.spoofCurrentCount);
-  const spoofTotalCount = useSpooferStore((s) => s.spoofTotalCount);
-  const spoofStartTime = useSpooferStore((s) => s.spoofStartTime);
-  const replaceCurrentCount = useSpooferStore((s) => s.replaceCurrentCount);
-  const replaceTotalCount = useSpooferStore((s) => s.replaceTotalCount);
-  const replaceStartTime = useSpooferStore((s) => s.replaceStartTime);
-  const permissionsCurrentCount = useSpooferStore((s) => s.permissionsCurrentCount);
-  const permissionsTotalCount = useSpooferStore((s) => s.permissionsTotalCount);
-  const permissionsStartTime = useSpooferStore((s) => s.permissionsStartTime);
   const busy = isScanningStudio || isSpoofing || isReplacing || isGrantingPermissions;
-
-  const [activeEta, setActiveEta] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!isSpoofing && !isReplacing && !isGrantingPermissions) {
-      setActiveEta(null);
-      return;
-    }
-    const computeEta = (
-      startTime: number | null,
-      current: number,
-      total: number,
-    ): string | null => {
-      if (!startTime || total <= 0 || current <= 0) return null;
-      const elapsedMs = Date.now() - startTime;
-      if (elapsedMs < 1000) return null;
-      const rate = current / (elapsedMs / 1000);
-      if (rate <= 0) return null;
-      const remaining = Math.max(0, total - current);
-      if (remaining === 0) return null;
-      const remainingSec = Math.ceil(remaining / rate);
-      if (remainingSec < 60) return `ETA: ${remainingSec}s`;
-      if (remainingSec < 3600) {
-        const mins = Math.floor(remainingSec / 60);
-        const secs = remainingSec % 60;
-        return `ETA: ${mins}m ${secs.toString().padStart(2, '0')}s`;
-      }
-      const hrs = Math.floor(remainingSec / 3600);
-      const mins = Math.floor((remainingSec % 3600) / 60);
-      return `ETA: ${hrs}h ${mins}m`;
-    };
-
-    const updateCurrentEta = () => {
-      if (isSpoofing) {
-        setActiveEta(computeEta(spoofStartTime, spoofCurrentCount, spoofTotalCount));
-      } else if (isReplacing) {
-        setActiveEta(computeEta(replaceStartTime, replaceCurrentCount, replaceTotalCount));
-      } else if (isGrantingPermissions) {
-        setActiveEta(
-          computeEta(permissionsStartTime, permissionsCurrentCount, permissionsTotalCount),
-        );
-      }
-    };
-
-    updateCurrentEta();
-    const interval = setInterval(updateCurrentEta, 1000);
-    return () => clearInterval(interval);
-  }, [
-    isSpoofing,
-    isReplacing,
-    isGrantingPermissions,
-    spoofStartTime,
-    spoofCurrentCount,
-    spoofTotalCount,
-    replaceStartTime,
-    replaceCurrentCount,
-    replaceTotalCount,
-    permissionsStartTime,
-    permissionsCurrentCount,
-    permissionsTotalCount,
-  ]);
 
   const { studioConnected, scanStatus, studioPlaceId, studioPlaceName } =
     useStudioConnectionState();
@@ -397,7 +195,7 @@ export default function AssetExplorer({
       const includeMeshes = scanTypes.has('meshes');
       const includeScripts = scanTypes.has('scripts');
 
-      const allInitialAssets: { asset: PluginAsset; type: ParsedAssetRef['type'] }[] = [
+      const allInitialAssets: TypedPluginAsset[] = [
         ...(includeAnims
           ? animationAssets.map((asset) => ({ asset, type: 'animation' as const }))
           : []),
@@ -460,7 +258,7 @@ export default function AssetExplorer({
                 finalMeshes.push({ ...asset, type: 'mesh' });
             }
 
-            const allResolvedAssets: { asset: PluginAsset; type: ParsedAssetRef['type'] }[] = [
+            const allResolvedAssets: TypedPluginAsset[] = [
               ...(includeAnims
                 ? finalAnims.map((asset) => ({ asset, type: 'animation' as const }))
                 : []),
@@ -512,7 +310,7 @@ export default function AssetExplorer({
           });
       }
     },
-    [setRootInstances, setLoadedFileName],
+    [setRootInstances, setLoadedFileName, scanTypes, studioDisplayName],
   );
 
   useStudioAssetPoll(studioConnected || isScanningStudio, (bundle) => {
@@ -635,115 +433,46 @@ export default function AssetExplorer({
     return { total, displayed: total };
   }, [displayedInstances]);
 
-  const getAllAssetKeys = useCallback(
-    (node: RbxInstance): string[] => {
-      const filters = activeAssetFilters;
-      const filterFn = (type: string) => {
-        if (!filters || filters.length === 0) return true;
-        if (type === 'ghost') return true;
-        return filters.includes(type);
-      };
-
-      let keys: string[] = (node?.assets || [])
-        .filter((a) => filterFn(a?.type || ''))
-        .map((a) => getAssetKey(a))
-        .filter(Boolean);
-      for (const child of node?.children || []) {
-        keys = keys.concat(getAllAssetKeys(child));
-      }
-      return keys;
-    },
-    [activeAssetFilters],
-  );
-
-  const getAllAssetIds = useCallback(
-    (node: RbxInstance): string[] => {
-      const filters = activeAssetFilters;
-      const filterFn = (type: string) => {
-        if (!filters || filters.length === 0) return true;
-        if (type === 'ghost') return true;
-        return filters.includes(type);
-      };
-
-      let ids: string[] = (node?.assets || [])
-        .filter((a) => filterFn(a?.type || ''))
-        .map((a) => getAssetId(a))
-        .filter(Boolean);
-      for (const child of node?.children || []) {
-        ids = ids.concat(getAllAssetIds(child));
-      }
-      return ids;
-    },
-    [activeAssetFilters],
-  );
-
   const toggleAsset = useCallback(
     (assetOrKey: ParsedAssetRef | string, checked: boolean) => {
       const key = typeof assetOrKey === 'string' ? assetOrKey : getAssetKey(assetOrKey);
-      const assetId =
-        typeof assetOrKey === 'string'
-          ? assetOrKey.split(':').pop() || assetOrKey
-          : getAssetId(assetOrKey);
-
-      setSelectedAssetKeys((prev) => {
-        const next = new Set(prev);
-        if (checked) next.add(key);
-        else next.delete(key);
-        return next;
-      });
-
-      setSelectedAssetIds((prev) => {
-        const next = new Set(prev);
-        if (checked) {
-          if (assetId) next.add(assetId);
-        } else {
-          const currentKeys = useSpooferStore.getState().selectedAssetKeys;
-          const stillHas = Array.from(currentKeys).some(
-            (k) => k !== key && (k.endsWith(`:${assetId}`) || k === assetId),
-          );
-          if (!stillHas && assetId) {
-            next.delete(assetId);
-          }
-        }
-        return next;
-      });
+      const assetId = typeof assetOrKey === 'string' ? idOfKey(assetOrKey) : getAssetId(assetOrKey);
+      const store = useSpooferStore.getState();
+      const next = applySelection(
+        store.selectedAssetKeys,
+        store.selectedAssetIds,
+        [key],
+        assetId ? [assetId] : [],
+        checked,
+      );
+      setSelectedAssetKeys(next.keys);
+      setSelectedAssetIds(next.ids);
     },
     [setSelectedAssetKeys, setSelectedAssetIds],
   );
 
   const toggleNode = useCallback(
     (node: RbxInstance, checked: boolean) => {
-      const keys = getAllAssetKeys(node);
-      const ids = getAllAssetIds(node);
-
-      setSelectedAssetKeys((prev) => {
-        const next = new Set(prev);
-        for (const k of keys) {
-          if (checked) next.add(k);
-          else next.delete(k);
-        }
-        return next;
-      });
-
-      setSelectedAssetIds((prev) => {
-        const next = new Set(prev);
-        for (const id of ids) {
-          if (checked) next.add(id);
-          else {
-            const currentKeys = useSpooferStore.getState().selectedAssetKeys;
-            const stillHas = Array.from(currentKeys).some(
-              (k) => !keys.includes(k) && (k.endsWith(`:${id}`) || k === id),
-            );
-            if (!stillHas) {
-              next.delete(id);
-            }
-          }
-        }
-        return next;
-      });
+      const { keys, ids } = collectSubtree(node, activeAssetFilters);
+      const store = useSpooferStore.getState();
+      const next = applySelection(
+        store.selectedAssetKeys,
+        store.selectedAssetIds,
+        keys,
+        ids,
+        checked,
+      );
+      setSelectedAssetKeys(next.keys);
+      setSelectedAssetIds(next.ids);
     },
-    [getAllAssetKeys, getAllAssetIds, setSelectedAssetKeys, setSelectedAssetIds],
+    [activeAssetFilters, setSelectedAssetKeys, setSelectedAssetIds],
   );
+
+  const inspectAsset = useCallback((asset: ParsedAssetRef) => {
+    const store = useSpooferStore.getState();
+    store.setActiveInspectAsset(asset);
+    if (!store.isInspectorOpen && !store.isPropertiesOpen) store.setIsInspectorOpen(true);
+  }, []);
 
   const computeTargetPaths = useCallback(() => {
     const keys = useSpooferStore.getState().selectedAssetKeys;
@@ -1049,51 +778,7 @@ export default function AssetExplorer({
           </div>
         ) : (
           <div className="flex-1 flex flex-col overflow-hidden h-full w-full relative">
-            {(isSpoofing || isReplacing || isGrantingPermissions) && (
-              <div className="absolute top-0 left-0 right-0 z-50 pointer-events-none">
-                <div className="h-1 bg-bg-base w-full overflow-hidden shadow-md">
-                  <div
-                    className="h-full bg-primary transition-all duration-300"
-                    style={{
-                      width: `${
-                        isSpoofing
-                          ? spoofProgress
-                          : isReplacing
-                            ? replaceTotalCount > 0
-                              ? Math.min(
-                                  100,
-                                  Math.max(5, (replaceCurrentCount / replaceTotalCount) * 100),
-                                )
-                              : 50
-                            : isGrantingPermissions
-                              ? permissionsTotalCount > 0
-                                ? Math.min(
-                                    100,
-                                    Math.max(
-                                      5,
-                                      (permissionsCurrentCount / permissionsTotalCount) * 100,
-                                    ),
-                                  )
-                                : 50
-                              : 0
-                      }%`,
-                    }}
-                  />
-                </div>
-                <div className="absolute top-1.5 right-3 px-2.5 py-0.5 rounded bg-bg-surface/90 border border-border-subtle text-[10px] text-text-primary font-mono shadow-sm pointer-events-auto flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-primary" />
-                  <span>
-                    {isSpoofing
-                      ? `${spoofStatusText || 'Initializing...'}${spoofTotalCount > 0 ? ` · ${spoofCurrentCount}/${spoofTotalCount}` : ''}${activeEta ? ` · ${activeEta}` : ''}`
-                      : isReplacing
-                        ? `Replacing${replaceTotalCount > 0 ? ` · ${replaceCurrentCount}/${replaceTotalCount}` : '...'}${activeEta ? ` · ${activeEta}` : ''}`
-                        : isGrantingPermissions
-                          ? `Asset Permissions${permissionsTotalCount > 0 ? ` · ${permissionsCurrentCount}/${permissionsTotalCount}` : '...'}${activeEta ? ` · ${activeEta}` : ''}`
-                          : ''}
-                  </span>
-                </div>
-              </div>
-            )}
+            <ExplorerProgress />
             <div className="flex-1 flex overflow-hidden w-full relative min-h-0">
               <div
                 className={cn(
@@ -1305,30 +990,16 @@ export default function AssetExplorer({
                       )}
                     </div>
                   ) : (
-                    displayedInstances.map((node) => (
-                      <ExplorerTreeNode
-                        key={node.referent}
-                        node={node}
-                        level={0}
-                        config={config}
-                        selectedAssetIds={selectedAssetIds}
-                        selectedAssetKeys={selectedAssetKeys}
-                        toggleAsset={toggleAsset}
-                        toggleNode={toggleNode}
-                        getAllAssetIds={getAllAssetIds}
-                        getAllAssetKeys={getAllAssetKeys}
-                        setEnlargedImage={setEnlargedImage}
-                        setPreviewingAnimation={setPreviewingAnimation}
-                        activeAssetFilters={activeAssetFilters}
-                        searchQuery={deferredSearchQuery}
-                        playingAudioId={playingAudioId}
-                        initialExpanded={true}
-                        onInspectAsset={setActiveInspectAsset}
-                        activeInspectAssetId={
-                          activeInspectAsset ? getAssetId(activeInspectAsset) : null
-                        }
-                      />
-                    ))
+                    <ExplorerTree
+                      roots={displayedInstances}
+                      activeAssetFilters={activeAssetFilters}
+                      searchQuery={deferredSearchQuery}
+                      selectedAssetKeys={selectedAssetKeys}
+                      onToggleAsset={toggleAsset}
+                      onToggleNode={toggleNode}
+                      onInspectAsset={inspectAsset}
+                      className="min-h-0 flex-1"
+                    />
                   )}
                 </div>
               </div>

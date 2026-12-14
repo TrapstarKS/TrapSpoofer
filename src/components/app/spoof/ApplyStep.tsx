@@ -1,6 +1,9 @@
 import {
+  AlertTriangle,
   ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
   FileDown,
   FolderOpen,
   Loader2,
@@ -8,7 +11,9 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Search,
   SkipForward,
+  Timer,
   XCircle,
 } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
@@ -26,15 +31,33 @@ import { useConfigStore } from '../../../stores/configStore';
 import { useSessionStore } from '../../../stores/sessionStore';
 import { useSpooferStore } from '../../../stores/spooferStore';
 import { errorText } from '../../../utils/errorText';
-import { countJobResults, jobReplacements } from '../../../utils/jobProgress';
+import { countJobResults, groupFailureReasons, jobReplacements } from '../../../utils/jobProgress';
 import { isTauriRuntime } from '../../../utils/tauriRuntime';
 import { Button } from '../../ui/button';
 import { useCopy } from '../hooks';
-import { Badge, CopyButton, EmptyState, Panel, PanelHeader, ProgressBar, Stat } from '../ui';
+import {
+  Badge,
+  CopyButton,
+  EmptyState,
+  formatDuration,
+  Panel,
+  PanelHeader,
+  ProgressBar,
+  Stat,
+} from '../ui';
 import { VirtualList } from '../VirtualList';
 import { resetFlow } from './actions';
+import {
+  filterMappings,
+  formatMappings,
+  MAPPING_FILE,
+  MAPPING_FORMATS,
+  mappingFileName,
+  type MappingFormat,
+} from './mappingExport';
 import { QuotaDialog, RunFailureAlert, useRunLauncher } from './runLauncher';
 import { LiveLog } from './RunningPanel';
+import { formatPerMinute } from './runStats';
 
 type Mapping = { oldId: string; newId: string; name: string };
 
@@ -62,42 +85,97 @@ function useJobMappings(): Mapping[] {
   }, [results, replacements, metadata, assets]);
 }
 
+function RunHeadline({ stats }: { stats: ReturnType<typeof countJobResults> }) {
+  const { t, lang } = useLanguage();
+  const run = useSpooferStore((s) => s.lastJobStats);
+  const locale = lang === 'pt' ? 'pt-BR' : lang;
+  const nothingWorked = stats.completed === 0 && stats.errors > 0;
+  const headline =
+    stats.errors === 0
+      ? t('flow.apply.headlineOk')
+      : nothingWorked
+        ? t('flow.apply.headlineFailed')
+        : t('flow.apply.headlinePartial').replace('{count}', String(stats.errors));
+  const rate =
+    run && run.durationMs > 0 && run.assets > 0
+      ? formatPerMinute(run.assets / run.durationMs, locale)
+      : null;
+
+  return (
+    <div
+      role="status"
+      className={cn(
+        'flex items-start gap-3 rounded-xl border px-4 py-3.5',
+        stats.errors === 0
+          ? 'border-success/25 bg-success/[0.06]'
+          : nothingWorked
+            ? 'border-danger/30 bg-danger/[0.06]'
+            : 'border-warning/30 bg-warning/[0.06]',
+      )}
+    >
+      {stats.errors === 0 ? (
+        <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-success" />
+      ) : (
+        <AlertTriangle
+          size={18}
+          className={cn('mt-0.5 shrink-0', nothingWorked ? 'text-danger' : 'text-warning')}
+        />
+      )}
+      <div className="min-w-0 space-y-0.5">
+        <p className="text-sm font-semibold text-text-primary">{headline}</p>
+        {run && run.assets > 0 && (
+          <p className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-text-muted">
+            <Timer size={12} aria-hidden />
+            {t('flow.apply.runDetail')
+              .replace('{count}', run.assets.toLocaleString(locale))
+              .replace('{duration}', formatDuration(run.durationMs))}
+            {rate !== null && <span>· {t('flow.run.rate').replace('{rate}', rate)}</span>}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Summary() {
   const { t } = useLanguage();
   const results = useSpooferStore((s) => s.lastAssetResults);
   const stats = useMemo(() => countJobResults(results), [results]);
   if (results.length === 0) return null;
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      <Stat
-        label={
-          <span className="flex items-center gap-1.5">
-            <CheckCircle2 size={13} className="text-success" />
-            {t('flow.apply.succeeded')}
-          </span>
-        }
-        value={stats.completed}
-      />
-      <Stat
-        label={
-          <span className="flex items-center gap-1.5">
-            <SkipForward size={13} className="text-warning" />
-            {t('flow.apply.skipped')}
-          </span>
-        }
-        value={stats.skipped}
-      />
-      <Stat
-        label={
-          <span className="flex items-center gap-1.5">
-            <XCircle size={13} className="text-danger" />
-            {t('flow.apply.failed')}
-          </span>
-        }
-        value={stats.errors}
-      />
-      <Stat label={t('flow.apply.cancelled')} value={stats.cancelled} />
-    </div>
+    <>
+      <RunHeadline stats={stats} />
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <Stat
+          label={
+            <span className="flex items-center gap-1.5">
+              <CheckCircle2 size={13} className="text-success" />
+              {t('flow.apply.succeeded')}
+            </span>
+          }
+          value={stats.completed}
+        />
+        <Stat
+          label={
+            <span className="flex items-center gap-1.5">
+              <SkipForward size={13} className="text-warning" />
+              {t('flow.apply.skipped')}
+            </span>
+          }
+          value={stats.skipped}
+        />
+        <Stat
+          label={
+            <span className="flex items-center gap-1.5">
+              <XCircle size={13} className="text-danger" />
+              {t('flow.apply.failed')}
+            </span>
+          }
+          value={stats.errors}
+        />
+        <Stat label={t('flow.apply.cancelled')} value={stats.cancelled} />
+      </div>
+    </>
   );
 }
 
@@ -339,28 +417,30 @@ function FileApply({ hasMappings }: { hasMappings: boolean }) {
 function ResultsTable({ mappings }: { mappings: Mapping[] }) {
   const { t } = useLanguage();
   const toast = useSpooferStore((s) => s.showToast);
-  const text = useMemo(
-    () => mappings.map((m) => `${m.oldId} -> ${m.newId}`).join('\n'),
-    [mappings],
-  );
+  const { copied, copy } = useCopy();
+  const [format, setFormat] = useState<MappingFormat>('txt');
+  const [query, setQuery] = useState('');
+  const shown = useMemo(() => filterMappings(mappings, query), [mappings, query]);
+  const file = MAPPING_FILE[format];
 
-  const exportTxt = async () => {
+  const exportFile = async () => {
+    const text = formatMappings(mappings, format);
     try {
       if (isTauriRuntime()) {
         const { save } = await import('@tauri-apps/plugin-dialog');
         const path = await save({
-          defaultPath: `trapspoofer-ids-${new Date().toISOString().slice(0, 10)}.txt`,
-          filters: [{ name: 'Texto', extensions: ['txt'] }],
+          defaultPath: mappingFileName(format),
+          filters: [{ name: file.label, extensions: [file.extension] }],
         });
         if (!path) return;
         const { writeTextFile } = await import('@tauri-apps/plugin-fs');
         await writeTextFile(path, text);
         toast('success', t('flow.apply.exported'));
       } else {
-        const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+        const url = URL.createObjectURL(new Blob([text], { type: file.mime }));
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'trapspoofer-ids.txt';
+        a.download = mappingFileName(format);
         a.click();
         URL.revokeObjectURL(url);
       }
@@ -369,27 +449,68 @@ function ResultsTable({ mappings }: { mappings: Mapping[] }) {
     }
   };
 
+  const copyAll = async () => {
+    if (!(await copy(formatMappings(mappings, format), 'mappings'))) {
+      toast('error', t('flow.apply.copyFailed'));
+    }
+  };
+
   return (
     <Panel className="flex flex-col overflow-hidden">
       <PanelHeader
         title={t('flow.apply.resultsTitle')}
         description={t('flow.apply.resultsHelp').replace('{count}', String(mappings.length))}
-        actions={
-          mappings.length > 0 && (
-            <>
-              <CopyButton
-                text={text}
-                label={t('flow.apply.copyAll')}
-                className="border border-border-subtle"
-              />
-              <Button size="sm" variant="outline" onClick={() => void exportTxt()}>
-                <FileDown />
-                {t('flow.apply.export')}
-              </Button>
-            </>
-          )
-        }
       />
+      {mappings.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 px-5 pt-3">
+          <div
+            role="group"
+            aria-label={t('flow.apply.format')}
+            className="flex items-center gap-0.5 rounded-lg border border-border-subtle bg-bg-base/40 p-0.5"
+          >
+            {MAPPING_FORMATS.map((option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={format === option}
+                onClick={() => setFormat(option)}
+                className={cn(
+                  'h-6 cursor-pointer rounded-md px-2 text-[11.5px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+                  format === option
+                    ? 'bg-bg-elevated text-text-primary'
+                    : 'text-text-muted hover:text-text-primary',
+                )}
+              >
+                {MAPPING_FILE[option].label}
+              </button>
+            ))}
+          </div>
+          <Button size="sm" variant="outline" onClick={() => void copyAll()}>
+            {copied === 'mappings' ? <Check /> : <Copy />}
+            {copied === 'mappings' ? t('shell.common.copied') : t('flow.apply.copyAll')}
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => void exportFile()}>
+            <FileDown />
+            {t('flow.apply.exportAs').replace('{ext}', file.extension)}
+          </Button>
+          {mappings.length > 8 && (
+            <div className="relative ml-auto min-w-[180px] flex-1 sm:max-w-[240px]">
+              <Search
+                size={13}
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-text-muted"
+              />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t('flow.apply.filterResults')}
+                aria-label={t('flow.apply.filterResults')}
+                className="h-7 w-full rounded-md border border-border-strong bg-bg-base/50 pr-2 pl-7 text-[12.5px] text-text-primary outline-none placeholder:text-text-muted/70 focus:border-brand/50 focus:ring-2 focus:ring-brand/15"
+              />
+            </div>
+          )}
+        </div>
+      )}
       <div className="mt-4 border-t border-border-subtle/70">
         {mappings.length === 0 ? (
           <EmptyState
@@ -399,10 +520,16 @@ function ResultsTable({ mappings }: { mappings: Mapping[] }) {
           />
         ) : (
           <VirtualList
-            className={cn('py-1', mappings.length > 8 ? 'h-[320px]' : '')}
-            items={mappings}
+            className={cn('py-1', shown.length > 8 ? 'h-[320px]' : '')}
+            items={shown}
             rowHeight={40}
             getKey={(m) => m.oldId}
+            ariaLabel={t('flow.apply.resultsTitle')}
+            empty={
+              <p className="px-5 py-6 text-center text-[13px] text-text-muted">
+                {t('flow.review.noMatch')}
+              </p>
+            }
             renderRow={(m) => (
               <div className="group mx-2 flex h-[40px] items-center gap-3 rounded-lg px-3 hover:bg-bg-elevated/40">
                 <span className="min-w-0 flex-1 truncate text-[12.5px] text-text-primary">
@@ -437,6 +564,19 @@ function FailedList() {
     () => results.filter((r) => !r.success && !r.skipped && !r.cancelled),
     [results],
   );
+  const fallbackReason = t('flow.apply.unknownError');
+  const groups = useMemo(
+    () => groupFailureReasons(failed, fallbackReason),
+    [failed, fallbackReason],
+  );
+  const failedIds = useMemo(
+    () =>
+      failed
+        .map((r) => String(r.id ?? ''))
+        .filter(Boolean)
+        .join('\n'),
+    [failed],
+  );
   const disabled = busy || runner.launching;
   if (failed.length === 0) return null;
 
@@ -447,12 +587,43 @@ function FailedList() {
         title={t('flow.apply.failedTitle').replace('{count}', String(failed.length))}
         description={t('flow.apply.failedHelp')}
         actions={
-          <Button onClick={() => void runner.launch(retryFailed)} disabled={disabled}>
-            {runner.launching ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-            {t('flow.apply.retry')}
-          </Button>
+          <>
+            {failedIds && (
+              <CopyButton
+                text={failedIds}
+                label={t('flow.apply.copyFailedIds')}
+                className="hidden border border-border-subtle sm:inline-flex"
+              />
+            )}
+            <Button onClick={() => void runner.launch(retryFailed)} disabled={disabled}>
+              {runner.launching ? (
+                <Loader2 className="animate-spin motion-reduce:animate-none" />
+              ) : (
+                <RotateCcw />
+              )}
+              {t('flow.apply.retry')}
+            </Button>
+          </>
         }
       />
+      {groups.length < failed.length && (
+        <div className="mt-3 space-y-1.5 px-5">
+          <p className="text-[12px] font-medium text-text-muted">{t('flow.apply.reasonsTitle')}</p>
+          <div className="flex flex-col gap-1">
+            {groups.slice(0, 5).map((group) => (
+              <p
+                key={group.reason}
+                className="flex items-baseline gap-2 text-[12.5px] text-text-secondary"
+              >
+                <span className="shrink-0 rounded-md bg-danger/10 px-1.5 font-semibold tabular-nums text-danger">
+                  {group.count}×
+                </span>
+                <span className="min-w-0 break-words">{group.reason}</span>
+              </p>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="mt-4 space-y-3 border-t border-border-subtle/70 px-2 py-2">
         {runner.failure && (
           <div className="px-3 pt-2">

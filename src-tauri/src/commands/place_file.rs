@@ -23,6 +23,8 @@ use crate::commands::AnyValue;
 use crate::studio_bridge::messages::{analyze_records, plan_patches, StudioRecord};
 
 mod animation;
+#[cfg(test)]
+mod perf_bench;
 
 use animation::{AnimationMode, ClipResults};
 

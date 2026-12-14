@@ -9,6 +9,7 @@ import ApplyStep from './ApplyStep';
 import { type FlowStep, useFlowStore } from './flowStore';
 import ReviewStep from './ReviewStep';
 import SendStep from './SendStep';
+import { useWizardShortcuts } from './shortcuts';
 import SourceStep from './SourceStep';
 
 const STEPS: { id: FlowStep; key: string }[] = [
@@ -18,11 +19,18 @@ const STEPS: { id: FlowStep; key: string }[] = [
   { id: 3, key: 'apply' },
 ];
 
+function hasAnyKey(record: Record<string, unknown>): boolean {
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) return true;
+  }
+  return false;
+}
+
 function useReachable(): boolean[] {
   const hasAssets = useSessionStore((s) => s.assets.length > 0);
   const isSpoofing = useSpooferStore((s) => s.isSpoofing);
   const hasResults = useSpooferStore(
-    (s) => s.lastAssetResults.length > 0 || Object.keys(s.lastReplacements).length > 0,
+    (s) => s.lastAssetResults.length > 0 || hasAnyKey(s.lastReplacements),
   );
   const hasFileWrite = useSessionStore((s) => s.lastFileWrite !== null);
   return useMemo(
@@ -101,10 +109,19 @@ function Stepper({ step, reachable }: { step: FlowStep; reachable: boolean[] }) 
 
 export default function SpoofPage() {
   const step = useFlowStore((s) => s.step);
+  const setStep = useFlowStore((s) => s.setStep);
   const reachable = useReachable();
   const isSpoofing = useSpooferStore((s) => s.isSpoofing);
   // While a job runs the only meaningful screen is "Enviar" (progress).
   const current: FlowStep = isSpoofing ? 2 : step;
+
+  const move = (delta: 1 | -1) => {
+    const target = current + delta;
+    if (target >= 0 && target < STEPS.length && reachable[target]) {
+      setStep(STEPS[target].id);
+    }
+  };
+  useWizardShortcuts({ next: () => move(1), back: () => move(-1) }, !isSpoofing);
 
   return (
     <div className="app-glow flex h-full w-full flex-col">

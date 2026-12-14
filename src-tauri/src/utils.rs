@@ -1,5 +1,6 @@
 use log::warn;
 use reqwest::Response;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter};
@@ -8,8 +9,19 @@ static LOCAL_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 static EXPLICIT_PROXY: OnceLock<std::sync::RwLock<Option<String>>> = OnceLock::new();
 
-static PROXY_CLIENT: OnceLock<std::sync::RwLock<(Option<String>, reqwest::Client)>> =
+/// Shared clients keyed by proxy URL. Callers with and without a per-job
+/// proxy used to evict each other from a single slot, which threw away pooled
+/// connections and their TLS sessions on every switch.
+static PROXY_CLIENTS: OnceLock<std::sync::RwLock<HashMap<Option<String>, reqwest::Client>>> =
     OnceLock::new();
+
+type ClientsByTimeout = HashMap<(u128, Option<String>), reqwest::Client>;
+
+/// Shared clients keyed by request timeout and proxy URL.
+static TIMEOUT_CLIENTS: OnceLock<std::sync::Mutex<ClientsByTimeout>> = OnceLock::new();
+
+/// Upper bound on cached clients; the cache is cleared when it is exceeded.
+const MAX_CACHED_CLIENTS: usize = 16;
 
 pub fn set_explicit_proxy(url: Option<String>) {
     let lock = EXPLICIT_PROXY.get_or_init(|| std::sync::RwLock::new(None));
@@ -42,15 +54,38 @@ pub fn effective_reqwest_proxy() -> Option<reqwest::Proxy> {
     reqwest::Proxy::all(&url).ok()
 }
 
-pub fn build_client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
+fn new_client_with_timeout(
+    timeout: std::time::Duration,
+    proxy_url: Option<&str>,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .pool_max_idle_per_host(32);
-    if let Some(proxy) = effective_reqwest_proxy() {
+    if let Some(proxy) = proxy_url.and_then(|url| reqwest::Proxy::all(url).ok()) {
         builder = builder.proxy(proxy);
     }
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Client with a fixed request timeout. Clients are shared per timeout and
+/// proxy so repeated lookups reuse pooled connections instead of opening a new
+/// TLS session for every call.
+pub fn build_client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
+    let key = (timeout.as_millis(), effective_proxy_url());
+    let cache = TIMEOUT_CLIENTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let Ok(mut cached) = cache.lock() else {
+        return new_client_with_timeout(timeout, key.1.as_deref());
+    };
+    if let Some(existing) = cached.get(&key) {
+        return existing.clone();
+    }
+    if cached.len() >= MAX_CACHED_CLIENTS {
+        cached.clear();
+    }
+    let created = new_client_with_timeout(timeout, key.1.as_deref());
+    cached.insert(key, created.clone());
+    created
 }
 
 fn build_client(proxy_url: Option<&str>) -> reqwest::Client {
@@ -69,27 +104,33 @@ fn build_client(proxy_url: Option<&str>) -> reqwest::Client {
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
-pub fn get_http_client() -> reqwest::Client {
-    let proxy = effective_proxy_url();
-    let lock = PROXY_CLIENT.get_or_init(|| std::sync::RwLock::new((None, build_client(None))));
+fn cached_proxy_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let key = proxy_url.map(str::trim).filter(|url| !url.is_empty()).map(str::to_string);
+    let lock = PROXY_CLIENTS.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
 
     if let Ok(read_guard) = lock.read() {
-        if read_guard.0.as_deref() == proxy.as_deref() {
-            return read_guard.1.clone();
+        if let Some(existing) = read_guard.get(&key) {
+            return existing.clone();
         }
     }
 
     if let Ok(mut write_guard) = lock.write() {
-        if write_guard.0.as_deref() == proxy.as_deref() {
-            return write_guard.1.clone();
+        if let Some(existing) = write_guard.get(&key) {
+            return existing.clone();
         }
-        let new_client = build_client(proxy.as_deref());
-        write_guard.0 = proxy;
-        write_guard.1 = new_client.clone();
+        if write_guard.len() >= MAX_CACHED_CLIENTS {
+            write_guard.clear();
+        }
+        let new_client = build_client(key.as_deref());
+        write_guard.insert(key, new_client.clone());
         return new_client;
     }
 
-    build_client(proxy.as_deref())
+    build_client(key.as_deref())
+}
+
+pub fn get_http_client() -> reqwest::Client {
+    cached_proxy_client(effective_proxy_url().as_deref())
 }
 
 pub fn get_local_http_client() -> &'static reqwest::Client {
@@ -105,26 +146,7 @@ pub fn get_local_http_client() -> &'static reqwest::Client {
 }
 
 pub fn get_http_client_with_proxy(proxy_url: Option<&str>) -> reqwest::Client {
-    let lock = PROXY_CLIENT.get_or_init(|| std::sync::RwLock::new((None, build_client(None))));
-
-    if let Ok(read_guard) = lock.read() {
-        if read_guard.0.as_deref() == proxy_url {
-            return read_guard.1.clone();
-        }
-    }
-
-    if let Ok(mut write_guard) = lock.write() {
-        if write_guard.0.as_deref() == proxy_url {
-            return write_guard.1.clone();
-        }
-
-        let new_client = build_client(proxy_url);
-        write_guard.0 = proxy_url.map(std::string::ToString::to_string);
-        write_guard.1 = new_client.clone();
-        return new_client;
-    }
-
-    build_client(proxy_url)
+    cached_proxy_client(proxy_url)
 }
 
 #[cfg(windows)]
@@ -487,5 +509,16 @@ mod tests {
             extract_human_error(&empty_json, None),
             "An unexpected error occurred. Please verify your connection and try again."
         );
+    }
+
+    #[test]
+    fn proxy_clients_are_shared_per_normalized_proxy_url() {
+        let _ = get_http_client_with_proxy(Some("   "));
+        let _ = get_http_client_with_proxy(Some(" http://127.0.0.1:9 "));
+        let _ = get_http_client_with_proxy(Some("http://127.0.0.1:9"));
+        let clients = PROXY_CLIENTS.get().expect("client cache").read().expect("client lock");
+        assert!(clients.contains_key(&None), "blank proxy URLs share the direct client");
+        assert!(clients.contains_key(&Some("http://127.0.0.1:9".to_string())));
+        assert!(!clients.keys().flatten().any(|url| url.trim() != url.as_str()));
     }
 }

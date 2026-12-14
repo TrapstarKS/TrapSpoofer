@@ -18,19 +18,60 @@ interface StudioSessionsState {
   selectSession: (sessionId: string) => void;
 }
 
+function sameScanStatus(a: StudioSession['scanStatus'], b: StudioSession['scanStatus']): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.scanning === b.scanning &&
+    a.current_service === b.current_service &&
+    a.scanned === b.scanned &&
+    a.total === b.total
+  );
+}
+
+export function sameStudioSession(a: StudioSession, b: StudioSession): boolean {
+  const keys = Object.keys(a) as (keyof StudioSession)[];
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) =>
+    key === 'scanStatus'
+      ? Object.hasOwn(b, key) && sameScanStatus(a.scanStatus, b.scanStatus)
+      : Object.hasOwn(b, key) && Object.is(a[key], b[key]),
+  );
+}
+
+/**
+ * Keeps the previous array (and unchanged entries) when a health poll reports
+ * the same windows, so subscribers do not re-render every second.
+ */
+export function reuseStudioSessions(
+  previous: StudioSession[],
+  next: StudioSession[],
+): StudioSession[] {
+  let changed = previous.length !== next.length;
+  const merged = next.map((session, index) => {
+    const old = previous[index];
+    if (old && sameStudioSession(old, session)) return old;
+    changed = true;
+    return session;
+  });
+  return changed ? merged : previous;
+}
+
 export const useStudioSessionsStore = create<StudioSessionsState>((set) => ({
   sessions: [],
   selectedSessionId: null,
-  updateSessions: (sessions) =>
+  updateSessions: (incoming) =>
     set((state) => {
+      const sessions = reuseStudioSessions(state.sessions, incoming);
       const connected = sessions.filter(
         (session) => session.synced && session.sessionId !== 'legacy',
       );
-      return {
-        sessions,
-        selectedSessionId:
-          state.selectedSessionId ?? (connected.length === 1 ? connected[0].sessionId : null),
-      };
+      const selectedSessionId =
+        state.selectedSessionId ?? (connected.length === 1 ? connected[0].sessionId : null);
+      if (sessions === state.sessions && selectedSessionId === state.selectedSessionId) {
+        return state;
+      }
+      return { sessions, selectedSessionId };
     }),
   selectSession: (sessionId) =>
     set((state) =>

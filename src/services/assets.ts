@@ -188,6 +188,7 @@ export function parseMappings(text: string): Record<string, string> {
 /** Tree for the legacy Explorer view, built from the unique asset list. */
 export function buildExplorerTree(assets: SpoofAsset[], rootName: string): RbxInstance {
   const nodeMap = new Map<string, RbxInstance>();
+  const seenRefs = new Map<RbxInstance, Set<string>>();
   const roots: RbxInstance[] = [];
 
   const getNode = (parts: string[], className?: string): RbxInstance => {
@@ -224,9 +225,14 @@ export function buildExplorerTree(assets: SpoofAsset[], rootName: string): RbxIn
         propertyName: usage.property,
         path: usage.path,
       };
-      if (
-        !node.assets.some((a) => a.assetId === ref.assetId && a.propertyName === ref.propertyName)
-      ) {
+      let seen = seenRefs.get(node);
+      if (!seen) {
+        seen = new Set();
+        seenRefs.set(node, seen);
+      }
+      const refKey = `${ref.assetId}\u0000${ref.propertyName}`;
+      if (!seen.has(refKey)) {
+        seen.add(refKey);
         node.assets.push(ref);
       }
     }

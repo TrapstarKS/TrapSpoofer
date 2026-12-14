@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -122,7 +123,38 @@ where
     }
 }
 
+/// Whether the installed plugin file already holds exactly `expected`.
+async fn installed_plugin_matches(installed: &Path, expected: &[u8]) -> bool {
+    match tokio::fs::metadata(installed).await {
+        Ok(metadata) if metadata.is_file() && metadata.len() == expected.len() as u64 => {}
+        _ => return false,
+    }
+    tokio::fs::read(installed).await.is_ok_and(|bytes| bytes == expected)
+}
+
+/// Removes leftover staging files and numbered duplicates next to `keep`.
+async fn remove_stale_plugin_copies(dest_dir: &Path, keep: &Path) {
+    if let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path == keep {
+                continue;
+            }
+            if let Some(file_name) = entry.file_name().to_str() {
+                if is_owned_plugin_file_name(file_name) {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+            }
+        }
+    }
+}
+
 async fn sync_roblox_plugin_inner(app: AppHandle) -> crate::error::Result<bool> {
+    // The launch-time sync leaves an identical installed plugin untouched:
+    // rewriting it slows startup on synced Documents folders and makes an open
+    // Studio reload the plugin. Later syncs (the reinstall button) always write.
+    static LAUNCH_SYNC_DONE: AtomicBool = AtomicBool::new(false);
+    let keep_identical = !LAUNCH_SYNC_DONE.swap(true, Ordering::AcqRel);
     log::info!("Starting Roblox plugin sync...");
 
     let resource_path: Option<PathBuf> = {
@@ -188,6 +220,9 @@ async fn sync_roblox_plugin_inner(app: AppHandle) -> crate::error::Result<bool> 
         return Ok(false);
     }
 
+    let bundled_plugin =
+        if keep_identical { tokio::fs::read(&resource_path).await.ok() } else { None };
+
     let mut any_copied = false;
     for dest_dir in dest_dirs {
         if !dest_dir.exists() {
@@ -195,6 +230,14 @@ async fn sync_roblox_plugin_inner(app: AppHandle) -> crate::error::Result<bool> 
         }
 
         let dest_path = dest_dir.join("TrapSpoofer.rbxmx");
+        if let Some(bundled) = bundled_plugin.as_deref() {
+            if installed_plugin_matches(&dest_path, bundled).await {
+                remove_stale_plugin_copies(&dest_dir, &dest_path).await;
+                log::info!("Roblox plugin at {dest_path:?} is already up to date");
+                any_copied = true;
+                continue;
+            }
+        }
         let temp_path = dest_dir.join(".TrapSpoofer.rbxmx.tmp");
         let copied = match tokio::fs::copy(&resource_path, &temp_path).await {
             Ok(bytes) => bytes,
@@ -249,19 +292,7 @@ async fn sync_roblox_plugin_inner(app: AppHandle) -> crate::error::Result<bool> 
             continue;
         }
 
-        if let Ok(mut entries) = tokio::fs::read_dir(&dest_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path == dest_path {
-                    continue;
-                }
-                if let Some(file_name) = entry.file_name().to_str() {
-                    if is_owned_plugin_file_name(file_name) {
-                        let _ = tokio::fs::remove_file(path).await;
-                    }
-                }
-            }
-        }
+        remove_stale_plugin_copies(&dest_dir, &dest_path).await;
 
         log::info!("Copied plugin ({} bytes) to {:?}", copied, dest_path);
         any_copied = true;
@@ -287,10 +318,33 @@ pub fn uninstall_roblox_plugin() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_owned_plugin_file_name, run_bounded_sync};
+    use super::{
+        installed_plugin_matches, is_owned_plugin_file_name, remove_stale_plugin_copies,
+        run_bounded_sync,
+    };
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::{oneshot, Mutex};
+
+    #[tokio::test]
+    async fn identical_installed_plugin_is_detected_and_stale_copies_are_removed() {
+        let directory = tempfile::tempdir().expect("plugins directory");
+        let installed = directory.path().join("TrapSpoofer.rbxmx");
+        assert!(!installed_plugin_matches(&installed, b"<roblox/>").await);
+        tokio::fs::write(&installed, b"<roblox/>").await.expect("installed plugin");
+        assert!(installed_plugin_matches(&installed, b"<roblox/>").await);
+        assert!(!installed_plugin_matches(&installed, b"<roblox />").await);
+        assert!(!installed_plugin_matches(&installed, b"<roblox>").await);
+
+        let duplicate = directory.path().join("TrapSpoofer (2).rbxmx");
+        let unrelated = directory.path().join("Other.rbxmx");
+        tokio::fs::write(&duplicate, b"old").await.expect("duplicate plugin");
+        tokio::fs::write(&unrelated, b"keep").await.expect("unrelated plugin");
+        remove_stale_plugin_copies(directory.path(), &installed).await;
+        assert!(installed.exists());
+        assert!(!duplicate.exists());
+        assert!(unrelated.exists());
+    }
 
     #[test]
     fn plugin_cleanup_only_matches_files_owned_by_the_app() {

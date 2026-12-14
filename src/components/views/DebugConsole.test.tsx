@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as LanguageContext from '../../contexts/LanguageContext';
@@ -101,6 +101,25 @@ describe('DebugConsole', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
       '[12:00:00] [ISM] INFO: Test message\n[12:00:01] [CONSOLE] ERROR: Error message',
     );
+  });
+
+  it('filters rows by search text', async () => {
+    render(<DebugConsole isOpen={true} onClose={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText('debug.search'), { target: { value: 'ERROR' } });
+
+    await waitFor(() => expect(screen.queryByText('Test message')).not.toBeInTheDocument());
+    expect(screen.getByText('Error message')).toBeInTheDocument();
+  });
+
+  it('pauses and resumes the live view', () => {
+    render(<DebugConsole isOpen={true} onClose={() => {}} />);
+
+    fireEvent.click(screen.getByLabelText('debug.pause'));
+    expect(screen.getByText('debug.paused')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('debug.resume'));
+    expect(screen.queryByText('debug.paused')).not.toBeInTheDocument();
   });
 
   it('handles close button', () => {

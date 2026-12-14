@@ -151,6 +151,9 @@ mod tests {
         finish_spoofer_job("job_1");
     }
 
+    // The guard only serialises tests that share the global job state; the
+    // current-thread test runtime never parks it across threads.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn cancel_and_force_reset_abort_in_flight_work() {
         let _guard = test_mutex().lock().unwrap_or_else(std::sync::PoisonError::into_inner);

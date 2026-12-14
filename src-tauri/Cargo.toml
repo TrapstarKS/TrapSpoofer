@@ -1,6 +1,6 @@
 [package]
 name         = "app"
-version      = "3.7.1"
+version      = "3.8.0"
 authors      = ["Trapstar", "IncredibroXP <incredibroxpdev@gmail.com>"]
 description  = "TrapSpoofer - Roblox asset spoofer"
 edition      = "2021"
@@ -150,17 +150,18 @@ unwrap_used                        = "warn"
 wildcard_imports                   = "allow"
 
 [profile.release]
-# Tuned for fast CI builds: the app is network-bound, so full LTO/opt-level 3
-# bought nothing noticeable but tripled compile time. Our own crate is the only
-# thing rebuilt on a warm cache, so it skips LLVM optimisation (4x faster to
-# build); the heavy lifting lives in dependencies, which keep opt-level 2.
-lto           = false
-codegen-units = 256
-opt-level     = 0
+# Tuned for runtime speed. Place decoding, the instance scan, Luau parsing,
+# patch planning and mesh/image work all run in this crate, and every generic
+# from rbx_binary, serde, regex and rayon is instantiated here too, so shipping
+# it unoptimised made file mode and Studio scans several times slower than they
+# had to be. Thin LTO lets those generics inline across the crate boundary.
+lto           = "thin"
+codegen-units = 16
+opt-level     = 3
 incremental   = false
 strip         = true
 panic         = "abort"
 
 [profile.release.package."*"]
-opt-level = 2
+opt-level = 3
 debug     = false

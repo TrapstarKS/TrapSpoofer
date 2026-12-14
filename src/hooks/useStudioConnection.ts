@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 
 import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 
@@ -50,14 +50,16 @@ export function useStudioConnection() {
     };
   }, []);
 
-  const selected = sessions.find((session) => session.sessionId === selectedStudioSessionId);
-  return {
-    studioConnected: selected?.synced === true,
-    scanStatus: selected?.synced ? selected.scanStatus : null,
-    studioPlaceId: selected?.synced ? (selected.studioPlaceId ?? '') : '',
-    studioPlaceName: selected?.studioPlaceName ?? null,
-    studioSessions: sessions,
-    selectedStudioSessionId,
-    selectStudioSession,
-  };
+  return useMemo(() => {
+    const selected = sessions.find((session) => session.sessionId === selectedStudioSessionId);
+    return {
+      studioConnected: selected?.synced === true,
+      scanStatus: selected?.synced ? selected.scanStatus : null,
+      studioPlaceId: selected?.synced ? (selected.studioPlaceId ?? '') : '',
+      studioPlaceName: selected?.studioPlaceName ?? null,
+      studioSessions: sessions,
+      selectedStudioSessionId,
+      selectStudioSession,
+    };
+  }, [sessions, selectedStudioSessionId, selectStudioSession]);
 }

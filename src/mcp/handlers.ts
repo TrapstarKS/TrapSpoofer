@@ -17,7 +17,7 @@ import * as studioAccounts from '../services/studioAccounts';
 import { useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
-import { useStudioSessionsStore } from '../stores/studioSessionsStore';
+import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 import type { SpooferAssetResult } from '../types/tauriEvents';
 import { loadCachedGroups, loadCachedUsers, normalizeId } from '../utils/robloxProfiles';
 import { isTauriRuntime } from '../utils/tauriRuntime';
@@ -39,9 +39,11 @@ import {
 } from './settings';
 
 type Args = Record<string, unknown>;
+type ProgressReporter = (current: number, total?: number, message?: string) => void;
 export interface ToolContext {
-  progress?: (current: number, total?: number, message?: string) => void;
+  progress?: ProgressReporter;
 }
+type StudioScanStatus = NonNullable<StudioSession['scanStatus']>;
 export type ToolHandler = (args: Args, ctx?: ToolContext) => Promise<unknown>;
 
 const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
@@ -103,6 +105,27 @@ function toTypes(value: unknown): SpoofAssetType[] | undefined {
   return out.length ? out : undefined;
 }
 
+/**
+ * Relays the plugin's scanned-instance count from the session store, which the
+ * Studio connection hook already refreshes, so a scan adds no extra polling.
+ */
+function forwardScanProgress(sessionId: string | null, progress: ProgressReporter) {
+  let lastScanned = -1;
+  return useStudioSessionsStore.subscribe((state) => {
+    const scan = state.sessions.find((session) => session.sessionId === sessionId)?.scanStatus;
+    if (!scan?.scanning || scan.scanned === lastScanned) return;
+    lastScanned = scan.scanned;
+    const where = scan.current_service && !/^Pending/.test(scan.current_service);
+    progress(
+      scan.scanned,
+      undefined,
+      where
+        ? `Scanned ${scan.scanned} instances (${scan.current_service})`
+        : `Scanned ${scan.scanned} instances`,
+    );
+  });
+}
+
 function scanSummary() {
   const { source, assets, ownersLoading } = useSessionStore.getState();
   if (!source) return null;
@@ -138,18 +161,23 @@ async function studioStatus() {
     selectedSessionId: useStudioSessionsStore.getState().selectedSessionId,
     sessions: sessions
       .filter((session) => session.synced)
-      .map((session) => ({
-        sessionId: session.sessionId,
-        place: session.studioPlaceName,
-        placeId: session.studioPlaceId,
-        owner: { type: session.studioCreatorType ?? null, id: session.studioCreatorId ?? null },
-        scanning: Boolean((session.scanStatus as { scanning?: boolean } | null)?.scanning),
-        busy: session.pendingPatchId
-          ? { operation: 'replace', forSeconds: session.busyForSeconds }
-          : session.meshApplyPending
-            ? { operation: 'mesh_apply' }
-            : undefined,
-      })),
+      .map((session) => {
+        const scan = session.scanStatus as StudioScanStatus | null | undefined;
+        const scanning = Boolean(scan?.scanning);
+        return {
+          sessionId: session.sessionId,
+          place: session.studioPlaceName,
+          placeId: session.studioPlaceId,
+          owner: { type: session.studioCreatorType ?? null, id: session.studioCreatorId ?? null },
+          scanning,
+          scannedInstances: scanning ? scan?.scanned : undefined,
+          busy: session.pendingPatchId
+            ? { operation: 'replace', forSeconds: session.busyForSeconds }
+            : session.meshApplyPending
+              ? { operation: 'mesh_apply' }
+              : undefined,
+        };
+      }),
   };
 }
 
@@ -451,6 +479,7 @@ export const handlers: Record<string, ToolHandler> = {
               place: selected.place,
               busy: selected.busy,
               scanning: selected.scanning,
+              scannedInstances: selected.scannedInstances,
             }
           : `${studio.sessions.length} connected, none selected`,
         job: job.running
@@ -477,10 +506,17 @@ export const handlers: Record<string, ToolHandler> = {
     };
   },
 
-  async scan_studio(args) {
+  async scan_studio(args, ctx) {
     await studioStatus();
     selectStudioSession(args.studioSessionId);
-    await spoofer.scanStudio();
+    const stopProgress = ctx?.progress
+      ? forwardScanProgress(useStudioSessionsStore.getState().selectedSessionId, ctx.progress)
+      : undefined;
+    try {
+      await spoofer.scanStudio();
+    } finally {
+      stopProgress?.();
+    }
     const localReferences = await invoke('get_studio_local_references', {
       sessionId: useSessionStore.getState().source?.studioSessionId ?? null,
     });

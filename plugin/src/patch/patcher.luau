@@ -521,6 +521,18 @@ end
 local patchMeshStats = { swapped = 0, texturesPreserved = 0, texturesLost = 0 }
 -- Set by the bridge poll loop when the app cancels or times out an operation.
 local cancelledPatchOperationId: string? = nil
+-- Per-patch success lines (each with a GetFullName and an Output entry) are
+-- capped for large batches; applyPatches logs a summary of the rest.
+local patchLogBudget = { remaining = math.huge, suppressed = 0 }
+
+function patchLogBudget.allow(): boolean
+	if patchLogBudget.remaining > 0 then
+		patchLogBudget.remaining -= 1
+		return true
+	end
+	patchLogBudget.suppressed += 1
+	return false
+end
 
 local function applyPatch(patch: Patch): (boolean, string?)
 	local obj = getRegisteredObject(patch.token)
@@ -565,7 +577,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 			local ok, err = pcall(function()
 				obj:SetAttribute(attr, tonumber(patch.value) or patch.value)
 			end)
-			if ok then
+			if ok and patchLogBudget.allow() then
 				logToPlugin(
 					string.format(
 						"[TrapSpoofer] Replaced attribute '%s' on %s -> '%s'",
@@ -590,7 +602,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 		local ok, err = pcall(function()
 			(obj :: any)[patch.property] = coerced
 		end)
-		if ok then
+		if ok and patchLogBudget.allow() then
 			local objFullName = "?"
 			pcall(function()
 				objFullName = obj:GetFullName()
@@ -616,7 +628,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 		local ok, err = pcall(function()
 			(obj :: any):SetEmotes(decoded)
 		end)
-		if ok then
+		if ok and patchLogBudget.allow() then
 			local objFullName = "?"
 			pcall(function()
 				objFullName = obj:GetFullName()
@@ -635,7 +647,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 		local ok, err = pcall(function()
 			(obj :: any):SetAccessories(decoded)
 		end)
-		if ok then
+		if ok and patchLogBudget.allow() then
 			local objFullName = "?"
 			pcall(function()
 				objFullName = obj:GetFullName()
@@ -669,7 +681,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 				CollectionService:AddTag(obj, newTag)
 			end
 		end)
-		if ok then
+		if ok and patchLogBudget.allow() then
 			local objFullName = "?"
 			pcall(function()
 				objFullName = obj:GetFullName()
@@ -687,7 +699,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 		local ok, err = pcall(function()
 			obj:SetAttribute(patch.property, patch.value)
 		end)
-		if ok then
+		if ok and patchLogBudget.allow() then
 			local objFullName = "?"
 			pcall(function()
 				objFullName = obj:GetFullName()
@@ -745,7 +757,7 @@ local function applyPatch(patch: Patch): (boolean, string?)
 				(obj :: any).Source = source
 			end)
 		end
-		if ok then
+		if ok and patchLogBudget.allow() then
 			local objFullName = "?"
 			pcall(function()
 				objFullName = obj:GetFullName()
@@ -822,6 +834,9 @@ local function applyPatch(patch: Patch): (boolean, string?)
 			else
 				patchMeshStats.texturesLost += 1
 			end
+		end
+		if not patchLogBudget.allow() then
+			return true, nil
 		end
 
 		local objFullName = "?"
@@ -900,12 +915,59 @@ local function applyPatches(patches: any)
 		clearMeshTemplateCache()
 	end
 
+	local totalPatches = #patches
+	local startedAt = os.clock()
+	patchLogBudget.remaining = if totalPatches > 100 then 25 else math.huge
+	patchLogBudget.suppressed = 0
+	local failureLogsLeft = 100
+	local failureLogsSuppressed = 0
+
+	-- The batch size slider trades Studio smoothness for speed: it caps the
+	-- patches and the time spent per frame before yielding one frame.
 	local currentBatchSize = math.clamp(manualBatchSize, 10, 500)
-	local yieldInterval = math.clamp(math.floor(currentBatchSize / 5), 2, 50)
-	local yieldDelay = currentBatchSize >= 150 and 0.01 or 0.02
+	local frameBudget = if currentBatchSize <= 25
+		then 0.008
+		elseif currentBatchSize <= 80 then 0.012
+		elseif currentBatchSize <= 180 then 0.02
+		else 0.03
+	local patchesSinceYield = 0
 
 	local frameStart = os.clock()
 	local lastProgressPost = 0
+	local progressInFlight = false
+
+	-- Progress is sent in the background so the patch loop never waits on HTTP;
+	-- `ordered` waits for an in-flight post and sends synchronously.
+	local function postPatchProgress(heartbeat: boolean, ordered: boolean)
+		local payload = {
+			operationId = operationId,
+			current = succeeded + failed,
+			total = totalPatches,
+			heartbeat = if heartbeat then true else nil,
+		}
+		if ordered then
+			while progressInFlight do
+				task.wait()
+			end
+			pcall(postJson, "/patch-progress", payload)
+			return
+		end
+		if progressInFlight then
+			return
+		end
+		progressInFlight = true
+		task.spawn(function()
+			pcall(postJson, "/patch-progress", payload)
+			progressInFlight = false
+		end)
+	end
+
+	local function showApplyProgress()
+		if type(setPluginProgress) == "function" then
+			setPluginProgress("apply", succeeded + failed, totalPatches, nil)
+		end
+	end
+	showApplyProgress()
 
 	local function isRateLimitError(err: any): boolean
 		local errStr = string.lower(tostring(err))
@@ -966,6 +1028,11 @@ local function applyPatches(patches: any)
 		local failedId = patch.token or patch.id or patchName
 		table.insert(failedPatchesList, failedId)
 
+		if failureLogsLeft <= 0 then
+			failureLogsSuppressed += 1
+			return
+		end
+		failureLogsLeft -= 1
 		logToPlugin(
 			"[Warning] "
 				.. "[TrapSpoofer] Patch failed for "
@@ -992,14 +1059,8 @@ local function applyPatches(patches: any)
 			end
 			if os.clock() - lastBeat >= 2 then
 				lastBeat = os.clock()
-				pcall(function()
-					postJson("/patch-progress", {
-						operationId = operationId,
-						current = succeeded + failed,
-						total = #patches,
-						heartbeat = true,
-					})
-				end)
+				postPatchProgress(true, false)
+				showApplyProgress()
 			end
 			task.wait(0.05)
 		end
@@ -1039,24 +1100,28 @@ local function applyPatches(patches: any)
 			end
 
 			local now = os.clock()
-			if (now - lastProgressPost) >= 0.5 or index == #patches then
+			if index == totalPatches then
+				postPatchProgress(false, true)
+			elseif (now - lastProgressPost) >= 0.5 then
 				lastProgressPost = now
-				pcall(function()
-					postJson("/patch-progress", {
-						operationId = operationId,
-						current = succeeded + failed,
-						total = #patches,
-					})
-				end)
+				postPatchProgress(false, false)
 			end
 
-			if (index % yieldInterval == 0 or (now - frameStart) > 0.02) and index < #patches then
+			patchesSinceYield += 1
+			if
+				(patchesSinceYield >= currentBatchSize or (now - frameStart) >= frameBudget)
+				and index < totalPatches
+			then
 				setPluginGuiStatus(
-					string.format("Applying replacements (%d/%d)...", index, #patches),
+					string.format("Applying replacements (%d/%d)...", index, totalPatches),
 					true
 				)
+				showApplyProgress()
+				task.wait()
+				-- The budget starts after the yield, so the wait itself never counts
+				-- against the next frame's work.
 				frameStart = os.clock()
-				task.wait(yieldDelay)
+				patchesSinceYield = 0
 			end
 		end
 	end)
@@ -1071,29 +1136,58 @@ local function applyPatches(patches: any)
 		if not waitForMeshSlot(0) and not isCancelled() then
 			logToPlugin("[Warning] [TrapSpoofer] MeshPart replacements exceeded the wait limit")
 		end
-		pcall(function()
-			postJson("/patch-progress", {
-				operationId = operationId,
-				current = succeeded + failed,
-				total = #patches,
-			})
-		end)
+		postPatchProgress(false, true)
 	end
 
 	if not batchOk then
-		failed = #patches - succeeded
+		failed = totalPatches - succeeded
 		logToPlugin("[Warning] " .. "[TrapSpoofer] Patch batch failed: " .. tostring(batchErr))
 	end
 
 	finishPatch()
 
+	while progressInFlight do
+		task.wait()
+	end
+
+	if patchLogBudget.suppressed > 0 then
+		logToPlugin(
+			string.format(
+				"[TrapSpoofer] %d more replacement(s) applied; per-item lines are skipped for large batches to keep Studio fast",
+				patchLogBudget.suppressed
+			)
+		)
+	end
+	if failureLogsSuppressed > 0 then
+		logToPlugin(
+			string.format(
+				"[Warning] [TrapSpoofer] %d more replacement(s) failed; the app lists every failure in its results",
+				failureLogsSuppressed
+			)
+		)
+	end
+	patchLogBudget.remaining = math.huge
+	patchLogBudget.suppressed = 0
+
+	local elapsed = os.clock() - startedAt
 	logToPlugin(
 		string.format(
-			"[TrapSpoofer] Targeted replacement complete: %d patches applied, %d failed",
+			"[TrapSpoofer] Targeted replacement complete: %d patches applied, %d failed (%.1fs)",
 			succeeded,
-			failed
+			failed,
+			elapsed
 		)
 	)
+	if type(finishPluginProgress) == "function" then
+		local summary =
+			string.format("Last apply: %d applied, %d failed in %.1fs", succeeded, failed, elapsed)
+		if cancelled then
+			summary ..= " (cancelled by the app)"
+		elseif failed > 0 then
+			summary ..= " - scan again if objects changed since the last scan"
+		end
+		finishPluginProgress(summary, failed > 0 and succeeded == 0)
+	end
 
 	pcall(function()
 		postJson("/patch-results", {

@@ -10,13 +10,27 @@ function currentTimestamp(): string {
   return `[${hh}:${mm}:${ss}]`;
 }
 
-export function appendSpoofingLog(prev: string[], chunk: string): string[] {
+/** Trims a chunk and prefixes the current time; `null` for blank chunks. */
+export function stampLogLine(chunk: string): string | null {
   const stripped = chunk.trim();
-  if (!stripped) return prev;
-  const stamped = TIMESTAMP_RE.test(stripped) ? stripped : `${currentTimestamp()} ${stripped}`;
-  const newLogs = [...prev, stamped];
-  if (newLogs.length > MAX_LOG_LINES) {
-    return newLogs.slice(newLogs.length - MAX_LOG_LINES);
+  if (!stripped) return null;
+  return TIMESTAMP_RE.test(stripped) ? stripped : `${currentTimestamp()} ${stripped}`;
+}
+
+/** Appends several chunks with a single copy of the log, keeping the newest lines. */
+export function appendSpoofingLogs(prev: string[], chunks: readonly string[]): string[] {
+  const stamped: string[] = [];
+  for (const chunk of chunks) {
+    const line = stampLogLine(chunk);
+    if (line !== null) stamped.push(line);
   }
-  return newLogs;
+  if (stamped.length === 0) return prev;
+  const keep = Math.max(0, MAX_LOG_LINES - stamped.length);
+  const head = prev.length > keep ? prev.slice(prev.length - keep) : prev;
+  const next = head.concat(stamped);
+  return next.length > MAX_LOG_LINES ? next.slice(next.length - MAX_LOG_LINES) : next;
+}
+
+export function appendSpoofingLog(prev: string[], chunk: string): string[] {
+  return appendSpoofingLogs(prev, [chunk]);
 }

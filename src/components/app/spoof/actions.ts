@@ -10,6 +10,7 @@ import { useSpooferStore } from '../../../stores/spooferStore';
 import { errorText } from '../../../utils/errorText';
 import { goTo } from '../nav';
 import { useFlowStore } from './flowStore';
+import { useRecentFiles } from './recentFiles';
 
 const t = (key: string) => useLanguage.getState().t(key);
 const tf = (key: string, vars: Record<string, string | number>) =>
@@ -53,6 +54,15 @@ export async function startFileScan(path?: string) {
   try {
     const result = path ? await spoofer.scanFile(path) : await spoofer.pickAndScanFile();
     if (!result) return; // dialog cancelled
+    const openedPath = spoofer.displayPath(result.info.filePath || path || '');
+    if (openedPath) {
+      useRecentFiles.getState().remember({
+        path: openedPath,
+        name: result.info.fileName || openedPath.split(/[\\/]/).pop() || openedPath,
+        openedAt: Date.now(),
+        assets: result.assets.length,
+      });
+    }
     if (result.assets.length === 0) {
       toast('info', t('flow.source.fileEmpty'));
       return;
@@ -93,7 +103,12 @@ export function resetFlow() {
   useSessionStore.getState().clear();
   useSpooferStore.getState().clearAssetStatuses();
   useSpooferStore.getState().setLastAssetResults([]);
-  useSpooferStore.setState({ jobTarget: null, lastJobTarget: null, lastJobSource: null });
+  useSpooferStore.setState({
+    jobTarget: null,
+    lastJobTarget: null,
+    lastJobSource: null,
+    lastJobStats: null,
+  });
   const flow = useFlowStore.getState();
   flow.setStep(0);
   flow.setTreeView(false);

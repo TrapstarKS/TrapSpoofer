@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+const INVALID_RESPONSE: &str = "TrapSpoofer returned an invalid response.";
+
 async fn find_port(client: &reqwest::Client) -> Option<u16> {
     for port in MCP_PORT_START..=MCP_PORT_END {
         let url = format!("http://127.0.0.1:{port}/mcp-health");
@@ -98,7 +100,28 @@ pub fn run() {
                             .and_then(|value| value.to_str().ok())
                             .is_some_and(|value| value.starts_with("text/event-stream"));
                         if !sse {
-                            write(&stdout, resp.json::<Value>().await.ok()).await;
+                            match resp.bytes().await {
+                                Ok(body) if is_single_json_line(&body) => {
+                                    write_line(&stdout, &body).await;
+                                }
+                                Ok(body) => {
+                                    let reply = match serde_json::from_slice::<Value>(&body) {
+                                        Ok(value) => Some(value),
+                                        Err(_) => error_reply(&message, INVALID_RESPONSE),
+                                    };
+                                    write(&stdout, reply).await;
+                                }
+                                Err(err) => {
+                                    write(
+                                        &stdout,
+                                        error_reply(
+                                            &message,
+                                            &format!("Lost connection to TrapSpoofer: {err}"),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                             return;
                         }
                         let mut buffer = String::new();
@@ -143,9 +166,34 @@ pub fn run() {
 
 async fn write(stdout: &Mutex<tokio::io::Stdout>, reply: Option<Value>) {
     let Some(reply) = reply else { return };
-    let mut out = serde_json::to_string(&reply).unwrap_or_default();
-    out.push('\n');
+    let out = serde_json::to_string(&reply).unwrap_or_default();
+    write_line(stdout, out.as_bytes()).await;
+}
+
+/// A compact JSON body from the app is forwarded as-is: no parse and
+/// re-serialization of large tool results on the way to the client.
+fn is_single_json_line(body: &[u8]) -> bool {
+    !body.is_empty()
+        && !body.contains(&b'\n')
+        && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
+}
+
+async fn write_line(stdout: &Mutex<tokio::io::Stdout>, line: &[u8]) {
     let mut stdout = stdout.lock().await;
-    let _ = stdout.write_all(out.as_bytes()).await;
+    let _ = stdout.write_all(line).await;
+    let _ = stdout.write_all(b"\n").await;
     let _ = stdout.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_only_complete_single_line_json() {
+        assert!(is_single_json_line(br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#));
+        assert!(!is_single_json_line(b"{\n\"id\":1}"));
+        assert!(!is_single_json_line(br#"{"id":1"#));
+        assert!(!is_single_json_line(b""));
+    }
 }

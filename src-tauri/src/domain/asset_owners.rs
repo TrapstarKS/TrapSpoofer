@@ -6,14 +6,23 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 const OWNER_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 const MAX_OWNER_ENTRIES: i64 = 50_000;
+/// Expired and over-limit rows are removed once per this many written owners.
+/// The size cap sorts the whole table, which used to run on every single write.
+const PRUNE_INTERVAL_WRITES: u32 = 256;
 
 pub struct OwnerCache {
     connection: Connection,
+    writes_until_prune: u32,
 }
 
 impl OwnerCache {
     fn new(connection: Connection) -> rusqlite::Result<Self> {
         connection.busy_timeout(std::time::Duration::from_secs(2))?;
+        // This is a rebuildable cache: write-ahead logging with normal sync
+        // keeps a job's owner writes from waiting on a disk flush each time.
+        let _ = connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0));
+        let _ = connection.pragma_update(None, "synchronous", 1);
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS asset_owners (
                 asset_id TEXT PRIMARY KEY,
@@ -25,7 +34,7 @@ impl OwnerCache {
             );
             CREATE INDEX IF NOT EXISTS asset_owners_checked_at ON asset_owners(checked_at);",
         )?;
-        Ok(Self { connection })
+        Ok(Self { connection, writes_until_prune: 0 })
     }
 
     fn get(&self, asset_id: &str, now: i64) -> rusqlite::Result<Option<ResolverAsset>> {
@@ -48,30 +57,62 @@ impl OwnerCache {
     }
 
     fn put(&mut self, asset: &ResolverAsset, now: i64) -> rusqlite::Result<()> {
-        let Some((creator_type, creator_id)) = valid_creator(asset) else {
+        self.put_many(std::slice::from_ref(asset), now)
+    }
+
+    /// Writes every valid owner in one transaction.
+    fn put_many(&mut self, assets: &[ResolverAsset], now: i64) -> rusqlite::Result<()> {
+        let valid: Vec<(&ResolverAsset, &'static str, &str)> = assets
+            .iter()
+            .filter_map(|asset| {
+                valid_creator(asset)
+                    .map(|(creator_type, creator_id)| (asset, creator_type, creator_id))
+            })
+            .collect();
+        if valid.is_empty() {
             return Ok(());
-        };
+        }
+        let written = u32::try_from(valid.len()).unwrap_or(u32::MAX);
+        let prune = self.writes_until_prune <= written;
         let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO asset_owners (asset_id, creator_id, creator_type, creator_name, asset_name, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(asset_id) DO UPDATE SET
-                creator_id = excluded.creator_id,
-                creator_type = excluded.creator_type,
-                creator_name = COALESCE(excluded.creator_name, asset_owners.creator_name),
-                asset_name = COALESCE(excluded.asset_name, asset_owners.asset_name),
-                checked_at = excluded.checked_at",
-            params![asset.asset_id, creator_id, creator_type, asset.creator, asset.name, now],
-        )?;
-        transaction
-            .execute("DELETE FROM asset_owners WHERE checked_at <= ?1", [now - OWNER_TTL_SECS])?;
-        transaction.execute(
-            "DELETE FROM asset_owners WHERE asset_id IN (
-                SELECT asset_id FROM asset_owners ORDER BY checked_at DESC, asset_id DESC LIMIT -1 OFFSET ?1
-            )",
-            [MAX_OWNER_ENTRIES],
-        )?;
-        transaction.commit()
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO asset_owners (asset_id, creator_id, creator_type, creator_name, asset_name, checked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(asset_id) DO UPDATE SET
+                    creator_id = excluded.creator_id,
+                    creator_type = excluded.creator_type,
+                    creator_name = COALESCE(excluded.creator_name, asset_owners.creator_name),
+                    asset_name = COALESCE(excluded.asset_name, asset_owners.asset_name),
+                    checked_at = excluded.checked_at",
+            )?;
+            for (asset, creator_type, creator_id) in valid {
+                statement.execute(params![
+                    asset.asset_id,
+                    creator_id,
+                    creator_type,
+                    asset.creator,
+                    asset.name,
+                    now
+                ])?;
+            }
+        }
+        if prune {
+            transaction.execute(
+                "DELETE FROM asset_owners WHERE checked_at <= ?1",
+                [now - OWNER_TTL_SECS],
+            )?;
+            transaction.execute(
+                "DELETE FROM asset_owners WHERE asset_id IN (
+                    SELECT asset_id FROM asset_owners ORDER BY checked_at DESC, asset_id DESC LIMIT -1 OFFSET ?1
+                )",
+                [MAX_OWNER_ENTRIES],
+            )?;
+        }
+        transaction.commit()?;
+        self.writes_until_prune =
+            if prune { PRUNE_INTERVAL_WRITES } else { self.writes_until_prune - written };
+        Ok(())
     }
 
     fn clear(&self) -> rusqlite::Result<()> {
@@ -137,6 +178,19 @@ pub fn put(asset: &ResolverAsset) {
     }
 }
 
+pub fn put_many(assets: &[ResolverAsset]) {
+    if assets.is_empty() {
+        return;
+    }
+    if let Some(cache) = CACHE.get() {
+        if let Ok(mut cache) = cache.lock() {
+            if let Err(error) = cache.put_many(assets, chrono::Utc::now().timestamp()) {
+                log::warn!("Could not cache asset owners: {error}");
+            }
+        }
+    }
+}
+
 pub fn remember(asset_id: &str, creator_type: &str, creator_id: &str, name: Option<String>) {
     put(&ResolverAsset {
         asset_id: asset_id.to_string(),
@@ -145,6 +199,25 @@ pub fn remember(asset_id: &str, creator_type: &str, creator_id: &str, name: Opti
         creator: Some(creator_id.to_string()),
         name,
     });
+}
+
+/// Batched [`remember`] for `(asset_id, creator_type, creator_id)` entries,
+/// written in a single transaction.
+pub fn remember_many<I>(entries: I)
+where
+    I: IntoIterator<Item = (String, String, String)>,
+{
+    let assets: Vec<ResolverAsset> = entries
+        .into_iter()
+        .map(|(asset_id, creator_type, creator_id)| ResolverAsset {
+            asset_id,
+            creator: Some(creator_id.clone()),
+            creator_id: Some(creator_id),
+            creator_type: Some(creator_type),
+            name: None,
+        })
+        .collect();
+    put_many(&assets);
 }
 
 pub fn clear() -> crate::error::Result<()> {
@@ -187,6 +260,41 @@ mod tests {
         assert!(cache.get("777", 101).expect("read").is_none());
         cache.clear().expect("clear");
         assert!(cache.get("123456", 101).expect("read").is_none());
+    }
+
+    fn row_count(cache: &OwnerCache) -> i64 {
+        cache
+            .connection
+            .query_row("SELECT COUNT(*) FROM asset_owners", [], |row| row.get(0))
+            .expect("count owners")
+    }
+
+    #[test]
+    fn batched_writes_skip_unknown_owners_and_prune_periodically() {
+        let mut cache =
+            OwnerCache::new(Connection::open_in_memory().expect("database")).expect("cache");
+        cache.put(&owner(), 100).expect("first write");
+        let later = 100 + OWNER_TTL_SECS + 1;
+        let mut batch: Vec<ResolverAsset> = (1..=3)
+            .map(|index| ResolverAsset { asset_id: (1000 + index).to_string(), ..owner() })
+            .collect();
+        batch.push(ResolverAsset {
+            asset_id: "2000".into(),
+            creator_type: Some("Place".into()),
+            ..owner()
+        });
+        cache.put_many(&batch, later).expect("batch write");
+        assert_eq!(row_count(&cache), 4, "the expired row waits for the next prune");
+        assert!(cache.get("123456", later).expect("read").is_none());
+        assert!(cache.get("1001", later).expect("read").is_some());
+        assert!(cache.get("2000", later).expect("read").is_none());
+
+        let filler: Vec<ResolverAsset> = (0..PRUNE_INTERVAL_WRITES)
+            .map(|index| ResolverAsset { asset_id: (5000 + index).to_string(), ..owner() })
+            .collect();
+        cache.put_many(&filler, later).expect("filler write");
+        assert_eq!(row_count(&cache), 3 + i64::from(PRUNE_INTERVAL_WRITES));
+        assert!(cache.get("1003", later).expect("read").is_some());
     }
 
     #[test]

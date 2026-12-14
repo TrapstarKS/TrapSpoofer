@@ -54,6 +54,26 @@ fn update_poll_identity(guard: &mut super::messages::AssetServerStateData, query
     }
 }
 
+/// Moves each record out of the request body instead of cloning it (a chunk
+/// carries up to 500 KB, and script sources up to 8 MB each). Records that do
+/// not parse are skipped one by one.
+fn take_scan_records(payload: &mut Value) -> Option<Vec<StudioRecord>> {
+    let records = payload.get_mut("records").and_then(Value::as_array_mut)?;
+    let mut parsed_records = Vec::with_capacity(records.len());
+    for record in records.iter_mut() {
+        if let Ok(parsed) = serde_json::from_value::<StudioRecord>(record.take()) {
+            if parsed.property != "Source" || parsed.value.len() <= super::MAX_SCRIPT_SOURCE_BYTES {
+                parsed_records.push(parsed);
+            }
+        }
+    }
+    Some(parsed_records)
+}
+
+/// Long-poll pacing shared by the plugin poll endpoints.
+const POLL_TIMEOUT: Duration = Duration::from_secs(8);
+const POLL_HEARTBEAT: Duration = Duration::from_secs(5);
+
 pub async fn handle_studio_health(StudioSession(state): StudioSession) -> Json<Value> {
     let guard = state.data.read().await;
 
@@ -146,20 +166,12 @@ pub async fn handle_scan_progress(
 
 pub async fn handle_scan_records(
     StudioSession(state): StudioSession,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> Json<Value> {
-    let Some(records_value) = payload.get("records").and_then(Value::as_array) else {
+    let Some(mut parsed_records) = take_scan_records(&mut payload) else {
         return Json(serde_json::json!({"success": true}));
     };
-
-    let mut parsed_records = Vec::with_capacity(records_value.len());
-    for record in records_value {
-        if let Ok(parsed) = serde_json::from_value::<StudioRecord>(record.clone()) {
-            if parsed.property != "Source" || parsed.value.len() <= super::MAX_SCRIPT_SOURCE_BYTES {
-                parsed_records.push(parsed);
-            }
-        }
-    }
+    drop(payload);
 
     let mut guard = state.data.write().await;
     if guard.active_scan_id != state.scan_id || guard.completing_scan {
@@ -378,13 +390,14 @@ pub async fn handle_poll(
     StudioSession(state): StudioSession,
     Query(query): Query<PollQuery>,
 ) -> Json<Value> {
-    let timeout = tokio::time::Duration::from_secs(8);
-
-    let heartbeat_interval = tokio::time::Duration::from_secs(5);
     let start = Instant::now();
     let notify = std::sync::Arc::clone(&state.data.read().await.notify);
 
     loop {
+        // Registered before the state check so a command queued between the
+        // check and the wait still wakes this poll immediately.
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
         {
             let mut guard = state.data.write().await;
             guard.last_plugin_poll_time = Some(Instant::now());
@@ -421,24 +434,40 @@ pub async fn handle_poll(
                 }));
             }
         }
-        if start.elapsed() > timeout {
+        if start.elapsed() > POLL_TIMEOUT {
             let batch_size = state.data.read().await.batch_size;
             return Json(serde_json::json!({ "requestAssets": false, "batchSize": batch_size }));
         }
 
-        let remaining = timeout.saturating_sub(start.elapsed());
-        let wait = remaining.min(heartbeat_interval);
-        let _ = tokio::time::timeout(wait, notify.notified()).await;
+        let remaining = POLL_TIMEOUT.saturating_sub(start.elapsed());
+        let _ = tokio::time::timeout(remaining.min(POLL_HEARTBEAT), notified).await;
     }
 }
 
-pub async fn handle_poll_replacements(StudioSession(state): StudioSession) -> Json<Value> {
-    let timeout = tokio::time::Duration::from_secs(8);
-    let heartbeat_interval = tokio::time::Duration::from_secs(5);
+#[derive(Deserialize, Default)]
+pub struct ReplacementPollQuery {
+    /// `hold=1` (sent by current plugins): keep the poll open while mappings wait
+    /// for their scan instead of echoing them back on every poll.
+    pub hold: Option<String>,
+}
+
+impl ReplacementPollQuery {
+    fn holds_for_patches(&self) -> bool {
+        matches!(self.hold.as_deref(), Some("1" | "true"))
+    }
+}
+
+pub async fn handle_poll_replacements(
+    StudioSession(state): StudioSession,
+    Query(query): Query<ReplacementPollQuery>,
+) -> Json<Value> {
+    let hold_for_patches = query.holds_for_patches();
     let start = Instant::now();
     let notify = std::sync::Arc::clone(&state.data.read().await.notify);
 
     loop {
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
         {
             let mut guard = state.data.write().await;
             guard.last_plugin_poll_time = Some(Instant::now());
@@ -458,7 +487,7 @@ pub async fn handle_poll_replacements(StudioSession(state): StudioSession) -> Js
                     "batchSize": batch_size,
                     "cancelOperationId": cancel
                 }));
-            } else if has_mappings {
+            } else if has_mappings && !hold_for_patches {
                 let mappings = guard.stored_mappings.clone();
                 return Json(serde_json::json!({
                     "mappings": mappings,
@@ -466,7 +495,7 @@ pub async fn handle_poll_replacements(StudioSession(state): StudioSession) -> Js
                     "batchSize": batch_size,
                     "cancelOperationId": cancel
                 }));
-            } else if cancel.is_some() || start.elapsed() > timeout {
+            } else if cancel.is_some() || start.elapsed() > POLL_TIMEOUT {
                 return Json(serde_json::json!({
                     "mappings": [],
                     "patches": [],
@@ -475,9 +504,8 @@ pub async fn handle_poll_replacements(StudioSession(state): StudioSession) -> Js
                 }));
             }
         }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        let wait = remaining.min(heartbeat_interval);
-        let _ = tokio::time::timeout(wait, notify.notified()).await;
+        let remaining = POLL_TIMEOUT.saturating_sub(start.elapsed());
+        let _ = tokio::time::timeout(remaining.min(POLL_HEARTBEAT), notified).await;
     }
 }
 
@@ -677,13 +705,12 @@ pub async fn set_scan_options(
 }
 
 async fn legacy_poll(StudioSession(state): StudioSession, kind: &'static str) -> Json<Value> {
-    let timeout = tokio::time::Duration::from_secs(8);
-
-    let heartbeat_interval = tokio::time::Duration::from_secs(5);
     let start = Instant::now();
     let notify = std::sync::Arc::clone(&state.data.read().await.notify);
 
     loop {
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
         {
             let mut guard = state.data.write().await;
             guard.last_plugin_poll_time = Some(Instant::now());
@@ -699,15 +726,14 @@ async fn legacy_poll(StudioSession(state): StudioSession, kind: &'static str) ->
                 );
             }
         }
-        if start.elapsed() > timeout {
+        if start.elapsed() > POLL_TIMEOUT {
             let skip_owned = state.data.read().await.skip_owned_check;
             return Json(
                 serde_json::json!({ "requestAssets": false, "skipOwnedCheck": skip_owned }),
             );
         }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        let wait = remaining.min(heartbeat_interval);
-        let _ = tokio::time::timeout(wait, notify.notified()).await;
+        let remaining = POLL_TIMEOUT.saturating_sub(start.elapsed());
+        let _ = tokio::time::timeout(remaining.min(POLL_HEARTBEAT), notified).await;
     }
 }
 
@@ -808,6 +834,40 @@ mod tests {
         assert_eq!(state.studio_creator_id.as_deref(), Some("987"));
         assert_eq!(state.studio_creator_type.as_deref(), Some("User"));
         assert!(state.studio_creator_resolved_at.is_none());
+    }
+
+    #[test]
+    fn scan_records_are_moved_out_of_the_body_and_bad_records_are_skipped() {
+        let mut payload = json!({"records": [
+            {"token": "1:abc:1", "className": "Sound", "name": "S", "fullName": "Workspace.S",
+             "property": "SoundId", "value": "rbxassetid://123"},
+            {"token": "broken"},
+            {"token": "1:abc:2", "className": "Script", "name": "Big", "fullName": "Workspace.Big",
+             "property": "Source", "value": "x".repeat(super::super::MAX_SCRIPT_SOURCE_BYTES + 1)},
+        ]});
+        let records = take_scan_records(&mut payload).expect("records array");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].value, "rbxassetid://123");
+        assert_eq!(records[0].full_name, "Workspace.S");
+        assert!(payload["records"][0].is_null());
+        assert!(take_scan_records(&mut json!({"success": true})).is_none());
+    }
+
+    #[test]
+    fn only_plugins_that_ask_hold_replacement_polls_for_patches() {
+        assert!(ReplacementPollQuery { hold: Some("1".into()) }.holds_for_patches());
+        assert!(ReplacementPollQuery { hold: Some("true".into()) }.holds_for_patches());
+        assert!(!ReplacementPollQuery { hold: Some("0".into()) }.holds_for_patches());
+        assert!(!ReplacementPollQuery::default().holds_for_patches());
+    }
+
+    #[tokio::test]
+    async fn an_enabled_poll_wait_sees_a_command_queued_before_it_awaits() {
+        let notify = tokio::sync::Notify::new();
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+        notify.notify_waiters();
+        assert!(tokio::time::timeout(Duration::from_millis(200), notified).await.is_ok());
     }
 
     #[test]

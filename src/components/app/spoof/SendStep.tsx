@@ -28,10 +28,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Switch } from '../../ui/switch';
 import { useActiveTarget } from '../hooks';
 import { goTo } from '../nav';
-import { Badge, Panel, PanelHeader, TYPE_META } from '../ui';
+import { Badge, Kbd, Panel, PanelHeader, TYPE_META } from '../ui';
 import { useFlowStore } from './flowStore';
 import { QuotaDialog, RunFailureAlert, useRunLauncher } from './runLauncher';
 import RunningPanel from './RunningPanel';
+import { ariaShortcut, shortcutLabel, useWizardShortcuts } from './shortcuts';
 
 function TargetCard() {
   const { t } = useLanguage();
@@ -212,6 +213,8 @@ function SendForm() {
     ? (target.groupName ?? target.accountName)
     : t('flow.send.noTarget');
   const locale = lang === 'pt' ? 'pt-BR' : lang;
+  const canStart = chosen.length > 0 && !runner.launching;
+  useWizardShortcuts({ primary: () => void runner.launch() }, canStart);
 
   return (
     <div className="flex flex-col gap-4">
@@ -296,15 +299,21 @@ function SendForm() {
         <Button
           size="lg"
           className="h-11 px-6 text-[14px]"
-          disabled={chosen.length === 0 || runner.launching}
+          disabled={!canStart}
+          aria-keyshortcuts={ariaShortcut('primary')}
           onClick={() => void runner.launch()}
         >
-          {runner.launching ? <Loader2 className="animate-spin" /> : <Rocket />}
+          {runner.launching ? (
+            <Loader2 className="animate-spin motion-reduce:animate-none" />
+          ) : (
+            <Rocket />
+          )}
           {runner.launching
             ? t('flow.send.checking')
             : downloadOnly
               ? t('flow.send.startDownload')
               : t('flow.send.start')}
+          {!runner.launching && <Kbd className="ml-1">{shortcutLabel('primary')}</Kbd>}
         </Button>
       </div>
 

@@ -8,16 +8,18 @@ import {
   Pause,
   Pin,
   PinOff,
+  Search,
   Terminal,
   UserRound,
   UsersRound,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import { useConfig } from '../../contexts/ConfigContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useStudioConnectionState } from '../../contexts/StudioConnectionContext';
+import { isMacPlatform, shortcutKeys } from '../../lib/shortcuts';
 import { cn } from '../../lib/utils';
 import { useSpooferStore } from '../../stores/spooferStore';
 import { useUpdaterStore } from '../../stores/updaterStore';
@@ -25,8 +27,10 @@ import { useActiveTarget } from '../app/hooks';
 import { goTo, normalizeTab, setConsoleOpen } from '../app/nav';
 import { PluginActions } from '../app/StudioHelp';
 import { ProgressBar, StatusDot } from '../app/ui';
+import { KeyCombo } from '../ui/kbd';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
+import { useCommandUi } from './commandStore';
 
 const pill =
   'flex h-8 min-w-0 max-w-[200px] cursor-pointer items-center gap-2 rounded-lg border border-border-subtle bg-bg-base/40 px-2.5 text-[12px] text-text-secondary outline-none transition-colors hover:border-border-strong hover:bg-bg-elevated/70 hover:text-text-primary focus-visible:ring-2 focus-visible:ring-ring/40';
@@ -207,6 +211,25 @@ function JobPill() {
   );
 }
 
+function PalettePill() {
+  const { t } = useLanguage();
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const keys = shortcutKeys({ code: 'KeyK', mod: true }, isMac);
+  return (
+    <button
+      type="button"
+      onClick={() => useCommandUi.getState().setPaletteOpen(true)}
+      aria-label={t('shell.palette.open')}
+      aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'}
+      className={cn(pill, 'hidden text-text-muted md:flex')}
+    >
+      <Search size={13} className="shrink-0 opacity-70" />
+      <span className="truncate">{t('shell.palette.short')}</span>
+      <KeyCombo keys={keys} className="ml-1" />
+    </button>
+  );
+}
+
 function WindowButton({
   label,
   onClick,
@@ -297,6 +320,7 @@ export default function Titlebar() {
             {t('prefs.updates.ready')}
           </button>
         )}
+        <PalettePill />
         <JobPill />
         <StudioPill />
         <ProfilePill />

@@ -524,7 +524,7 @@ fn parse_fbx(data: &[u8]) -> Result<(Geometry, String), String> {
         }
         for face in &mesh.faces {
             let count = ufbx::triangulate_face_vec(&mut indices, mesh, *face) as usize;
-            for triangle in indices[..count * 3].chunks_exact(3) {
+            for triangle in indices[..count * 3].as_chunks::<3>().0 {
                 geometry.faces.push([
                     start + triangle[0],
                     start + triangle[1],
@@ -777,10 +777,7 @@ fn parse_gltf(data: &[u8]) -> Result<Geometry, String> {
                         if indices.len() % 3 != 0 {
                             return Err("glTF triangle indices are incomplete".into());
                         }
-                        indices
-                            .chunks_exact(3)
-                            .map(|triangle| [triangle[0], triangle[1], triangle[2]])
-                            .collect()
+                        indices.as_chunks::<3>().0.to_vec()
                     }
                     gltf::mesh::Mode::TriangleStrip => indices
                         .windows(3)

@@ -16,6 +16,7 @@ export type AssetStage =
   | 'done'
   | 'error'
   | 'skipped';
+import { createJobEventQueue, reduceJobEvents } from '../utils/jobProgress';
 import { notifyError } from '../utils/notifyError';
 import type { ParsedAssetRef, RbxInstance } from '../utils/robloxPlaceParser/types';
 import { appendSpoofingLog } from '../utils/spoofingLogs';
@@ -166,6 +167,9 @@ interface SpooferState {
   lastAssetResults: SpooferAssetResult[];
   setLastAssetResults: (results: SpooferAssetResult[]) => void;
 
+  /** Duration and size of the last finished run (not of earlier retries). */
+  lastJobStats: { durationMs: number; assets: number } | null;
+
   showAdvanced: boolean;
   setShowAdvanced: (val: boolean | ((prev: boolean) => boolean)) => void;
 
@@ -224,6 +228,8 @@ interface SpooferState {
   discoveryTimeoutSecs: number;
   setDiscoveryTimeoutSecs: (val: number) => void;
 }
+
+const MAX_STORE_LOGS = 500;
 
 const loadSavedReplacements = (): Record<string, string> => {
   try {
@@ -285,8 +291,8 @@ export const useSpooferStore = create<SpooferState>((set) => ({
   setSpoofingLogs: (val) =>
     set((state) => {
       const nextVal = typeof val === 'function' ? val(state.spoofingLogs) : val;
-      if (nextVal.length > 500) {
-        return { spoofingLogs: nextVal.slice(nextVal.length - 500) };
+      if (nextVal.length > MAX_STORE_LOGS) {
+        return { spoofingLogs: nextVal.slice(nextVal.length - MAX_STORE_LOGS) };
       }
       return { spoofingLogs: nextVal };
     }),
@@ -386,6 +392,8 @@ export const useSpooferStore = create<SpooferState>((set) => ({
 
   lastAssetResults: [],
   setLastAssetResults: (results) => set({ lastAssetResults: results }),
+
+  lastJobStats: null,
 
   showAdvanced: false,
   setShowAdvanced: (val) =>
@@ -496,6 +504,16 @@ export const useSpooferStore = create<SpooferState>((set) => ({
     }),
   clearGhostAssets: () => set({ ghostAssetIds: new Set() }),
 }));
+
+/**
+ * Backend job events (logs, progress, per-asset status and partial results)
+ * arrive in bursts; they are applied together at most every 100 ms.
+ * Call `flush()` before handling a control event or reading a snapshot.
+ */
+export const jobEventQueue = createJobEventQueue((events) => {
+  const patch = reduceJobEvents(useSpooferStore.getState(), events, MAX_STORE_LOGS);
+  if (Object.keys(patch).length > 0) useSpooferStore.setState(patch);
+});
 
 export const applyReplacements = async (
   replacements: Record<string, string>,

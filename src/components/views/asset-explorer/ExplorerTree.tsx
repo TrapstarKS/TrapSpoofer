@@ -7,57 +7,52 @@ import {
   Inbox,
   Loader2,
   Lock,
+  SearchX,
   SkipForward,
   Upload,
 } from 'lucide-react';
-import { memo, useMemo, useState } from 'react';
+import {
+  type KeyboardEvent,
+  memo,
+  type MouseEvent,
+  type ReactNode,
+  type SyntheticEvent,
+  useCallback,
+  useMemo,
+  useState,
+} from 'react';
 
-import type { AppConfig } from '../../../contexts/ConfigContext';
+import { useLanguage } from '../../../contexts/LanguageContext';
 import { cn } from '../../../lib/utils';
-import { useSpooferStore } from '../../../stores/spooferStore';
+import { type AssetStage, useSpooferStore } from '../../../stores/spooferStore';
 import type { ParsedAssetRef, RbxInstance } from '../../../utils/robloxPlaceParser/types';
-import { Button } from '../../ui/button';
+import { VirtualList } from '../../app/VirtualList';
 import { Checkbox } from '../../ui/checkbox';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip';
+import {
+  buildTreeIndex,
+  countSelection,
+  flattenTree,
+  getAssetId,
+  isFullySelected,
+  leafIsInspected,
+  normalizeQuery,
+  type TreeRow,
+} from './treeModel';
 
-let isDragSelecting = false;
-let dragTargetChecked = true;
+export { getAssetId, getAssetKey } from './treeModel';
+
+const ROW_HEIGHT = 28;
+const EMPTY_REPLACEMENTS: Record<string, string> = {};
+
+/** Click-and-drag across checkboxes paints the same checked state on every row it passes. */
+const drag = { active: false, checked: true };
 
 if (typeof window !== 'undefined') {
   window.addEventListener('mouseup', () => {
-    isDragSelecting = false;
+    drag.active = false;
   });
 }
-
-export const getAssetId = (
-  asset: ParsedAssetRef | { id?: string; assetId?: string; name?: string },
-) => {
-  if ('assetId' in asset && asset.assetId) return asset.assetId;
-  if ('id' in asset && asset.id) return asset.id;
-  return '';
-};
-
-export const getAssetKey = (
-  asset:
-    | ParsedAssetRef
-    | {
-        id?: string;
-        assetId?: string;
-        name?: string;
-        path?: string;
-        propertyName?: string;
-        type?: string;
-      },
-): string => {
-  const type = 'type' in asset && asset.type ? asset.type : 'asset';
-  const path = 'path' in asset && asset.path ? asset.path : '';
-  const prop = 'propertyName' in asset && asset.propertyName ? asset.propertyName : '';
-  const id = 'assetId' in asset && asset.assetId ? asset.assetId : ((asset as any).id ?? '');
-  if (path || prop) {
-    return `${type}:${path}:${prop}:${id}`;
-  }
-  return id;
-};
 
 export function getBrightPlaceIdColor(placeId: string): string {
   let hash = 0;
@@ -74,647 +69,486 @@ export function formatShortId(id: string): string {
   return `${id.slice(0, 8)}...${id.slice(-6)}`;
 }
 
-export const ExplorerTreeNode = memo(function ExplorerTreeNode({
-  node,
-  level,
-  config,
-  selectedAssetIds,
-  selectedAssetKeys,
-  toggleAsset,
-  toggleNode,
-  getAllAssetIds,
-  getAllAssetKeys,
-  setEnlargedImage,
-  setPreviewingAnimation,
-  activeAssetFilters,
-  searchQuery = '',
-  playingAudioId,
-  initialExpanded = false,
-  onInspectAsset,
-  activeInspectAssetId = null,
-}: {
-  node: RbxInstance;
-  level: number;
-  config: AppConfig;
-  selectedAssetIds: Set<string>;
-  selectedAssetKeys?: Set<string>;
-  toggleAsset: (assetOrKey: ParsedAssetRef | string, checked: boolean) => void;
-  toggleNode: (node: RbxInstance, checked: boolean) => void;
-  getAllAssetIds: (node: RbxInstance) => string[];
-  getAllAssetKeys?: (node: RbxInstance) => string[];
-  setEnlargedImage: (value: { id: string; name: string } | null) => void;
-  setPreviewingAnimation: (value: { id: string; name: string } | null) => void;
-  activeAssetFilters: string[];
-  searchQuery?: string;
-  playingAudioId: string | null;
-  initialExpanded?: boolean;
-  onInspectAsset?: (asset: ParsedAssetRef) => void;
-  activeInspectAssetId?: string | null;
-}) {
-  const activeInspectAsset = useSpooferStore((s) => s.activeInspectAsset);
-  const setActiveInspectAsset = useSpooferStore((s) => s.setActiveInspectAsset);
-  const setIsInspectorOpen = useSpooferStore((s) => s.setIsInspectorOpen);
-  const assetForcePlaceIds = useSpooferStore((s) => s.assetForcePlaceIds) ?? {};
-  const assetStatuses = useSpooferStore((s) => s.assetStatuses) ?? {};
-  const lastReplacements = useSpooferStore((s) => s.lastReplacements) ?? {};
+const STAGES: Partial<Record<AssetStage, { icon: ReactNode; color: string; labelKey: string }>> = {
+  resolving_location: {
+    icon: <Loader2 size={10} className="animate-spin" />,
+    color: 'text-blue-400',
+    labelKey: 'explorer.tree.stage.resolving',
+  },
+  discovering_usage: {
+    icon: <Loader2 size={10} className="animate-spin" />,
+    color: 'text-purple-400',
+    labelKey: 'explorer.tree.stage.discoveringUsage',
+  },
+  discovering_graph: {
+    icon: <Loader2 size={10} className="animate-spin" />,
+    color: 'text-indigo-400',
+    labelKey: 'explorer.tree.stage.discoveringGraph',
+  },
+  downloading: {
+    icon: <Download size={10} />,
+    color: 'text-cyan-400',
+    labelKey: 'explorer.tree.stage.downloading',
+  },
+  uploading: {
+    icon: <Upload size={10} />,
+    color: 'text-amber-400',
+    labelKey: 'explorer.tree.stage.uploading',
+  },
+  done: {
+    icon: <Check size={10} />,
+    color: 'text-green-400',
+    labelKey: 'explorer.tree.stage.done',
+  },
+  error: {
+    icon: <AlertCircle size={10} />,
+    color: 'text-red-400',
+    labelKey: 'explorer.tree.stage.error',
+  },
+  skipped: {
+    icon: <SkipForward size={10} />,
+    color: 'text-muted-foreground',
+    labelKey: 'explorer.tree.stage.skipped',
+  },
+};
 
-  const [userExpanded, setExpanded] = useState(initialExpanded);
+function typeIconSrc(type: ParsedAssetRef['type']): string {
+  if (type === 'animation' || type === 'raw_keyframe_sequence') return '/icons/Animation.png';
+  if (type === 'audio') return '/icons/Sound.png';
+  if (type === 'mesh') return '/icons/MeshPart.png';
+  if (type === 'image') return '/icons/Decal.png';
+  return '/icons/Object.png';
+}
 
-  const ASSET_RENDER_CHUNK = 300;
-  const [renderLimit, setRenderLimit] = useState(ASSET_RENDER_CHUNK);
+const TITLE_PROPS_CLASSES = new Set([
+  'Sky',
+  'SurfaceAppearance',
+  'MaterialVariant',
+  'HumanoidDescription',
+]);
+const HIDDEN_TITLE_PROPS = new Set([
+  'Unknown',
+  'Value',
+  'AnimationContent',
+  'AudioContent',
+  'MeshContent',
+]);
 
-  const matchesFilter = (type: string) => {
-    if (activeAssetFilters.length === 0) return true;
-    if (type === 'ghost') return true;
-    return activeAssetFilters.includes(type);
-  };
-  const normalizedSearch = (searchQuery ?? '').trim().toLowerCase();
-  const matchesSearch = (asset: ParsedAssetRef, targetNode: RbxInstance = node) => {
-    if (!normalizedSearch) return true;
-    const id = (asset?.assetId || '').toLowerCase();
-    const replacementId = (
-      asset?.assetId ? String(lastReplacements[asset.assetId] || '') : ''
-    ).toLowerCase();
-    const name = (
-      'instanceName' in (asset || {}) ? String(asset.instanceName || '') : ''
-    ).toLowerCase();
-    const path = (asset?.path || '').toLowerCase();
-    const propertyName = (asset?.propertyName || '').toLowerCase();
-    const rawValue = (asset?.rawValue || '').toLowerCase();
-    const nodeNameMatches = (targetNode?.name || '').toLowerCase().includes(normalizedSearch);
-
-    return (
-      nodeNameMatches ||
-      id.includes(normalizedSearch) ||
-      replacementId.includes(normalizedSearch) ||
-      name.includes(normalizedSearch) ||
-      path.includes(normalizedSearch) ||
-      propertyName.includes(normalizedSearch) ||
-      rawValue.includes(normalizedSearch)
-    );
-  };
-
-  const hasMatchingDescendant = useMemo(() => {
-    if (!normalizedSearch && activeAssetFilters.length === 0) return true;
-    const check = (n: RbxInstance): boolean => {
-      if (!n) return false;
-      const assets = n.assets || [];
-      if (assets.some((a) => matchesFilter(a?.type || '') && matchesSearch(a, n))) return true;
-      const children = n.children || [];
-      return children.some((child) => check(child));
-    };
-    return check(node);
-  }, [node, activeAssetFilters, normalizedSearch, lastReplacements]);
-
-  const filteredAssets = useMemo(() => {
-    return (node?.assets || []).filter(
-      (asset) => matchesFilter(asset?.type || '') && matchesSearch(asset, node),
-    );
-  }, [node?.assets, activeAssetFilters, normalizedSearch, lastReplacements]);
-  const visibleAssets = useMemo(
-    () => filteredAssets.slice(0, renderLimit),
-    [filteredAssets, renderLimit],
-  );
-  const allIds = getAllAssetIds(node);
-
-  const allKeys = useMemo(
-    () => (getAllAssetKeys ? getAllAssetKeys(node) : allIds),
-    [getAllAssetKeys, node, allIds],
-  );
-
-  if (!hasMatchingDescendant) return null;
-
-  const hiddenAssetCount = filteredAssets.length - visibleAssets.length;
-
-  const expanded = userExpanded || (Boolean(normalizedSearch) && hasMatchingDescendant);
-
-  const selectedCount = allKeys.filter((k) =>
-    selectedAssetKeys ? selectedAssetKeys.has(k) : selectedAssetIds.has(k),
-  ).length;
-  const isChecked = allKeys.length > 0 && selectedCount === allKeys.length;
-
-  const getTypeIconSrc = (asset: ParsedAssetRef) => {
-    if (asset.type === 'animation' || asset.type === 'raw_keyframe_sequence')
-      return '/icons/Animation.png';
-    if (asset.type === 'audio') return '/icons/Sound.png';
-    if (asset.type === 'mesh') return '/icons/MeshPart.png';
-    if (asset.type === 'image') return '/icons/Decal.png';
-    return '/icons/Object.png';
-  };
-
-  const getAssetTitle = (asset: ParsedAssetRef) => {
-    const baseName =
-      asset.instanceName || asset.path.split('.').pop() || `${asset.type} ${asset.assetId}`;
-    const prop = asset.propertyName;
+function assetTitle(asset: ParsedAssetRef): string {
+  const baseName =
+    asset.instanceName || (asset.path ?? '').split('.').pop() || `${asset.type} ${asset.assetId}`;
+  const prop = asset.propertyName;
+  if (prop && !HIDDEN_TITLE_PROPS.has(prop) && prop !== baseName) {
     if (
-      prop &&
-      prop !== 'Unknown' &&
-      prop !== 'Value' &&
-      prop !== baseName &&
-      prop !== 'AnimationContent' &&
-      prop !== 'AudioContent' &&
-      prop !== 'MeshContent'
+      TITLE_PROPS_CLASSES.has(asset.className) ||
+      (asset.className === 'MeshPart' && (prop === 'TextureID' || prop === 'MeshId'))
     ) {
-      if (
-        asset.className === 'Sky' ||
-        asset.className === 'SurfaceAppearance' ||
-        asset.className === 'MaterialVariant' ||
-        asset.className === 'HumanoidDescription' ||
-        (asset.className === 'MeshPart' && (prop === 'TextureID' || prop === 'MeshId'))
-      ) {
-        return `${baseName} (${prop})`;
-      }
+      return `${baseName} (${prop})`;
     }
-    return baseName;
-  };
+  }
+  return baseName;
+}
 
-  const renderAssetRow = (asset: ParsedAssetRef) => {
-    const assetId = getAssetId(asset);
-    const assetKey = getAssetKey(asset);
-    const pinnedPlaceId = assetId ? assetForcePlaceIds[assetId] : undefined;
-    const instanceCount = (asset as ParsedAssetRef & { instanceCount?: number }).instanceCount;
-    const isInspected = activeInspectAssetId === assetId;
-    const isSelected = selectedAssetKeys
-      ? selectedAssetKeys.has(assetKey)
-      : selectedAssetIds.has(assetId);
+function hideBrokenIcon(event: SyntheticEvent<HTMLImageElement>) {
+  event.currentTarget.style.display = 'none';
+}
 
-    const handleRowClick = () => {
-      setActiveInspectAsset(asset);
-      setIsInspectorOpen(true);
-    };
+function fallbackClassIcon(event: SyntheticEvent<HTMLImageElement>) {
+  const target = event.currentTarget;
+  if (!target.src.endsWith('Object.png')) {
+    target.src = '/icons/Object.png';
+  } else {
+    target.style.display = 'none';
+  }
+}
 
-    return (
-      <div
-        className={cn(
-          'h-7 rounded-sm hover:bg-accent/60 group transition-colors flex items-center pr-2 cursor-pointer select-none',
-          isInspected && 'bg-primary/15 font-semibold',
-        )}
-        style={{ paddingLeft: `${level * 16 + 20}px` }}
-        onClick={handleRowClick}
-        onMouseEnter={() => {
-          if (isDragSelecting) {
-            toggleAsset(asset, dragTargetChecked);
-          }
-        }}
-      >
-        <div
-          className="mr-2 cursor-pointer flex items-center justify-center shrink-0 checkbox-trigger"
-          onMouseDown={(e: React.MouseEvent) => {
-            e.stopPropagation();
-            isDragSelecting = true;
-            dragTargetChecked = !isSelected;
-            toggleAsset(asset, dragTargetChecked);
-          }}
-          onMouseEnter={() => {
-            if (isDragSelecting) {
-              toggleAsset(asset, dragTargetChecked);
-            }
-          }}
-          onClick={(e: React.MouseEvent) => {
-            e.stopPropagation();
-          }}
-        >
-          <Checkbox checked={isSelected} />
-        </div>
+function StatusBadge({ assetId, className }: { assetId: string; className?: string }) {
+  const { t } = useLanguage();
+  const status = useSpooferStore((s) => (assetId ? s.assetStatuses?.[assetId] : undefined));
+  if (!status || status.stage === 'idle') return null;
+  const cfg = STAGES[status.stage];
+  if (!cfg) return null;
+  const fullMessage = status.message || t(cfg.labelKey);
+  const badgeText =
+    status.stage === 'error'
+      ? status.message?.toLowerCase().includes('no place id')
+        ? t('explorer.tree.discoveryFailed')
+        : t('explorer.tree.downloadFailed')
+      : fullMessage;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div
+            className={cn(
+              'flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold',
+              cfg.color,
+              className,
+            )}
+          >
+            {cfg.icon}
+            <span>{badgeText}</span>
+          </div>
+        }
+      />
+      <TooltipContent className="max-w-xs break-words text-xs">{fullMessage}</TooltipContent>
+    </Tooltip>
+  );
+}
 
-        <div className="w-4 h-4 shrink-0 mr-2 flex items-center justify-center">
-          <img
-            src={getTypeIconSrc(asset)}
-            alt=""
-            className="w-full h-full object-contain"
-            onError={(event: React.SyntheticEvent<HTMLImageElement, Event>) => {
-              event.currentTarget.style.display = 'none';
-            }}
-          />
-        </div>
+function PinBadge({ assetId }: { assetId: string }) {
+  const { tf } = useLanguage();
+  const pinned = useSpooferStore((s) => (assetId ? s.assetForcePlaceIds?.[assetId] : undefined));
+  if (!pinned) return null;
+  const color = getBrightPlaceIdColor(pinned);
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div
+            className="flex h-5 w-6 shrink-0 cursor-help items-center justify-center rounded border"
+            style={{ color, backgroundColor: `${color}18`, borderColor: `${color}50` }}
+          >
+            <Lock size={11} style={{ color }} />
+          </div>
+        }
+      />
+      <TooltipContent className="whitespace-nowrap font-mono text-xs">
+        {tf('explorer.tree.placeId', { id: formatShortId(pinned) })}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
-        <div className="flex-1 flex items-center gap-1.5 min-w-0 mr-2">
-          <span className="text-xs text-foreground/90 truncate">{getAssetTitle(asset)}</span>
-          {(instanceCount ?? 1) > 1 && (
-            <span className="text-[9px] text-muted-foreground bg-bg-surface px-1 rounded border border-border-subtle shrink-0">
-              {instanceCount}x
-            </span>
-          )}
-        </div>
+function ReplacementBadge({ assetId, className }: { assetId: string; className?: string }) {
+  const { tf } = useLanguage();
+  const replacement = useSpooferStore((s) => (assetId ? s.lastReplacements?.[assetId] : undefined));
+  if (!replacement) return null;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div
+            className={cn(
+              'flex h-5 w-6 shrink-0 cursor-help items-center justify-center rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-400',
+              className,
+            )}
+          >
+            <Inbox size={11} />
+          </div>
+        }
+      />
+      <TooltipContent className="whitespace-nowrap font-mono text-xs">
+        {tf('explorer.tree.spoofedAs', { id: replacement })}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
-        {(() => {
-          const status = assetId ? assetStatuses[assetId] : undefined;
-          if (!status || status.stage === 'idle') return null;
-          const config: Record<string, { icon: React.ReactNode; color: string; label: string }> = {
-            resolving_location: {
-              icon: <Loader2 size={10} className="animate-spin" />,
-              color: 'text-blue-400',
-              label: status.message || 'Checking direct Place IDs...',
-            },
-            discovering_usage: {
-              icon: <Loader2 size={10} className="animate-spin" />,
-              color: 'text-purple-400',
-              label: status.message || 'Discovering Place IDs (Asset Usage)...',
-            },
-            discovering_graph: {
-              icon: <Loader2 size={10} className="animate-spin" />,
-              color: 'text-indigo-400',
-              label: status.message || 'Discovering Place IDs (Creator Graph)...',
-            },
-            downloading: {
-              icon: <Download size={10} />,
-              color: 'text-cyan-400',
-              label: status.message || 'Downloading...',
-            },
-            uploading: {
-              icon: <Upload size={10} />,
-              color: 'text-amber-400',
-              label: status.message || 'Uploading...',
-            },
-            done: {
-              icon: <Check size={10} />,
-              color: 'text-green-400',
-              label: status.message || 'Completed',
-            },
-            error: {
-              icon: <AlertCircle size={10} />,
-              color: 'text-red-400',
-              label: status.message || 'Error',
-            },
-            skipped: {
-              icon: <SkipForward size={10} />,
-              color: 'text-muted-foreground',
-              label: status.message || 'Skipped',
-            },
-          };
-          const cfg = config[status.stage];
-          if (!cfg) return null;
-          const isError = status.stage === 'error';
-          const isDiscoveryError = isError && status.message?.toLowerCase().includes('no place id');
-          const badgeText = isError
-            ? isDiscoveryError
-              ? 'Discovery failed'
-              : 'Download failed'
-            : status.message || cfg.label;
-          const fullMessage = status.message || cfg.label;
-          return (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <div
-                    className={cn(
-                      'flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap mr-1',
-                      cfg.color,
-                    )}
-                  >
-                    {cfg.icon}
-                    <span>{badgeText}</span>
-                  </div>
-                }
-              />
-              <TooltipContent className="text-xs max-w-xs break-words">
-                {fullMessage}
-              </TooltipContent>
-            </Tooltip>
-          );
-        })()}
+function GhostBadge() {
+  const { t } = useLanguage();
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div className="ml-1 flex h-5 shrink-0 items-center justify-center gap-1 rounded border border-purple-500/30 bg-purple-500/10 px-1.5 text-[10px] font-bold text-purple-400">
+            <Ghost size={11} />
+            <span>{t('explorer.tree.ghostId')}</span>
+          </div>
+        }
+      />
+      <TooltipContent className="whitespace-nowrap text-xs">
+        {t('explorer.tree.ghostHelp')}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
-        {pinnedPlaceId && (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <div
-                  className="flex items-center justify-center h-5 w-6 rounded border shrink-0 cursor-help"
-                  style={{
-                    color: getBrightPlaceIdColor(pinnedPlaceId),
-                    backgroundColor: `${getBrightPlaceIdColor(pinnedPlaceId)}18`,
-                    borderColor: `${getBrightPlaceIdColor(pinnedPlaceId)}50`,
-                  }}
-                >
-                  <Lock size={11} style={{ color: getBrightPlaceIdColor(pinnedPlaceId) }} />
-                </div>
-              }
-            />
-            <TooltipContent className="whitespace-nowrap font-mono text-xs">
-              Place ID: {formatShortId(pinnedPlaceId)}
-            </TooltipContent>
-          </Tooltip>
-        )}
+function stopClick(event: MouseEvent) {
+  event.stopPropagation();
+}
 
-        {(() => {
-          const replacementId = assetId ? lastReplacements[assetId] : undefined;
-          if (!replacementId) return null;
-          return (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <div className="flex items-center justify-center h-5 w-6 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shrink-0 cursor-help ml-1">
-                    <Inbox size={11} />
-                  </div>
-                }
-              />
-              <TooltipContent className="whitespace-nowrap font-mono text-xs">
-                Spoofed: rbxassetid:
-              </TooltipContent>
-            </Tooltip>
-          );
-        })()}
+const rowClass =
+  'group flex h-7 cursor-pointer select-none items-center rounded-sm pr-2 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50';
 
-        {asset.type === 'ghost' && (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <div className="flex items-center gap-1 justify-center h-5 px-1.5 rounded border border-purple-500/30 bg-purple-500/10 text-purple-400 shrink-0 text-[10px] font-bold ml-1">
-                  <Ghost size={11} />
-                  <span>Ghost ID</span>
-                </div>
-              }
-            />
-            <TooltipContent className="whitespace-nowrap font-mono text-xs">
-              Ghost Asset (No instance in Studio)
-            </TooltipContent>
-          </Tooltip>
-        )}
+const AssetRow = memo(function AssetRow({
+  asset,
+  level,
+  selected,
+  onToggleAsset,
+  onInspect,
+}: {
+  asset: ParsedAssetRef;
+  level: number;
+  selected: boolean;
+  onToggleAsset: (asset: ParsedAssetRef, checked: boolean) => void;
+  onInspect: (asset: ParsedAssetRef) => void;
+}) {
+  const assetId = getAssetId(asset);
+  const inspected = useSpooferStore((s) =>
+    s.activeInspectAsset ? getAssetId(s.activeInspectAsset) === assetId : false,
+  );
+  const instanceCount = (asset as ParsedAssetRef & { instanceCount?: number }).instanceCount;
 
-        {}
-      </div>
-    );
-  };
-
-  const isLeafInstance = node.children.length === 0 && node.assets.length > 0;
-  const isInspected =
-    isLeafInstance &&
-    node.assets.some(
-      (a) =>
-        activeInspectAssetId === getAssetId(a) ||
-        activeInspectAsset?.path === a.path ||
-        activeInspectAsset?.path === node.referent.replace(/^datamodel-/, ''),
-    );
-
-  const handleNodeClick = () => {
-    if (isLeafInstance) {
-      if (node.assets.length > 0) {
-        setActiveInspectAsset(node.assets[0]);
-        setIsInspectorOpen(true);
-      }
-    } else {
-      setExpanded(!expanded);
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      onInspect(asset);
+    } else if (event.key === ' ') {
+      event.preventDefault();
+      onToggleAsset(asset, !selected);
     }
   };
 
   return (
-    <div className="flex flex-col">
+    <div
+      tabIndex={0}
+      className={cn(rowClass, 'hover:bg-accent/60', inspected && 'bg-primary/15 font-semibold')}
+      style={{ paddingLeft: level * 16 + 20 }}
+      onClick={() => onInspect(asset)}
+      onKeyDown={onKeyDown}
+      onMouseEnter={() => {
+        if (drag.active) onToggleAsset(asset, drag.checked);
+      }}
+    >
       <div
-        className={cn(
-          'flex items-center py-1 px-1 hover:bg-accent/40 cursor-pointer rounded-sm group select-none transition-colors',
-          isInspected && 'bg-primary/15 font-semibold',
-        )}
-        style={{ paddingLeft: `${level * 16}px` }}
-        onClick={handleNodeClick}
+        className="checkbox-trigger mr-2 flex shrink-0 cursor-pointer items-center justify-center"
+        onMouseDown={(event) => {
+          event.stopPropagation();
+          drag.active = true;
+          drag.checked = !selected;
+          onToggleAsset(asset, drag.checked);
+        }}
+        onClick={stopClick}
       >
-        <div
-          className="mr-2 cursor-pointer flex items-center justify-center shrink-0"
-          onMouseDown={(event: React.MouseEvent) => {
-            event.stopPropagation();
-            isDragSelecting = true;
-            dragTargetChecked = !isChecked;
-            toggleNode(node, dragTargetChecked);
-          }}
-          onMouseEnter={() => {
-            if (isDragSelecting) {
-              toggleNode(node, dragTargetChecked);
-            }
-          }}
-          onClick={(event: React.MouseEvent) => {
-            event.stopPropagation();
-          }}
-        >
-          <Checkbox checked={isChecked} />
-        </div>
-        {node.children.length > 0 ? (
-          <div className="w-4 h-4 flex items-center justify-center shrink-0 mr-1">
-            <ChevronRight
-              size={12}
-              className={cn('transition-transform text-muted-foreground', expanded && 'rotate-90')}
-            />
-          </div>
-        ) : (
-          <div className="w-1 shrink-0" />
-        )}
-        <div className="w-4 h-4 shrink-0 mr-2 flex items-center justify-center">
-          <img
-            src={`/icons/${node.className === 'StudioSession' ? 'Place' : node.className}.png`}
-            alt=""
-            className="w-full h-full object-contain"
-            onError={(event: React.SyntheticEvent<HTMLImageElement, Event>) => {
-              const target = event.target as HTMLImageElement;
-              if (!target.src.endsWith('Object.png')) {
-                target.src = '/icons/Object.png';
-              } else {
-                target.style.display = 'none';
-              }
-            }}
-          />
-        </div>
-        <span className="text-xs text-foreground whitespace-nowrap overflow-hidden text-ellipsis flex-1">
-          {node.name}
-        </span>
-        {node.assets.length > 1 && isLeafInstance && (
-          <span className="text-[9px] text-muted-foreground bg-bg-surface px-1.5 py-0.5 rounded border border-border-subtle shrink-0 ml-1">
-            {node.assets.length} assets
-          </span>
-        )}
-
-        {(() => {
-          if (!isLeafInstance || node.assets.length === 0) return null;
-          const primaryAsset = node.assets[0];
-          const primaryAssetId = getAssetId(primaryAsset);
-          const status = primaryAssetId ? assetStatuses[primaryAssetId] : undefined;
-          const pinnedPid = primaryAssetId ? assetForcePlaceIds[primaryAssetId] : undefined;
-          const replId = primaryAssetId ? lastReplacements[primaryAssetId] : undefined;
-
-          const stageConfigs: Record<
-            string,
-            { icon: React.ReactNode; color: string; label: string }
-          > = {
-            resolving_location: {
-              icon: <Loader2 size={10} className="animate-spin" />,
-              color: 'text-blue-400',
-              label: status?.message || 'Checking direct Place IDs...',
-            },
-            discovering_usage: {
-              icon: <Loader2 size={10} className="animate-spin" />,
-              color: 'text-purple-400',
-              label: status?.message || 'Discovering Place IDs (Asset Usage)...',
-            },
-            discovering_graph: {
-              icon: <Loader2 size={10} className="animate-spin" />,
-              color: 'text-indigo-400',
-              label: status?.message || 'Discovering Place IDs (Creator Graph)...',
-            },
-            downloading: {
-              icon: <Download size={10} />,
-              color: 'text-cyan-400',
-              label: status?.message || 'Downloading...',
-            },
-            uploading: {
-              icon: <Upload size={10} />,
-              color: 'text-amber-400',
-              label: status?.message || 'Uploading...',
-            },
-            done: {
-              icon: <Check size={10} />,
-              color: 'text-green-400',
-              label: status?.message || 'Completed',
-            },
-            error: {
-              icon: <AlertCircle size={10} />,
-              color: 'text-red-400',
-              label: status?.message || 'Error',
-            },
-            skipped: {
-              icon: <SkipForward size={10} />,
-              color: 'text-muted-foreground',
-              label: status?.message || 'Skipped',
-            },
-          };
-
-          return (
-            <div className="flex items-center gap-1 shrink-0 ml-1">
-              {status &&
-                status.stage !== 'idle' &&
-                stageConfigs[status.stage] &&
-                (() => {
-                  const cfg = stageConfigs[status.stage];
-                  const isError = status.stage === 'error';
-                  const isDiscoveryError =
-                    isError && status.message?.toLowerCase().includes('no place id');
-                  const badgeText = isError
-                    ? isDiscoveryError
-                      ? 'Discovery failed'
-                      : 'Download failed'
-                    : status.message || cfg.label;
-                  return (
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <div
-                            className={cn(
-                              'flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap',
-                              cfg.color,
-                            )}
-                          >
-                            {cfg.icon}
-                            <span>{badgeText}</span>
-                          </div>
-                        }
-                      />
-                      <TooltipContent className="text-xs max-w-xs break-words">
-                        {status.message || cfg.label}
-                      </TooltipContent>
-                    </Tooltip>
-                  );
-                })()}
-
-              {pinnedPid && (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <div
-                        className="flex items-center justify-center h-5 w-6 rounded border shrink-0 cursor-help"
-                        style={{
-                          color: getBrightPlaceIdColor(pinnedPid),
-                          backgroundColor: `${getBrightPlaceIdColor(pinnedPid)}18`,
-                          borderColor: `${getBrightPlaceIdColor(pinnedPid)}50`,
-                        }}
-                      >
-                        <Lock size={11} style={{ color: getBrightPlaceIdColor(pinnedPid) }} />
-                      </div>
-                    }
-                  />
-                  <TooltipContent className="whitespace-nowrap font-mono text-xs">
-                    Place ID: {formatShortId(pinnedPid)}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-
-              {replId && (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <div className="flex items-center justify-center h-5 w-6 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shrink-0 cursor-help">
-                        <Inbox size={11} />
-                      </div>
-                    }
-                  />
-                  <TooltipContent className="whitespace-nowrap font-mono text-xs">
-                    Spoofed: rbxassetid:
-                  </TooltipContent>
-                </Tooltip>
-              )}
-            </div>
-          );
-        })()}
+        <Checkbox checked={selected} tabIndex={-1} />
       </div>
 
-      {expanded && (
-        <div className="flex flex-col overflow-hidden">
-          {node.children.length > 0 && visibleAssets.length > 0 && (
-            <div className="flex flex-col">
-              {visibleAssets.map((asset) => (
-                <div key={`${asset.type}:${asset.path}:${asset.propertyName}:${getAssetId(asset)}`}>
-                  {renderAssetRow(asset)}
-                </div>
-              ))}
-              {hiddenAssetCount > 0 && (
-                <div
-                  className="text-[10px] text-muted-foreground py-2 flex items-center gap-2"
-                  style={{ marginLeft: `${(level + 1) * 16 + 18}px` }}
-                >
-                  <span>
-                    Showing {visibleAssets.length} of {filteredAssets.length}
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-[10px]"
-                    onClick={() => setRenderLimit((prev) => prev + ASSET_RENDER_CHUNK)}
-                  >
-                    Show {Math.min(ASSET_RENDER_CHUNK, hiddenAssetCount)} more
-                  </Button>
-                  {hiddenAssetCount > ASSET_RENDER_CHUNK && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 px-2 text-[10px]"
-                      onClick={() => setRenderLimit(filteredAssets.length)}
-                    >
-                      Show all
-                    </Button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+      <div className="mr-2 flex size-4 shrink-0 items-center justify-center">
+        <img
+          src={typeIconSrc(asset.type)}
+          alt=""
+          className="size-full object-contain"
+          onError={hideBrokenIcon}
+        />
+      </div>
 
-          {(node.children || []).map((child: RbxInstance) => (
-            <ExplorerTreeNode
-              key={child.referent}
-              node={child}
-              level={level + 1}
-              config={config}
-              selectedAssetIds={selectedAssetIds}
-              selectedAssetKeys={selectedAssetKeys}
-              toggleAsset={toggleAsset}
-              toggleNode={toggleNode}
-              getAllAssetIds={getAllAssetIds}
-              getAllAssetKeys={getAllAssetKeys}
-              setEnlargedImage={setEnlargedImage}
-              setPreviewingAnimation={setPreviewingAnimation}
-              activeAssetFilters={activeAssetFilters}
-              searchQuery={searchQuery}
-              playingAudioId={playingAudioId}
-              onInspectAsset={onInspectAsset}
-              activeInspectAssetId={activeInspectAssetId}
-            />
-          ))}
+      <div className="mr-2 flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="truncate text-xs text-foreground/90">{assetTitle(asset)}</span>
+        {(instanceCount ?? 1) > 1 && (
+          <span className="shrink-0 rounded border border-border-subtle bg-bg-surface px-1 text-[9px] text-muted-foreground">
+            {instanceCount}x
+          </span>
+        )}
+      </div>
+
+      <StatusBadge assetId={assetId} className="mr-1" />
+      <PinBadge assetId={assetId} />
+      <ReplacementBadge assetId={assetId} className="ml-1" />
+      {asset.type === 'ghost' && <GhostBadge />}
+    </div>
+  );
+});
+
+const NodeRow = memo(function NodeRow({
+  node,
+  level,
+  expanded,
+  checked,
+  onToggleExpand,
+  onToggleNode,
+  onInspect,
+}: {
+  node: RbxInstance;
+  level: number;
+  expanded: boolean;
+  checked: boolean;
+  onToggleExpand: (referent: string, expanded: boolean) => void;
+  onToggleNode: (node: RbxInstance, checked: boolean) => void;
+  onInspect: (asset: ParsedAssetRef) => void;
+}) {
+  const { tf } = useLanguage();
+  const children = node.children ?? [];
+  const assets = node.assets ?? [];
+  const hasChildren = children.length > 0;
+  const isLeaf = !hasChildren && assets.length > 0;
+  const inspected = useSpooferStore((s) => isLeaf && leafIsInspected(node, s.activeInspectAsset));
+  const primaryId = isLeaf ? getAssetId(assets[0]) : '';
+
+  const activate = () => {
+    if (isLeaf) onInspect(assets[0]);
+    else onToggleExpand(node.referent, expanded);
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      activate();
+    } else if (event.key === ' ') {
+      event.preventDefault();
+      onToggleNode(node, !checked);
+    } else if (event.key === 'ArrowRight' && hasChildren && !expanded) {
+      event.preventDefault();
+      onToggleExpand(node.referent, expanded);
+    } else if (event.key === 'ArrowLeft' && hasChildren && expanded) {
+      event.preventDefault();
+      onToggleExpand(node.referent, expanded);
+    }
+  };
+
+  return (
+    <div
+      tabIndex={0}
+      className={cn(
+        rowClass,
+        'px-1 hover:bg-accent/40',
+        inspected && 'bg-primary/15 font-semibold',
+      )}
+      style={{ paddingLeft: level * 16 }}
+      onClick={activate}
+      onKeyDown={onKeyDown}
+      onMouseEnter={() => {
+        if (drag.active) onToggleNode(node, drag.checked);
+      }}
+    >
+      <div
+        className="mr-2 flex shrink-0 cursor-pointer items-center justify-center"
+        onMouseDown={(event) => {
+          event.stopPropagation();
+          drag.active = true;
+          drag.checked = !checked;
+          onToggleNode(node, drag.checked);
+        }}
+        onClick={stopClick}
+      >
+        <Checkbox checked={checked} tabIndex={-1} />
+      </div>
+      {hasChildren ? (
+        <div className="mr-1 flex size-4 shrink-0 items-center justify-center">
+          <ChevronRight
+            size={12}
+            className={cn('text-muted-foreground transition-transform', expanded && 'rotate-90')}
+          />
+        </div>
+      ) : (
+        <div className="w-1 shrink-0" />
+      )}
+      <div className="mr-2 flex size-4 shrink-0 items-center justify-center">
+        <img
+          src={`/icons/${node.className === 'StudioSession' ? 'Place' : node.className}.png`}
+          alt=""
+          className="size-full object-contain"
+          onError={fallbackClassIcon}
+        />
+      </div>
+      <span className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-xs text-foreground">
+        {node.name}
+      </span>
+      {isLeaf && assets.length > 1 && (
+        <span className="ml-1 shrink-0 rounded border border-border-subtle bg-bg-surface px-1.5 py-0.5 text-[9px] text-muted-foreground">
+          {tf('explorer.tree.assetCount', { count: assets.length })}
+        </span>
+      )}
+      {isLeaf && (
+        <div className="ml-1 flex shrink-0 items-center gap-1">
+          <StatusBadge assetId={primaryId} />
+          <PinBadge assetId={primaryId} />
+          <ReplacementBadge assetId={primaryId} />
         </div>
       )}
     </div>
+  );
+});
+
+const getRowKey = (row: TreeRow) => row.key;
+
+/**
+ * The explorer tree as a flat, virtualised list: only the rows on screen are
+ * mounted, filtering runs once per change instead of once per node, and each
+ * row subscribes to its own asset's status.
+ */
+export const ExplorerTree = memo(function ExplorerTree({
+  roots,
+  activeAssetFilters,
+  searchQuery,
+  selectedAssetKeys,
+  onToggleAsset,
+  onToggleNode,
+  onInspectAsset,
+  className,
+}: {
+  roots: RbxInstance[];
+  activeAssetFilters: string[];
+  searchQuery: string;
+  selectedAssetKeys: Set<string>;
+  onToggleAsset: (asset: ParsedAssetRef, checked: boolean) => void;
+  onToggleNode: (node: RbxInstance, checked: boolean) => void;
+  onInspectAsset: (asset: ParsedAssetRef) => void;
+  className?: string;
+}) {
+  const { t } = useLanguage();
+  const query = normalizeQuery(searchQuery);
+  const searchReplacements =
+    useSpooferStore((s) => (query ? s.lastReplacements : undefined)) ?? EMPTY_REPLACEMENTS;
+  const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+
+  const index = useMemo(
+    () => buildTreeIndex(roots, activeAssetFilters, query, searchReplacements),
+    [roots, activeAssetFilters, query, searchReplacements],
+  );
+  const counts = useMemo(
+    () => countSelection(roots, activeAssetFilters, selectedAssetKeys),
+    [roots, activeAssetFilters, selectedAssetKeys],
+  );
+  const rows = useMemo(
+    () => flattenTree(roots, index, overrides, query.length > 0),
+    [roots, index, overrides, query],
+  );
+
+  const toggleExpanded = useCallback((referent: string, expanded: boolean) => {
+    setOverrides((prev) => {
+      const next = new Map(prev);
+      next.set(referent, !expanded);
+      return next;
+    });
+  }, []);
+
+  const renderRow = (row: TreeRow) =>
+    row.kind === 'node' ? (
+      <NodeRow
+        node={row.node}
+        level={row.level}
+        expanded={row.expanded}
+        checked={isFullySelected(counts.get(row.node))}
+        onToggleExpand={toggleExpanded}
+        onToggleNode={onToggleNode}
+        onInspect={onInspectAsset}
+      />
+    ) : (
+      <AssetRow
+        asset={row.asset}
+        level={row.level}
+        selected={selectedAssetKeys.has(row.assetKey)}
+        onToggleAsset={onToggleAsset}
+        onInspect={onInspectAsset}
+      />
+    );
+
+  return (
+    <VirtualList
+      items={rows}
+      rowHeight={ROW_HEIGHT}
+      getKey={getRowKey}
+      renderRow={renderRow}
+      overscan={12}
+      ariaLabel={t('explorer.tree.label')}
+      className={className}
+      empty={
+        <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-[11px] text-text-muted">
+          <SearchX size={22} className="opacity-50" />
+          <span>{t('explorer.tree.noMatches')}</span>
+        </div>
+      }
+    />
   );
 });

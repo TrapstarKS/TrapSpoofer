@@ -28,7 +28,12 @@ const timeFormatter = new Intl.DateTimeFormat(undefined, {
 type Listener = (logs: LogEntry[]) => void;
 
 interface DebugLoggerState {
+  /** Snapshot handed to readers; rebuilt lazily after writes. */
   logs: LogEntry[];
+  /** Append-only buffer, trimmed in chunks so each append stays O(1). */
+  buffer?: LogEntry[];
+  dirty?: boolean;
+  notifyScheduled?: boolean;
   counter: number;
   listeners: Set<Listener>;
   patched: boolean;
@@ -53,12 +58,43 @@ function getState(): DebugLoggerState {
   if (!window.__ismDebugLogger) {
     window.__ismDebugLogger = {
       logs: [],
+      buffer: [],
+      dirty: false,
+      notifyScheduled: false,
       counter: 0,
       listeners: new Set(),
       patched: false,
     };
   }
   return window.__ismDebugLogger;
+}
+
+function snapshot(state: DebugLoggerState): LogEntry[] {
+  if (state.dirty) {
+    const buffer = state.buffer ?? [];
+    state.logs = buffer.length > MAX_LOGS ? buffer.slice(-MAX_LOGS) : buffer.slice();
+    state.dirty = false;
+  }
+  return state.logs;
+}
+
+function append(state: DebugLoggerState, entry: LogEntry) {
+  if (!state.buffer) state.buffer = state.logs.slice();
+  state.buffer.push(entry);
+  if (state.buffer.length >= MAX_LOGS * 2) state.buffer.splice(0, state.buffer.length - MAX_LOGS);
+  state.dirty = true;
+}
+
+/** Bursts of logs reach listeners as one update instead of one per entry. */
+function scheduleNotify(state: DebugLoggerState) {
+  if (state.notifyScheduled || state.listeners.size === 0) return;
+  state.notifyScheduled = true;
+  setTimeout(() => {
+    state.notifyScheduled = false;
+    if (state.listeners.size === 0) return;
+    const logs = snapshot(state);
+    state.listeners.forEach((listener) => listener(logs));
+  }, 0);
 }
 
 function formatArg(arg: unknown): string {
@@ -98,10 +134,8 @@ export function addDebugLog(
     entry.message = 'Object logged';
   }
 
-  state.logs = [...state.logs, entry].slice(-MAX_LOGS);
-  setTimeout(() => {
-    state.listeners.forEach((listener) => listener(state.logs));
-  }, 0);
+  append(state, entry);
+  scheduleNotify(state);
 
   if (isTauriRuntime()) {
     try {
@@ -154,19 +188,21 @@ export function addDebugLog(
 export function subscribeDebugLogs(listener: Listener) {
   const state = getState();
   state.listeners.add(listener);
-  listener(state.logs);
+  listener(snapshot(state));
   return () => {
     state.listeners.delete(listener);
   };
 }
 
 export function getDebugLogs() {
-  return getState().logs;
+  return snapshot(getState());
 }
 
 export function clearDebugLogs() {
   const state = getState();
   state.logs = [];
+  state.buffer = [];
+  state.dirty = false;
   state.listeners.forEach((listener) => listener([]));
 }
 

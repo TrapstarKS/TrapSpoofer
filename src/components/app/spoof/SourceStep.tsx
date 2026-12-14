@@ -1,14 +1,17 @@
 import {
+  AlertTriangle,
   ArrowRight,
   ChevronDown,
   ClipboardPaste,
   FileBox,
+  History,
   Loader2,
   MonitorPlay,
   Replace,
   ScanSearch,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useState } from 'react';
 
@@ -22,9 +25,11 @@ import { isTauriRuntime } from '../../../utils/tauriRuntime';
 import PasteIdsModal from '../../modals/PasteIdsModal';
 import { Button } from '../../ui/button';
 import { PluginActions } from '../StudioHelp';
-import { Badge, Panel, ProgressBar, StatusDot, TYPE_META } from '../ui';
+import { Badge, formatRelative, Kbd, Panel, ProgressBar, StatusDot, TYPE_META } from '../ui';
 import { resetFlow, startFileScan, startStudioScan, submitManualIds } from './actions';
 import { type SourceTab, useFlowStore } from './flowStore';
+import { useRecentFiles } from './recentFiles';
+import { ariaShortcut, shortcutLabel, useWizardShortcuts } from './shortcuts';
 
 const ROBLOX_FILE = /\.(rbxl|rbxlx|rbxm|rbxmx)$/i;
 
@@ -136,7 +141,10 @@ function StudioSource() {
         >
           <div className="flex items-center justify-between gap-3 text-[13px]">
             <span className="flex min-w-0 items-center gap-2 text-text-secondary">
-              <Loader2 size={14} className="shrink-0 animate-spin text-brand" />
+              <Loader2
+                size={14}
+                className="shrink-0 animate-spin text-brand motion-reduce:animate-none"
+              />
               <span className="truncate">
                 {scanPhase === 'resolving'
                   ? t('flow.source.resolving')
@@ -209,7 +217,7 @@ function StudioSource() {
           disabled={!studioConnected || busy || types.size === 0}
           onClick={() => void startStudioScan(Array.from(types))}
         >
-          {busy ? <Loader2 className="animate-spin" /> : <ScanSearch />}
+          {busy ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <ScanSearch />}
           {busy ? t('flow.source.scanningShort') : t('flow.source.scanButton')}
         </Button>
         {!studioConnected && (
@@ -269,6 +277,7 @@ function FileSource() {
       <button
         type="button"
         disabled={busy}
+        aria-busy={busy}
         onClick={() => void startFileScan()}
         className={cn(
           'flex min-h-[200px] cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed px-6 py-8 text-center outline-none transition-colors',
@@ -279,7 +288,11 @@ function FileSource() {
         )}
       >
         <span className="flex size-12 items-center justify-center rounded-2xl border border-border-subtle bg-bg-elevated/70 text-text-secondary">
-          {busy ? <Loader2 size={20} className="animate-spin text-brand" /> : <Upload size={20} />}
+          {busy ? (
+            <Loader2 size={20} className="animate-spin text-brand motion-reduce:animate-none" />
+          ) : (
+            <Upload size={20} />
+          )}
         </span>
         <span className="space-y-1">
           <span className="block text-sm font-semibold text-text-primary">
@@ -298,6 +311,106 @@ function FileSource() {
         </span>
       </button>
       <p className="text-[12.5px] leading-relaxed text-text-muted">{t('flow.source.fileNote')}</p>
+      <RecentFilesList disabled={busy} />
+    </div>
+  );
+}
+
+function RecentFilesList({ disabled }: { disabled: boolean }) {
+  const { t, lang } = useLanguage();
+  const files = useRecentFiles((s) => s.files);
+  const forget = useRecentFiles((s) => s.forget);
+  const clear = useRecentFiles((s) => s.clear);
+  if (files.length === 0) return null;
+
+  return (
+    <section aria-labelledby="ts-recent-files" className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <h3
+          id="ts-recent-files"
+          className="flex items-center gap-1.5 text-[12.5px] font-semibold text-text-secondary"
+        >
+          <History size={13} aria-hidden />
+          {t('flow.source.recentTitle')}
+        </h3>
+        <button
+          type="button"
+          onClick={clear}
+          className="cursor-pointer rounded-md px-1.5 text-[12px] text-text-muted outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-ring/40"
+        >
+          {t('flow.source.recentClear')}
+        </button>
+      </div>
+      <ul className="divide-y divide-border-subtle/70 overflow-hidden rounded-xl border border-border-subtle bg-bg-base/30">
+        {files.map((file) => (
+          <li key={file.path} className="group flex items-center gap-1 pr-2">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => void startFileScan(file.path)}
+              aria-label={t('flow.source.recentOpen').replace('{file}', file.name)}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 px-3 py-2.5 text-left outline-none hover:bg-bg-elevated/40 focus-visible:bg-bg-elevated/40 disabled:cursor-progress disabled:opacity-60"
+            >
+              <FileBox size={15} className="shrink-0 text-text-muted" aria-hidden />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13px] font-medium text-text-primary">
+                  {file.name}
+                </span>
+                <span dir="auto" className="block truncate font-mono text-[11px] text-text-muted">
+                  {file.path}
+                </span>
+              </span>
+              <span className="hidden shrink-0 text-right text-[11.5px] text-text-muted sm:block">
+                <span className="block">{formatRelative(file.openedAt, lang)}</span>
+                <span className="block tabular-nums">
+                  {t('flow.source.recentAssets').replace('{count}', String(file.assets))}
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => forget(file.path)}
+              aria-label={t('flow.source.recentRemove').replace('{file}', file.name)}
+              className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-text-muted opacity-60 outline-none hover:bg-bg-elevated hover:text-text-primary hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/40"
+            >
+              <X size={13} />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Scan errors                                                         */
+/* ------------------------------------------------------------------ */
+
+function ScanErrorNotice() {
+  const { t } = useLanguage();
+  const scanPhase = useSessionStore((s) => s.scanPhase);
+  const scanError = useSessionStore((s) => s.scanError);
+  if (scanPhase !== 'error' || !scanError) return null;
+  return (
+    <div
+      role="alert"
+      className="flex items-start gap-3 rounded-xl border border-danger/30 bg-danger/[0.07] px-4 py-3"
+    >
+      <AlertTriangle size={16} className="mt-0.5 shrink-0 text-danger" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <p className="text-[13px] font-semibold text-text-primary">
+          {t('flow.source.lastScanFailed')}
+        </p>
+        <p className="text-[12.5px] leading-relaxed break-words text-text-secondary">{scanError}</p>
+        <p className="text-[12px] text-text-muted">{t('flow.source.lastScanHelp')}</p>
+      </div>
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => useSessionStore.getState().setScanPhase('idle')}
+      >
+        {t('flow.common.dismiss')}
+      </Button>
     </div>
   );
 }
@@ -348,7 +461,11 @@ function ManualSource() {
           disabled={count === 0 || busy}
           onClick={() => void submit()}
         >
-          {busy ? <Loader2 className="animate-spin" /> : <ClipboardPaste />}
+          {busy ? (
+            <Loader2 className="animate-spin motion-reduce:animate-none" />
+          ) : (
+            <ClipboardPaste />
+          )}
           {count > 0
             ? t('flow.source.manualAdd').replace('{count}', String(count))
             : t('flow.source.manualAddEmpty')}
@@ -374,7 +491,9 @@ function CurrentSession() {
   const source = useSessionStore((s) => s.source);
   const count = useSessionStore((s) => s.assets.length);
   const setStep = useFlowStore((s) => s.setStep);
-  if (!source || count === 0) return null;
+  const ready = Boolean(source) && count > 0;
+  useWizardShortcuts({ primary: () => setStep(1) }, ready);
+  if (!source || !ready) return null;
   return (
     <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
       <div className="min-w-0">
@@ -392,9 +511,10 @@ function CurrentSession() {
           <Trash2 />
           {t('flow.source.clear')}
         </Button>
-        <Button size="sm" onClick={() => setStep(1)}>
+        <Button size="sm" onClick={() => setStep(1)} aria-keyshortcuts={ariaShortcut('primary')}>
           {t('flow.source.continue')}
           <ArrowRight />
+          <Kbd className="ml-0.5">{shortcutLabel('primary')}</Kbd>
         </Button>
       </div>
     </Panel>
@@ -417,6 +537,7 @@ export default function SourceStep() {
         </div>
 
         <CurrentSession />
+        <ScanErrorNotice />
 
         <div
           role="tablist"

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { pushToStudio } from '../services/spoofer';
 import { performStudioReplacement } from '../utils/studioReplacementTask';
-import { applyReplacements, useSpooferStore } from './spooferStore';
+import { applyReplacements, jobEventQueue, useSpooferStore } from './spooferStore';
 import { useStudioSessionsStore } from './studioSessionsStore';
 
 vi.mock('../utils/tauriRuntime', () => ({
@@ -68,6 +68,28 @@ describe('spooferStore', () => {
     store.setSpoofingLogs(largeLogs);
     expect(useSpooferStore.getState().spoofingLogs.length).toBe(500);
     expect(useSpooferStore.getState().spoofingLogs[499]).toBe('log 599');
+  });
+
+  it('applies a burst of job events with a single store update', () => {
+    useSpooferStore.setState({
+      isSpoofing: true,
+      activeSpooferJobId: 'job',
+      assetStatuses: { '101': { stage: 'queued' } },
+      assetMetadataMap: { '101': { name: 'A', type: 'animation' } },
+    });
+    const listener = vi.fn();
+    const unsubscribe = useSpooferStore.subscribe(listener);
+    jobEventQueue.push({ kind: 'asset-status', jobId: 'job', id: '101', stage: 'downloading' });
+    jobEventQueue.push({ kind: 'progress', payload: { jobId: 'job', current: 1, total: 1 } });
+    jobEventQueue.push({ kind: 'log', jobId: 'job', line: '[10:00:00] [INFO] hi' });
+    expect(listener).not.toHaveBeenCalled();
+    jobEventQueue.flush();
+    unsubscribe();
+    expect(listener).toHaveBeenCalledTimes(1);
+    const state = useSpooferStore.getState();
+    expect(state.assetStatuses['101'].stage).toBe('downloading');
+    expect(state.spoofProgress).toBe(100);
+    expect(state.spoofingLogs).toEqual(['[10:00:00] [INFO] hi']);
   });
 });
 

@@ -1,7 +1,11 @@
+use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -272,13 +276,77 @@ fn infer_category_from_attribute_name(property: &str) -> &'static str {
     }
 }
 
+/// A reference is explicit when one of these prefixes is immediately followed by
+/// the id. `roblox.com/asset/?id=` is covered by `id=`. None of the prefixes can
+/// overlap itself, so non-overlapping searches find every occurrence.
+const EXPLICIT_REFERENCE_PREFIXES: [&str; 5] = [
+    "rbxassetid://",
+    "rbxasset://",
+    "id=",
+    "roblox.com/library/",
+    "create.roblox.com/marketplace/asset/",
+];
+
+/// The text following every explicit reference prefix, collected once per source
+/// so each candidate id is checked without rescanning the whole script.
+fn explicit_reference_tails(source: &str) -> Vec<&str> {
+    EXPLICIT_REFERENCE_PREFIXES
+        .into_iter()
+        .flat_map(|prefix| {
+            source.match_indices(prefix).map(move |(start, _)| &source[start + prefix.len()..])
+        })
+        .collect()
+}
+
 fn has_explicit_asset_reference(source: &str, asset_id: &str) -> bool {
-    source.contains(&format!("rbxassetid://{asset_id}"))
-        || source.contains(&format!("rbxasset://{asset_id}"))
-        || source.contains(&format!("id={asset_id}"))
-        || source.contains(&format!("roblox.com/asset/?id={asset_id}"))
-        || source.contains(&format!("roblox.com/library/{asset_id}"))
-        || source.contains(&format!("create.roblox.com/marketplace/asset/{asset_id}"))
+    EXPLICIT_REFERENCE_PREFIXES.into_iter().any(|prefix| {
+        source
+            .match_indices(prefix)
+            .any(|(start, _)| source[start + prefix.len()..].starts_with(asset_id))
+    })
+}
+
+/// Conservative check for `min` consecutive digits. Non-ASCII bytes count as
+/// digits so Unicode `\d` runs are never rejected.
+fn may_contain_digit_run(text: &str, min: usize) -> bool {
+    let mut run = 0usize;
+    for &byte in text.as_bytes() {
+        if byte.is_ascii_digit() || !byte.is_ascii() {
+            run += 1;
+            if run >= min {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// `serde_json` only accepts input whose first non-whitespace byte starts a value.
+fn may_be_json(value: &str) -> bool {
+    matches!(
+        value.trim_start_matches([' ', '\t', '\n', '\r']).as_bytes().first(),
+        Some(b'{' | b'[' | b'"' | b'-' | b't' | b'f' | b'n' | b'0'..=b'9')
+    )
+}
+
+/// True when the first token can never start a Luau statement, which makes
+/// `full_moon::parse` fail: a number, table, string or long bracket, or a name
+/// followed by `://` (a method call needs a name after `:`).
+fn cannot_parse_as_luau(source: &str) -> bool {
+    let bytes = source.trim_start_matches(|c: char| c.is_ascii_whitespace()).as_bytes();
+    match bytes.first() {
+        Some(b'0'..=b'9' | b'[' | b'{' | b'"' | b'\'') => true,
+        Some(first) if first.is_ascii_alphabetic() => {
+            let name_end = bytes
+                .iter()
+                .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+                .unwrap_or(bytes.len());
+            bytes[name_end..].starts_with(b"://")
+        }
+        _ => false,
+    }
 }
 
 fn extract_rich_text_asset_ids(text: &str) -> Vec<String> {
@@ -339,11 +407,13 @@ fn deep_scan_string(value: &str) -> Vec<String> {
 
     let mut found = Vec::new();
 
-    if let Ok(parsed) = serde_json::from_str::<Value>(value) {
-        walk_json_for_asset_ids(&parsed, &mut found, 0);
+    if may_be_json(value) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(value) {
+            walk_json_for_asset_ids(&parsed, &mut found, 0);
 
-        if !found.is_empty() {
-            return found;
+            if !found.is_empty() {
+                return found;
+            }
         }
     }
 
@@ -370,21 +440,37 @@ fn deep_scan_string(value: &str) -> Vec<String> {
     found
 }
 
+fn category_keywords() -> &'static AhoCorasick {
+    static KEYWORDS: OnceLock<AhoCorasick> = OnceLock::new();
+    KEYWORDS.get_or_init(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["anim", "sound", "audio", "music", "mesh", "texture", "image"])
+            .expect("category keywords are valid patterns")
+    })
+}
+
+/// Same answer as lowercasing the line and searching it: the only non-ASCII
+/// characters that lowercase to ASCII are the Kelvin sign (`k`, in no keyword)
+/// and dotted capital I (`i` plus a combining dot, and no keyword ends in `i`).
 fn infer_category_from_line(line: &str) -> Option<&'static str> {
-    let lower = line.to_lowercase();
-    if lower.contains("anim") {
-        return Some("animation");
+    let mut found = [false; 7];
+    for keyword in category_keywords().find_overlapping_iter(line) {
+        let index = keyword.pattern().as_usize();
+        if index == 0 {
+            return Some("animation");
+        }
+        found[index] = true;
     }
-    if lower.contains("sound") || lower.contains("audio") || lower.contains("music") {
-        return Some("sound");
+    if found[1] || found[2] || found[3] {
+        Some("sound")
+    } else if found[4] {
+        Some("mesh")
+    } else if found[5] || found[6] {
+        Some("image")
+    } else {
+        None
     }
-    if lower.contains("mesh") {
-        return Some("mesh");
-    }
-    if lower.contains("texture") || lower.contains("image") {
-        return Some("image");
-    }
-    None
 }
 
 fn is_blocked_asset_id(id: &str) -> bool {
@@ -395,7 +481,8 @@ fn extract_table_block_ids_with_context(
     source: &str,
 ) -> Vec<(String, Option<&'static str>, Option<String>)> {
     let mut results = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut lines = LineContext::default();
 
     for captures in table_block_pattern().captures_iter(source) {
         let Some(match_whole) = captures.get(0) else {
@@ -457,13 +544,11 @@ fn extract_table_block_ids_with_context(
 
                 for id_cap in loose_num_re().captures_iter(block_text) {
                     if let Some(asset_id) = id_cap.get(1) {
-                        if !is_blocked_asset_id(asset_id.as_str())
-                            && seen.insert(asset_id.as_str().to_string())
+                        if !is_blocked_asset_id(asset_id.as_str()) && seen.insert(asset_id.as_str())
                         {
                             let Some(full_match) = id_cap.get(0) else { continue };
                             let id_start = match_whole.end() + full_match.start();
-                            let line = find_line_containing(source, id_start);
-                            let var_name = extract_variable_name(line);
+                            let (_, var_name) = lines.describe(source, id_start);
                             results.push((asset_id.as_str().to_string(), hint, var_name));
                         }
                     }
@@ -474,26 +559,49 @@ fn extract_table_block_ids_with_context(
     results
 }
 
-fn find_line_containing(source: &str, index: usize) -> &str {
+/// Byte range of the line holding `index`: back to the previous `\n`, forward to
+/// the next `\n` or `\r`.
+fn line_bounds(source: &str, index: usize) -> (usize, usize) {
     let bytes = source.as_bytes();
-
-    let mut start = index;
-    while start > 0 && bytes[start - 1] != b'\n' {
-        start -= 1;
-    }
-
-    let mut end = index;
-    while end < source.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
-        end += 1;
-    }
-
+    let mut start =
+        bytes[..index].iter().rposition(|&byte| byte == b'\n').map_or(0, |newline| newline + 1);
+    let mut end = bytes[index..]
+        .iter()
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+        .map_or(bytes.len(), |offset| index + offset);
     while start > 0 && !source.is_char_boundary(start) {
         start -= 1;
     }
     while end < source.len() && !source.is_char_boundary(end) {
         end += 1;
     }
-    &source[start..end]
+    (start, end)
+}
+
+/// Category hint and variable name of the most recent line. Both depend only on
+/// the line, so ids that share a line (minified scripts, one-line tables) reuse
+/// them instead of rescanning it.
+#[derive(Default)]
+struct LineContext {
+    /// (line start, first index looked up, line end). Any later index before the
+    /// end resolves to the same line.
+    span: Option<(usize, usize, usize)>,
+    hint: Option<&'static str>,
+    variable: Option<String>,
+}
+
+impl LineContext {
+    fn describe(&mut self, source: &str, index: usize) -> (Option<&'static str>, Option<String>) {
+        let cached = self.span.is_some_and(|(_, from, end)| from <= index && index < end);
+        if !cached {
+            let (start, end) = line_bounds(source, index);
+            let line = &source[start..end];
+            self.hint = infer_category_from_line(line);
+            self.variable = extract_variable_name(line);
+            self.span = Some((start, index, end));
+        }
+        (self.hint, self.variable.clone())
+    }
 }
 
 fn is_repeating_digits(s: &str) -> bool {
@@ -523,22 +631,23 @@ fn extract_script_asset_ids_with_context(
     source: &str,
 ) -> Vec<(String, Option<&'static str>, Option<String>)> {
     let pattern = script_ref_pattern();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut results = Vec::new();
+    let mut lines = LineContext::default();
 
     for captures in pattern.captures_iter(source) {
         let Some(mat) = captures.get(1) else {
             continue;
         };
         let asset_id = mat.as_str();
-        if is_blocked_asset_id(asset_id) {
+        // Only the first occurrence of an id is reported, so later ones skip the
+        // line and context analysis entirely.
+        if is_blocked_asset_id(asset_id) || !seen.insert(asset_id) {
             continue;
         }
 
         let start = mat.start();
-        let line = find_line_containing(source, start);
-        let mut hint = infer_category_from_line(line);
-        let var_name = extract_variable_name(line);
+        let (mut hint, var_name) = lines.describe(source, start);
 
         if hint.is_none() {
             let mut context_start = start.saturating_sub(160);
@@ -553,9 +662,7 @@ fn extract_script_asset_ids_with_context(
             hint = infer_category_from_line(context);
         }
 
-        if seen.insert(asset_id.to_string()) {
-            results.push((asset_id.to_string(), hint, var_name));
-        }
+        results.push((asset_id.to_string(), hint, var_name));
     }
 
     results
@@ -593,471 +700,388 @@ fn extract_runtime_load_ids(source: &str) -> Vec<RuntimeLoadRef> {
     results
 }
 
+const CLIP_ASSET_ATTRIBUTE: &str = "__Attribute__:TrapSpooferClipAssetId";
+const ATTRIBUTE_PREFIX: &str = "__Attribute__:";
+const SCRIPT_REFS_STORE: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Category {
+    Animation,
+    Sound,
+    Image,
+    Mesh,
+}
+
+impl Category {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "animation" => Some(Self::Animation),
+            "sound" => Some(Self::Sound),
+            "image" => Some(Self::Image),
+            "mesh" => Some(Self::Mesh),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Animation => "animation",
+            Self::Sound => "sound",
+            Self::Image => "image",
+            Self::Mesh => "mesh",
+        }
+    }
+
+    /// Position in the `(animations, sounds, images, meshes, script_refs)` result.
+    const fn store(self) -> usize {
+        self as usize
+    }
+}
+
+/// One reference found in a record before it is deduplicated against earlier
+/// records. Extraction depends only on the record, so it runs in parallel.
+enum Hit {
+    Keyframe,
+    Runtime {
+        asset_id: String,
+        call_type: &'static str,
+    },
+    /// Counted per (category, token, id); later hits raise `instanceCount`.
+    Grouped {
+        category: Category,
+        asset_id: String,
+        name: Option<String>,
+        source_hint: &'static str,
+    },
+    ScriptReference {
+        asset_id: String,
+    },
+    RichText {
+        asset_id: String,
+    },
+    DeepScan {
+        asset_id: String,
+    },
+    Direct {
+        category: Category,
+        asset_id: String,
+    },
+}
+
+fn is_script_source(record: &StudioRecord) -> bool {
+    matches!(record.class_name.as_str(), "Script" | "LocalScript" | "ModuleScript")
+        && record.property == "Source"
+}
+
+fn is_blob_property(property: &str) -> bool {
+    matches!(property, "__Tags__" | "__Emotes__" | "__Accessories__")
+}
+
+fn infer_category_from_value_name(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.contains("anim") {
+        "animation"
+    } else if lower.contains("sound") || lower.contains("audio") || lower.contains("music") {
+        "sound"
+    } else if lower.contains("mesh") {
+        "mesh"
+    } else if lower.contains("image") || lower.contains("texture") || lower.contains("video") {
+        "image"
+    } else {
+        "unknown"
+    }
+}
+
+fn record_hits(record: &StudioRecord) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    if record.property == "KeyframeSequence" {
+        hits.push(Hit::Keyframe);
+    } else if is_script_source(record) || is_blob_property(&record.property) {
+        script_hits(record, &mut hits);
+    } else {
+        property_hits(record, &mut hits);
+    }
+    hits
+}
+
+fn script_hits(record: &StudioRecord, hits: &mut Vec<Hit>) {
+    let source = record.value.as_str();
+    let extracted = if is_script_source(record) {
+        // Every script pattern needs a run of at least seven digits.
+        if !may_contain_digit_run(source, 7) {
+            return;
+        }
+        for load in extract_runtime_load_ids(source) {
+            hits.push(Hit::Runtime { asset_id: load.asset_id, call_type: load.call_type });
+        }
+        let mut extracted = extract_table_block_ids_with_context(source);
+        let mut block_seen: HashSet<String> =
+            extracted.iter().map(|(id, _, _)| id.clone()).collect();
+        for (id, hint, var_name) in extract_script_asset_ids_with_context(source) {
+            if block_seen.insert(id.clone()) {
+                extracted.push((id, hint, var_name));
+            }
+        }
+        extracted
+    } else {
+        let hint = match record.property.as_str() {
+            "__Emotes__" => Some("animation"),
+            "__Accessories__" => Some("mesh"),
+            _ => None,
+        };
+        extract_script_asset_ids(source).into_iter().map(|id| (id, hint, None)).collect()
+    };
+
+    let mut explicit_tails: Option<Vec<&str>> = None;
+    for (asset_id, hint, name) in extracted {
+        if let Some(category) = hint.and_then(Category::from_name) {
+            hits.push(Hit::Grouped { category, asset_id, name, source_hint: category.as_str() });
+        } else {
+            let tails = explicit_tails.get_or_insert_with(|| explicit_reference_tails(source));
+            if tails.iter().any(|tail| tail.starts_with(asset_id.as_str())) {
+                hits.push(Hit::ScriptReference { asset_id });
+            }
+        }
+    }
+}
+
+fn property_hits(record: &StudioRecord, hits: &mut Vec<Hit>) {
+    let value = record.value.as_str();
+    let property = record.property.as_str();
+    if !value.is_empty() && property != "Source" {
+        for asset_id in extract_rich_text_asset_ids(value) {
+            hits.push(Hit::RichText { asset_id });
+        }
+        let category = infer_category_from_property(property).and_then(Category::from_name);
+        if let Some(category) = category {
+            for asset_id in extract_script_asset_ids(value) {
+                hits.push(Hit::Grouped { category, asset_id, name: None, source_hint: "embedded" });
+            }
+        }
+    }
+
+    if value.len() >= 20 && property != "Source" {
+        let attribute = property.strip_prefix(ATTRIBUTE_PREFIX);
+        let category = infer_category_from_property(property)
+            .or_else(|| attribute.map(infer_category_from_attribute_name))
+            .and_then(Category::from_name);
+        for asset_id in deep_scan_string(value) {
+            if let Some(category) = category {
+                hits.push(Hit::Grouped { category, asset_id, name: None, source_hint: "deepscan" });
+            } else {
+                hits.push(Hit::DeepScan { asset_id });
+            }
+        }
+    }
+
+    let Some(asset_id) = normalize_asset_id(value) else {
+        return;
+    };
+    let category = if let Some(attribute) = property.strip_prefix(ATTRIBUTE_PREFIX) {
+        infer_category_from_attribute_name(attribute)
+    } else if property == "Value" {
+        infer_category_from_value_name(&record.name)
+    } else {
+        infer_category_from_property(property).unwrap_or("unknown")
+    };
+    if let Some(category) = Category::from_name(category) {
+        hits.push(Hit::Direct { category, asset_id: asset_id.to_owned() });
+    } else if has_explicit_asset_reference(value, asset_id) {
+        hits.push(Hit::ScriptReference { asset_id: asset_id.to_owned() });
+    }
+}
+
+/// Deduplication namespaces. Each matches one key prefix of the original
+/// single `seen` set, so identical (token, id) pairs never collide across them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SeenKind {
+    Keyframe,
+    Runtime,
+    Script,
+    RichText,
+    DeepScan,
+    Direct(Category),
+}
+
+#[derive(Clone, Copy)]
+enum Shape<'a> {
+    Asset { name: &'a str, source_hint: Option<&'static str> },
+    Unuploaded,
+    RuntimeLoad(&'static str),
+    ScriptReference,
+    DeepScan,
+}
+
+struct StoreEntry<'a> {
+    record: &'a StudioRecord,
+    asset_id: &'a str,
+    shape: Shape<'a>,
+    instance_count: u64,
+}
+
+impl<'a> StoreEntry<'a> {
+    const fn new(record: &'a StudioRecord, asset_id: &'a str, shape: Shape<'a>) -> Self {
+        Self { record, asset_id, shape, instance_count: 1 }
+    }
+
+    fn to_json(&self) -> Value {
+        let record = self.record;
+        let asset_id = self.asset_id;
+        match self.shape {
+            Shape::Asset { name, source_hint: Some(source_hint) } => json!({
+                "kind": record.class_name,
+                "name": name,
+                "fullName": record.full_name,
+                "property": record.property,
+                "assetId": asset_id,
+                "instanceCount": self.instance_count,
+                "sourceHint": source_hint
+            }),
+            Shape::Asset { name, source_hint: None } => json!({
+                "kind": record.class_name,
+                "name": name,
+                "fullName": record.full_name,
+                "property": record.property,
+                "assetId": asset_id,
+                "instanceCount": self.instance_count
+            }),
+            Shape::Unuploaded => json!({
+                "kind": "UnuploadedAnimation",
+                "script": record.full_name,
+                "scriptType": record.class_name,
+                "assetId": null,
+                "rawUrl": null,
+                "resolvedType": "unuploaded",
+                "warning": "This animation has not been uploaded to Roblox yet and cannot be spoofed."
+            }),
+            Shape::RuntimeLoad(call_type) => json!({
+                "kind": "RuntimeLoad",
+                "script": record.full_name,
+                "scriptType": record.class_name,
+                "assetId": asset_id,
+                "rawUrl": format!("rbxassetid://{asset_id}"),
+                "resolvedType": "unknown",
+                "callType": call_type
+            }),
+            Shape::ScriptReference => json!({
+                "kind": "ScriptReference",
+                "script": record.full_name,
+                "scriptType": record.class_name,
+                "assetId": asset_id,
+                "rawUrl": format!("rbxassetid://{asset_id}"),
+                "resolvedType": "unknown"
+            }),
+            Shape::DeepScan => json!({
+                "kind": "DeepScan",
+                "script": record.full_name,
+                "scriptType": record.class_name,
+                "assetId": asset_id,
+                "rawUrl": format!("rbxassetid://{asset_id}"),
+                "resolvedType": "unknown"
+            }),
+        }
+    }
+}
+
+/// Builds the five asset stores. Per-record extraction (regexes, Luau parsing,
+/// JSON/base64 probing) runs in parallel; deduplication then walks the hits in
+/// record order, so ordering, counts and first-seen context match a serial scan.
 #[must_use]
 pub fn analyze_records(
     records: &[StudioRecord],
 ) -> (AssetStore, AssetStore, AssetStore, AssetStore, AssetStore) {
-    let mut animations = AssetStore::completed();
-    let mut sounds = AssetStore::completed();
-    let mut images = AssetStore::completed();
-    let mut meshes = AssetStore::completed();
-    let mut script_refs = AssetStore::completed();
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
-    let mut seen_instance_tokens: HashSet<(String, String, String)> = HashSet::new();
+    let hits: Vec<(usize, Hit)> = records
+        .par_iter()
+        .enumerate()
+        .filter(|(_, record)| record.property != CLIP_ASSET_ATTRIBUTE)
+        .flat_map_iter(|(index, record)| {
+            record_hits(record).into_iter().map(move |hit| (index, hit))
+        })
+        .collect();
 
-    let mut category_id_indices: HashMap<(&'static str, String, String), usize> = HashMap::new();
-
-    for record in
-        records.iter().filter(|record| record.property != "__Attribute__:TrapSpooferClipAssetId")
-    {
-        if record.property == "KeyframeSequence" {
-            if seen.insert(("kf".into(), record.token.clone(), record.full_name.clone())) {
-                script_refs.assets.push(json!({
-                    "kind": "UnuploadedAnimation",
-                    "script": record.full_name,
-                    "scriptType": record.class_name,
-                    "assetId": null,
-                    "rawUrl": null,
-                    "resolvedType": "unuploaded",
-                    "warning": "This animation has not been uploaded to Roblox yet and cannot be spoofed."
-                }));
-            }
-            continue;
-        }
-
-        let is_script =
-            matches!(record.class_name.as_str(), "Script" | "LocalScript" | "ModuleScript")
-                && record.property == "Source";
-
-        if is_script
-            || matches!(record.property.as_str(), "__Tags__" | "__Emotes__" | "__Accessories__")
-        {
-            if is_script {
-                for rt in extract_runtime_load_ids(&record.value) {
-                    let key = ("runtime".to_string(), record.token.clone(), rt.asset_id.clone());
-                    if seen.insert(key) {
-                        script_refs.assets.push(json!({
-                            "kind": "RuntimeLoad",
-                            "script": record.full_name,
-                            "scriptType": record.class_name,
-                            "assetId": rt.asset_id,
-                            "rawUrl": format!("rbxassetid://{}", rt.asset_id),
-                            "resolvedType": "unknown",
-                            "callType": rt.call_type
-                        }));
-                    }
+    let mut stores: [Vec<StoreEntry<'_>>; 5] = Default::default();
+    let mut seen: HashSet<(SeenKind, &str, &str)> = HashSet::new();
+    let mut grouped: HashMap<(Category, &str, &str), usize> = HashMap::new();
+    for (index, hit) in &hits {
+        let record = &records[*index];
+        let token = record.token.as_str();
+        match hit {
+            Hit::Keyframe => {
+                if seen.insert((SeenKind::Keyframe, token, record.full_name.as_str())) {
+                    stores[SCRIPT_REFS_STORE].push(StoreEntry::new(record, "", Shape::Unuploaded));
                 }
             }
-
-            let all_extracted = if is_script {
-                let mut table_extracted = extract_table_block_ids_with_context(&record.value);
-                let line_extracted = extract_script_asset_ids_with_context(&record.value);
-                let mut block_seen: HashSet<String> =
-                    table_extracted.iter().map(|(id, _, _)| id.clone()).collect();
-                for (id, hint, var_name) in line_extracted {
-                    if block_seen.insert(id.clone()) {
-                        table_extracted.push((id, hint, var_name));
-                    }
-                }
-                table_extracted
-            } else if record.property == "__Emotes__" {
-                extract_script_asset_ids(&record.value)
-                    .into_iter()
-                    .map(|id| (id.clone(), Some("animation"), None))
-                    .collect()
-            } else if record.property == "__Accessories__" {
-                extract_script_asset_ids(&record.value)
-                    .into_iter()
-                    .map(|id| (id.clone(), Some("mesh"), None))
-                    .collect()
-            } else {
-                extract_script_asset_ids(&record.value)
-                    .into_iter()
-                    .map(|id| (id.clone(), None, None))
-                    .collect()
-            };
-
-            for (asset_id, hint, var_name) in all_extracted {
-                match hint {
-                    Some("animation") => {
-                        use std::collections::hash_map::Entry;
-                        match category_id_indices.entry((
-                            "animation",
-                            record.token.clone(),
-                            asset_id.clone(),
-                        )) {
-                            Entry::Vacant(e) => {
-                                e.insert(animations.assets.len());
-                                animations.assets.push(json!({
-                                    "kind": record.class_name,
-                                    "name": var_name.clone().unwrap_or_else(|| record.name.clone()),
-                                    "fullName": record.full_name,
-                                    "property": record.property,
-                                    "assetId": asset_id,
-                                    "instanceCount": 1,
-                                    "sourceHint": "animation"
-                                }));
-                            }
-                            Entry::Occupied(e) => {
-                                if let Some(existing) = animations.assets.get_mut(*e.get()) {
-                                    existing["instanceCount"] =
-                                        json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    Some("sound") => {
-                        use std::collections::hash_map::Entry;
-                        match category_id_indices.entry((
-                            "sound",
-                            record.token.clone(),
-                            asset_id.clone(),
-                        )) {
-                            Entry::Vacant(e) => {
-                                e.insert(sounds.assets.len());
-                                sounds.assets.push(json!({
-                                    "kind": record.class_name,
-                                    "name": var_name.clone().unwrap_or_else(|| record.name.clone()),
-                                    "fullName": record.full_name,
-                                    "property": record.property,
-                                    "assetId": asset_id,
-                                    "instanceCount": 1,
-                                    "sourceHint": "sound"
-                                }));
-                            }
-                            Entry::Occupied(e) => {
-                                if let Some(existing) = sounds.assets.get_mut(*e.get()) {
-                                    existing["instanceCount"] =
-                                        json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    Some("image") => {
-                        use std::collections::hash_map::Entry;
-                        match category_id_indices.entry((
-                            "image",
-                            record.token.clone(),
-                            asset_id.clone(),
-                        )) {
-                            Entry::Vacant(e) => {
-                                e.insert(images.assets.len());
-                                images.assets.push(json!({
-                                    "kind": record.class_name,
-                                    "name": var_name.clone().unwrap_or_else(|| record.name.clone()),
-                                    "fullName": record.full_name,
-                                    "property": record.property,
-                                    "assetId": asset_id,
-                                    "instanceCount": 1,
-                                    "sourceHint": "image"
-                                }));
-                            }
-                            Entry::Occupied(e) => {
-                                if let Some(existing) = images.assets.get_mut(*e.get()) {
-                                    existing["instanceCount"] =
-                                        json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    Some("mesh") => {
-                        use std::collections::hash_map::Entry;
-                        match category_id_indices.entry((
-                            "mesh",
-                            record.token.clone(),
-                            asset_id.clone(),
-                        )) {
-                            Entry::Vacant(e) => {
-                                e.insert(meshes.assets.len());
-                                meshes.assets.push(json!({
-                                    "kind": record.class_name,
-                                    "name": var_name.clone().unwrap_or_else(|| record.name.clone()),
-                                    "fullName": record.full_name,
-                                    "property": record.property,
-                                    "assetId": asset_id,
-                                    "instanceCount": 1,
-                                    "sourceHint": "mesh"
-                                }));
-                            }
-                            Entry::Occupied(e) => {
-                                if let Some(existing) = meshes.assets.get_mut(*e.get()) {
-                                    existing["instanceCount"] =
-                                        json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                if has_explicit_asset_reference(&record.value, &asset_id)
-                    && seen.insert(("script".to_string(), record.token.clone(), asset_id.clone()))
-                {
-                    script_refs.assets.push(json!({
-                        "kind": "ScriptReference",
-                        "script": record.full_name,
-                        "scriptType": record.class_name,
-                        "assetId": asset_id,
-                        "rawUrl": format!("rbxassetid://{asset_id}"),
-                        "resolvedType": "unknown"
-                    }));
+            Hit::Runtime { asset_id, call_type } => {
+                if seen.insert((SeenKind::Runtime, token, asset_id.as_str())) {
+                    let shape = Shape::RuntimeLoad(call_type);
+                    stores[SCRIPT_REFS_STORE].push(StoreEntry::new(record, asset_id, shape));
                 }
             }
-            continue;
-        }
-
-        if !record.value.is_empty()
-            && record.property != "Source"
-            && !matches!(record.property.as_str(), "__Tags__" | "__Emotes__" | "__Accessories__")
-        {
-            for asset_id in extract_rich_text_asset_ids(&record.value) {
-                if seen.insert(("richtext".to_string(), record.token.clone(), asset_id.clone())) {
-                    images.assets.push(json!({
-                        "kind": record.class_name,
-                        "name": record.name.clone(),
-                        "fullName": record.full_name,
-                        "property": record.property,
-                        "assetId": asset_id,
-                        "instanceCount": 1,
-                        "sourceHint": "richtext"
-                    }));
-                }
-            }
-
-            for asset_id in extract_script_asset_ids(&record.value) {
-                if let Some(category) = infer_category_from_property(&record.property) {
-                    use std::collections::hash_map::Entry;
-                    match category_id_indices.entry((
-                        category,
-                        record.token.clone(),
-                        asset_id.clone(),
-                    )) {
-                        Entry::Vacant(e) => {
-                            let store = match category {
-                                "animation" => &mut animations,
-                                "sound" => &mut sounds,
-                                "image" => &mut images,
-                                "mesh" => &mut meshes,
-                                _ => continue,
-                            };
-                            e.insert(store.assets.len());
-                            store.assets.push(json!({
-                                "kind": record.class_name,
-                                "name": record.name.clone(),
-                                "fullName": record.full_name,
-                                "property": record.property,
-                                "assetId": asset_id,
-                                "instanceCount": 1,
-                                "sourceHint": "embedded"
-                            }));
-                        }
-                        Entry::Occupied(e) => {
-                            let store = match category {
-                                "animation" => &mut animations,
-                                "sound" => &mut sounds,
-                                "image" => &mut images,
-                                "mesh" => &mut meshes,
-                                _ => continue,
-                            };
-                            if let Some(existing) = store.assets.get_mut(*e.get()) {
-                                existing["instanceCount"] =
-                                    json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
-                            }
+            Hit::Grouped { category, asset_id, name, source_hint } => {
+                let store = &mut stores[category.store()];
+                match grouped.entry((*category, token, asset_id.as_str())) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(store.len());
+                        let name = name.as_deref().unwrap_or(record.name.as_str());
+                        let shape = Shape::Asset { name, source_hint: Some(*source_hint) };
+                        store.push(StoreEntry::new(record, asset_id, shape));
+                    }
+                    Entry::Occupied(slot) => {
+                        if let Some(existing) = store.get_mut(*slot.get()) {
+                            existing.instance_count += 1;
                         }
                     }
                 }
             }
-        }
-
-        if record.value.len() >= 20
-            && record.property != "Source"
-            && !matches!(record.property.as_str(), "__Tags__" | "__Emotes__" | "__Accessories__")
-        {
-            for asset_id in deep_scan_string(&record.value) {
-                let category = infer_category_from_property(&record.property)
-                    .or_else(|| {
-                        if record.property.starts_with("__Attribute__:") {
-                            Some(infer_category_from_attribute_name(
-                                &record.property["__Attribute__:".len()..],
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                    .filter(|cat| *cat != "unknown");
-
-                if let Some(category) = category {
-                    use std::collections::hash_map::Entry;
-                    match category_id_indices.entry((
-                        category,
-                        record.token.clone(),
-                        asset_id.clone(),
-                    )) {
-                        Entry::Vacant(e) => {
-                            let store = match category {
-                                "animation" => &mut animations,
-                                "sound" => &mut sounds,
-                                "image" => &mut images,
-                                "mesh" => &mut meshes,
-                                _ => continue,
-                            };
-                            e.insert(store.assets.len());
-                            store.assets.push(json!({
-                                "kind": record.class_name,
-                                "name": record.name.clone(),
-                                "fullName": record.full_name,
-                                "property": record.property,
-                                "assetId": asset_id,
-                                "instanceCount": 1,
-                                "sourceHint": "deepscan"
-                            }));
-                        }
-                        Entry::Occupied(e) => {
-                            let store = match category {
-                                "animation" => &mut animations,
-                                "sound" => &mut sounds,
-                                "image" => &mut images,
-                                "mesh" => &mut meshes,
-                                _ => continue,
-                            };
-                            if let Some(existing) = store.assets.get_mut(*e.get()) {
-                                existing["instanceCount"] =
-                                    json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if seen.insert(("deepscan".to_string(), record.token.clone(), asset_id.clone())) {
-                    script_refs.assets.push(json!({
-                        "kind": "DeepScan",
-                        "script": record.full_name,
-                        "scriptType": record.class_name,
-                        "assetId": asset_id,
-                        "rawUrl": format!("rbxassetid://{asset_id}"),
-                        "resolvedType": "unknown"
-                    }));
+            Hit::ScriptReference { asset_id } => {
+                if seen.insert((SeenKind::Script, token, asset_id.as_str())) {
+                    let shape = Shape::ScriptReference;
+                    stores[SCRIPT_REFS_STORE].push(StoreEntry::new(record, asset_id, shape));
                 }
             }
-        }
-
-        let Some(asset_id) = normalize_asset_id(&record.value) else {
-            continue;
-        };
-        let category = if record.property.starts_with("__Attribute__:") {
-            infer_category_from_attribute_name(&record.property["__Attribute__:".len()..])
-        } else if record.property == "Value" {
-            let lower = record.name.to_lowercase();
-            if lower.contains("anim") {
-                "animation"
-            } else if lower.contains("sound") || lower.contains("audio") || lower.contains("music")
-            {
-                "sound"
-            } else if lower.contains("mesh") {
-                "mesh"
-            } else if lower.contains("image")
-                || lower.contains("texture")
-                || lower.contains("video")
-            {
-                "image"
-            } else {
-                "unknown"
-            }
-        } else {
-            infer_category_from_property(&record.property).unwrap_or("unknown")
-        };
-        if category.is_empty() {
-            continue;
-        }
-
-        if category == "unknown" {
-            if has_explicit_asset_reference(&record.value, asset_id)
-                && seen.insert(("script".to_string(), record.token.clone(), asset_id.to_string()))
-            {
-                script_refs.assets.push(json!({
-                    "kind": "ScriptReference",
-                    "script": record.full_name,
-                    "scriptType": record.class_name,
-                    "assetId": asset_id,
-                    "rawUrl": format!("rbxassetid://{asset_id}"),
-                    "resolvedType": "unknown"
-                }));
-            }
-            continue;
-        }
-
-        if !seen.insert((category.to_string(), record.token.clone(), asset_id.to_string())) {
-            let store = match category {
-                "animation" => &mut animations,
-                "sound" => &mut sounds,
-                "image" => &mut images,
-                "mesh" => &mut meshes,
-                _ => continue,
-            };
-            if let Some(last) = store.assets.iter_mut().find(|a| a["assetId"] == asset_id) {
-                if seen_instance_tokens.insert((
-                    category.to_string(),
-                    asset_id.to_string(),
-                    record.token.clone(),
-                )) {
-                    last["instanceCount"] = json!(last["instanceCount"].as_u64().unwrap_or(1) + 1);
+            Hit::RichText { asset_id } => {
+                if seen.insert((SeenKind::RichText, token, asset_id.as_str())) {
+                    let shape = Shape::Asset { name: &record.name, source_hint: Some("richtext") };
+                    stores[Category::Image.store()].push(StoreEntry::new(record, asset_id, shape));
                 }
             }
-            continue;
-        }
-        seen_instance_tokens.insert((
-            category.to_string(),
-            asset_id.to_string(),
-            record.token.clone(),
-        ));
-        let asset = json!({
-            "kind": record.class_name,
-            "name": record.name.clone(),
-            "fullName": record.full_name,
-            "property": record.property,
-            "assetId": asset_id,
-            "instanceCount": 1
-        });
-        match category {
-            "animation" => animations.assets.push(asset),
-            "sound" => sounds.assets.push(asset),
-            "image" => images.assets.push(asset),
-            "mesh" => meshes.assets.push(asset),
-            _ => {}
+            Hit::DeepScan { asset_id } => {
+                if seen.insert((SeenKind::DeepScan, token, asset_id.as_str())) {
+                    let shape = Shape::DeepScan;
+                    stores[SCRIPT_REFS_STORE].push(StoreEntry::new(record, asset_id, shape));
+                }
+            }
+            // A repeated (category, token, id) pair never raised the count, so only
+            // the first one is kept.
+            Hit::Direct { category, asset_id } => {
+                if seen.insert((SeenKind::Direct(*category), token, asset_id.as_str())) {
+                    let shape = Shape::Asset { name: &record.name, source_hint: None };
+                    stores[category.store()].push(StoreEntry::new(record, asset_id, shape));
+                }
+            }
         }
     }
 
+    let [animations, sounds, images, meshes, script_refs] = stores.map(|entries| AssetStore {
+        assets: entries.par_iter().map(StoreEntry::to_json).collect(),
+        ..AssetStore::completed()
+    });
     (animations, sounds, images, meshes, script_refs)
 }
 
-fn path_matches_target(target: &str, record_full_name: &str) -> bool {
-    let t = target.trim();
-    let r = record_full_name.trim();
-    if t == r {
-        return true;
+/// Instance path as `targetPaths` matching compares it: trimmed, `/` turned into
+/// `.`, leading `game.` segments removed.
+fn clean_target_path(path: &str) -> String {
+    path.trim().replace('/', ".").trim_start_matches("game.").to_owned()
+}
+
+/// Both sides already cleaned. Equal raw or dotted paths are also equal once
+/// cleaned, so comparing cleaned paths covers every earlier shortcut.
+fn cleaned_paths_match(target: &str, record: &str) -> bool {
+    if target.is_empty() || record.is_empty() {
+        return target == record;
     }
-    let norm_target = t.replace('/', ".");
-    let norm_record = r.replace('/', ".");
-    if norm_target == norm_record {
-        return true;
-    }
-    let t_clean = norm_target.trim_start_matches("game.");
-    let r_clean = norm_record.trim_start_matches("game.");
-    if t_clean == r_clean {
-        return true;
-    }
-    if !t_clean.is_empty()
-        && !r_clean.is_empty()
-        && (t_clean.ends_with(r_clean) || r_clean.ends_with(t_clean))
-    {
-        return true;
-    }
-    false
+    target.ends_with(record) || record.ends_with(target)
 }
 
 /// Read-only replacement preview: what `plan_patches` would touch, without queueing anything.
@@ -1154,186 +1178,231 @@ pub fn preview_patches(records: &[StudioRecord], mappings: &[Value], batch_size:
     })
 }
 
-#[must_use]
-pub fn plan_patches(records: &[StudioRecord], mappings: &[Value]) -> Vec<Value> {
-    let mapping_map: HashMap<&str, &str> = mappings
-        .iter()
-        .filter_map(|mapping| {
-            Some((mapping.get("originalId")?.as_str()?, mapping.get("newId")?.as_str()?))
-        })
-        .collect();
+/// Maps an original id (or local URI) to its replacement.
+trait IdLookup {
+    fn new_id(&self, original: &str) -> Option<&str>;
+}
 
-    let mapping_targets: HashMap<&str, Vec<&str>> = mappings
-        .iter()
-        .filter_map(|mapping| {
-            let orig = mapping.get("originalId")?.as_str()?;
-            let targets = mapping
-                .get("targetPaths")
-                .and_then(|t| t.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
-                .unwrap_or_default();
-            Some((orig, targets))
-        })
-        .collect();
+impl IdLookup for HashMap<&str, &str> {
+    fn new_id(&self, original: &str) -> Option<&str> {
+        self.get(original).copied()
+    }
+}
 
-    let is_path_allowed = |asset_id: &str, record_full_name: &str| -> bool {
-        match mapping_targets.get(asset_id) {
+/// Mappings indexed once per plan. Later duplicates win, like collecting into a map.
+struct MappingIndex<'m> {
+    new_ids: HashMap<&'m str, &'m str>,
+    /// Cleaned `targetPaths` per original id, also taken from mappings without `newId`.
+    targets: HashMap<&'m str, Vec<String>>,
+    /// Some id applies everywhere, so every record has at least one usable mapping.
+    any_unrestricted: bool,
+    any_restricted: bool,
+}
+
+impl<'m> MappingIndex<'m> {
+    fn new(mappings: &'m [Value]) -> Self {
+        let new_ids: HashMap<&str, &str> = mappings
+            .iter()
+            .filter_map(|mapping| {
+                Some((mapping.get("originalId")?.as_str()?, mapping.get("newId")?.as_str()?))
+            })
+            .collect();
+        let targets: HashMap<&str, Vec<String>> = mappings
+            .iter()
+            .filter_map(|mapping| {
+                let original = mapping.get("originalId")?.as_str()?;
+                let targets = mapping
+                    .get("targetPaths")
+                    .and_then(Value::as_array)
+                    .map(|paths| {
+                        paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(clean_target_path)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Some((original, targets))
+            })
+            .collect();
+        let any_unrestricted = new_ids.keys().any(|id| targets.get(id).is_none_or(Vec::is_empty));
+        let any_restricted = targets.values().any(|paths| !paths.is_empty());
+        Self { new_ids, targets, any_unrestricted, any_restricted }
+    }
+
+    /// `record_path` is already cleaned with `clean_target_path`.
+    fn allows(&self, asset_id: &str, record_path: &str) -> bool {
+        match self.targets.get(asset_id) {
             Some(targets) if !targets.is_empty() => {
-                targets.iter().any(|target| path_matches_target(target, record_full_name))
+                targets.iter().any(|target| cleaned_paths_match(target, record_path))
             }
             _ => true,
         }
+    }
+
+    fn allows_full_name(&self, asset_id: &str, full_name: &str) -> bool {
+        match self.targets.get(asset_id) {
+            Some(targets) if !targets.is_empty() => {
+                let record_path = clean_target_path(full_name);
+                targets.iter().any(|target| cleaned_paths_match(target, &record_path))
+            }
+            _ => true,
+        }
+    }
+
+    fn any_allowed(&self, record_path: &str) -> bool {
+        self.any_unrestricted || self.new_ids.keys().any(|id| self.allows(id, record_path))
+    }
+}
+
+/// The mappings one record may use, checked per id instead of copying the
+/// filtered mapping table for every script.
+struct RecordLookup<'i, 'm> {
+    index: &'i MappingIndex<'m>,
+    path: String,
+}
+
+impl IdLookup for RecordLookup<'_, '_> {
+    fn new_id(&self, original: &str) -> Option<&str> {
+        let new_id = self.index.new_ids.get(original).copied()?;
+        self.index.allows(original, &self.path).then_some(new_id)
+    }
+}
+
+enum PlannedPatch<'a> {
+    Patch(Value),
+    MeshPart {
+        record: &'a StudioRecord,
+        is_texture: bool,
+        new_id: &'a str,
+        expected: Option<&'a str>,
+    },
+}
+
+fn plan_record<'a>(record: &'a StudioRecord, index: &MappingIndex<'a>) -> Option<PlannedPatch<'a>> {
+    let blob_action = match record.property.as_str() {
+        "Source" => Some("replaceScriptSource"),
+        "__Tags__" => Some("replaceTags"),
+        "__Emotes__" => Some("replaceEmotes"),
+        "__Accessories__" => Some("replaceAccessories"),
+        _ => None,
     };
-
-    let mut patches = Vec::new();
-    let mut mesh_patches: HashMap<String, Value> = HashMap::new();
-
-    let bounded_re_cache: HashMap<&str, Regex> = mapping_map
-        .keys()
-        .filter_map(|id| {
-            let pattern = format!(r"(?<![0-9]){}(?![0-9])", regex::escape(id));
-            #[allow(clippy::unwrap_used)]
-            Regex::new(&pattern).ok().map(|re| (*id, re))
-        })
-        .collect();
-
-    for record in
-        records.iter().filter(|record| record.property != "__Attribute__:TrapSpooferClipAssetId")
-    {
-        if matches!(
-            record.property.as_str(),
-            "Source" | "__Tags__" | "__Emotes__" | "__Accessories__"
-        ) {
-            let filtered_mappings: HashMap<&str, &str> = mapping_map
-                .iter()
-                .filter(|(orig, _)| is_path_allowed(orig, &record.full_name))
-                .map(|(k, v)| (*k, *v))
-                .collect();
-            if filtered_mappings.is_empty() {
-                continue;
-            }
-            let rewritten = replace_script_asset_ids(&record.value, &filtered_mappings);
-            if let std::borrow::Cow::Owned(rewritten) = rewritten {
-                let action = match record.property.as_str() {
-                    "Source" => "replaceScriptSource",
-                    "__Tags__" => "replaceTags",
-                    "__Emotes__" => "replaceEmotes",
-                    "__Accessories__" => "replaceAccessories",
-                    _ => unreachable!(),
-                };
-                patches.push(json!({
-                    "action": action,
-                    "token": record.token,
-                    "fullName": record.full_name,
-                    "value": rewritten
-                }));
-                if record.property == "Source"
-                    && super::local_references::local_uri_pattern()
-                        .find_iter(&record.value)
-                        .any(|uri| filtered_mappings.contains_key(uri.as_str()))
-                {
-                    if let Some(patch) = patches.last_mut() {
-                        patch["expectedValue"] = json!(record.value);
-                    }
-                }
-            }
-            continue;
+    if let Some(action) = blob_action {
+        let record_path =
+            if index.any_restricted { clean_target_path(&record.full_name) } else { String::new() };
+        let lookup = RecordLookup { index, path: record_path };
+        if !index.any_allowed(&lookup.path) {
+            return None;
         }
-
-        let is_local = super::local_references::is_local_asset_uri(&record.value);
-        let Some(asset_id) = (if is_local {
-            Some(record.value.as_str())
-        } else {
-            normalize_asset_id(&record.value)
-        }) else {
-            continue;
+        let Cow::Owned(rewritten) = replace_script_asset_ids(&record.value, &lookup) else {
+            return None;
         };
-        let Some(new_id) = mapping_map.get(&asset_id) else {
-            continue;
-        };
-
-        if !is_path_allowed(asset_id, &record.full_name) {
-            continue;
-        }
-        let local_value = if is_local {
-            let Some(id) = normalize_asset_id(new_id) else { continue };
-            Some(format!("rbxassetid://{id}"))
-        } else {
-            None
-        };
-
-        if record.class_name == "MeshPart"
-            && matches!(
-                record.property.as_str(),
-                "MeshId" | "MeshContent" | "TextureID" | "TextureId"
-            )
+        let mut patch = json!({
+            "action": action,
+            "token": record.token,
+            "fullName": record.full_name,
+            "value": rewritten
+        });
+        if record.property == "Source"
+            && super::local_references::local_uri_pattern()
+                .find_iter(&record.value)
+                .any(|uri| lookup.new_id(uri.as_str()).is_some())
         {
-            let patch = mesh_patches.entry(record.token.clone()).or_insert_with(|| {
-                json!({
-                    "action": "replaceMeshPart",
-                    "token": record.token,
-                    "fullName": record.full_name
-                })
-            });
-            let is_texture = matches!(record.property.as_str(), "TextureID" | "TextureId");
-            patch[if is_texture { "textureId" } else { "meshId" }] =
-                Value::String((*new_id).to_string());
-            if is_local {
-                patch[if is_texture { "expectedTextureId" } else { "expectedMeshId" }] =
-                    json!(record.value);
-            }
-            continue;
+            patch["expectedValue"] = json!(record.value);
         }
+        return Some(PlannedPatch::Patch(patch));
+    }
 
-        let do_bounded_replace = |value: &str| -> String {
-            if let Some(local_value) = &local_value {
-                return local_value.clone();
-            }
-            bounded_re_cache
-                .get(asset_id)
-                .map(|re| re.replace_all(value, *new_id).into_owned())
-                .unwrap_or_else(|| value.replace(asset_id, new_id))
+    let is_local = super::local_references::is_local_asset_uri(&record.value);
+    let asset_id =
+        if is_local { record.value.as_str() } else { normalize_asset_id(&record.value)? };
+    let new_id = index.new_ids.get(asset_id).copied()?;
+    if !index.allows_full_name(asset_id, &record.full_name) {
+        return None;
+    }
+    let local_value =
+        if is_local { Some(format!("rbxassetid://{}", normalize_asset_id(new_id)?)) } else { None };
+
+    if record.class_name == "MeshPart"
+        && matches!(record.property.as_str(), "MeshId" | "MeshContent" | "TextureID" | "TextureId")
+    {
+        return Some(PlannedPatch::MeshPart {
+            record,
+            is_texture: matches!(record.property.as_str(), "TextureID" | "TextureId"),
+            new_id,
+            expected: is_local.then_some(record.value.as_str()),
+        });
+    }
+
+    // Plain substring replacement: the digit-bounded regexes this once tried to
+    // build use look-around, which the regex crate rejects, so they never applied.
+    let replaced = local_value.unwrap_or_else(|| record.value.replace(asset_id, new_id));
+    let mut patch = if let Some(attribute) = record.property.strip_prefix(ATTRIBUTE_PREFIX) {
+        let value = if replaced.chars().all(|c| c.is_ascii_digit()) {
+            Value::Number(replaced.parse::<u64>().unwrap_or(0).into())
+        } else {
+            Value::String(replaced)
         };
-
-        if record.property.starts_with("__Attribute__:") {
-            let attr_name = &record.property["__Attribute__:".len()..];
-            let replaced_str = do_bounded_replace(&record.value);
-            let replaced_val = if replaced_str.chars().all(|c| c.is_ascii_digit()) {
-                #[allow(clippy::unwrap_used)]
-                Value::Number(replaced_str.parse::<u64>().unwrap_or(0).into())
-            } else {
-                Value::String(replaced_str)
-            };
-            patches.push(json!({
-                "action": "replaceAttribute",
-                "token": record.token,
-                "fullName": record.full_name,
-                "property": attr_name,
-                "value": replaced_val
-            }));
-            if is_local {
-                if let Some(patch) = patches.last_mut() {
-                    patch["expectedValue"] = json!(record.value);
-                }
-            }
-            continue;
-        }
-
-        patches.push(json!({
+        json!({
+            "action": "replaceAttribute",
+            "token": record.token,
+            "fullName": record.full_name,
+            "property": attribute,
+            "value": value
+        })
+    } else {
+        json!({
             "action": "setProperty",
             "token": record.token,
             "fullName": record.full_name,
             "property": record.property,
-            "value": do_bounded_replace(&record.value)
-        }));
-        if is_local {
-            if let Some(patch) = patches.last_mut() {
-                patch["expectedValue"] = json!(record.value);
+            "value": replaced
+        })
+    };
+    if is_local {
+        patch["expectedValue"] = json!(record.value);
+    }
+    Some(PlannedPatch::Patch(patch))
+}
+
+/// Plans every replacement. Records are planned in parallel and merged in
+/// record order; mesh part patches keep the order their instances first appear.
+#[must_use]
+pub fn plan_patches(records: &[StudioRecord], mappings: &[Value]) -> Vec<Value> {
+    let index = MappingIndex::new(mappings);
+    let planned: Vec<PlannedPatch<'_>> = records
+        .par_iter()
+        .filter(|record| record.property != CLIP_ASSET_ATTRIBUTE)
+        .filter_map(|record| plan_record(record, &index))
+        .collect();
+
+    let mut patches = Vec::new();
+    let mut mesh_patches: Vec<Value> = Vec::new();
+    let mut mesh_slots: HashMap<&str, usize> = HashMap::new();
+    for planned_patch in planned {
+        match planned_patch {
+            PlannedPatch::Patch(patch) => patches.push(patch),
+            PlannedPatch::MeshPart { record, is_texture, new_id, expected } => {
+                let slot = *mesh_slots.entry(record.token.as_str()).or_insert_with(|| {
+                    mesh_patches.push(json!({
+                        "action": "replaceMeshPart",
+                        "token": record.token,
+                        "fullName": record.full_name
+                    }));
+                    mesh_patches.len() - 1
+                });
+                let patch = &mut mesh_patches[slot];
+                patch[if is_texture { "textureId" } else { "meshId" }] =
+                    Value::String(new_id.to_owned());
+                if let Some(expected) = expected {
+                    patch[if is_texture { "expectedTextureId" } else { "expectedMeshId" }] =
+                        json!(expected);
+                }
             }
         }
     }
 
-    patches.extend(mesh_patches.into_values());
+    patches.extend(mesh_patches);
     patches.truncate(100_000);
     patches
 }
@@ -1358,9 +1427,25 @@ fn normalize_asset_id(value: &str) -> Option<&str> {
     (!is_blocked_asset_id(asset_id)).then_some(asset_id)
 }
 
+/// Ids in first-seen order without duplicates.
+#[derive(Default)]
+struct UniqueIds {
+    ids: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl UniqueIds {
+    fn insert(&mut self, id: &str) {
+        if !self.seen.contains(id) {
+            self.seen.insert(id.to_owned());
+            self.ids.push(id.to_owned());
+        }
+    }
+}
+
 fn extract_script_asset_ids(source: &str) -> Vec<String> {
     struct AstExtractor {
-        ids: HashSet<String>,
+        ids: UniqueIds,
     }
 
     impl full_moon::visitors::Visitor for AstExtractor {
@@ -1370,7 +1455,7 @@ fn extract_script_asset_ids(source: &str) -> Vec<String> {
             for captures in pattern.captures_iter(&text) {
                 if let Some(asset_id) = captures.get(1) {
                     if !is_blocked_asset_id(asset_id.as_str()) {
-                        self.ids.insert(asset_id.as_str().to_string());
+                        self.ids.insert(asset_id.as_str());
                     }
                 }
             }
@@ -1383,42 +1468,52 @@ fn extract_script_asset_ids(source: &str) -> Vec<String> {
                 && !is_repeating_digits(&text)
                 && !is_blocked_asset_id(&text)
             {
-                self.ids.insert(text);
+                self.ids.insert(&text);
             }
         }
     }
 
-    if let Ok(ast) = full_moon::parse(source) {
-        let mut extractor = AstExtractor { ids: HashSet::new() };
-        full_moon::visitors::Visitor::visit_ast(&mut extractor, &ast);
-        return extractor.ids.into_iter().collect();
+    // Both the syntax tree and the regex fallback only report runs of 7+ digits.
+    if !may_contain_digit_run(source, 7) {
+        return Vec::new();
+    }
+    if !cannot_parse_as_luau(source) {
+        if let Ok(ast) = full_moon::parse(source) {
+            let mut extractor = AstExtractor { ids: UniqueIds::default() };
+            full_moon::visitors::Visitor::visit_ast(&mut extractor, &ast);
+            return extractor.ids.ids;
+        }
     }
 
     let pattern = script_ref_pattern();
-    let mut ids = HashSet::new();
+    let mut ids = UniqueIds::default();
     for captures in pattern.captures_iter(source) {
         if let Some(asset_id) = captures.get(1) {
             if !is_blocked_asset_id(asset_id.as_str()) {
-                ids.insert(asset_id.as_str().to_string());
+                ids.insert(asset_id.as_str());
             }
         }
     }
-    ids.into_iter().collect()
+    ids.ids
 }
 
-fn replace_script_asset_ids<'a>(
+fn replace_script_asset_ids<'a, L: IdLookup + ?Sized>(
     source: &'a str,
-    mappings: &HashMap<&str, &str>,
-) -> std::borrow::Cow<'a, str> {
+    mappings: &L,
+) -> Cow<'a, str> {
     let mut rewritten = String::new();
     let mut end = 0;
     for found in super::local_references::local_uri_pattern().find_iter(source) {
+        if rewritten.capacity() == 0 {
+            rewritten.reserve(source.len());
+        }
         rewritten
             .push_str(&replace_numeric_script_asset_ids(&source[end..found.start()], mappings));
         let uri = found.as_str();
         if super::local_references::is_local_asset_uri(uri) {
-            if let Some(id) = mappings.get(uri).and_then(|value| normalize_asset_id(value)) {
-                rewritten.push_str(&format!("rbxassetid://{id}"));
+            if let Some(id) = mappings.new_id(uri).and_then(normalize_asset_id) {
+                rewritten.push_str("rbxassetid://");
+                rewritten.push_str(id);
             } else {
                 rewritten.push_str(uri);
             }
@@ -1432,23 +1527,36 @@ fn replace_script_asset_ids<'a>(
     }
     rewritten.push_str(&replace_numeric_script_asset_ids(&source[end..], mappings));
     if rewritten == source {
-        std::borrow::Cow::Borrowed(source)
+        Cow::Borrowed(source)
     } else {
-        std::borrow::Cow::Owned(rewritten)
+        Cow::Owned(rewritten)
     }
 }
 
-fn replace_numeric_script_asset_ids<'a>(
-    source: &'a str,
-    mappings: &HashMap<&str, &str>,
-) -> std::borrow::Cow<'a, str> {
-    script_rewrite_pattern().replace_all(source, |captures: &Captures<'_>| {
-        let prefix = captures.get(1).map_or("", |item| item.as_str());
+/// Appends each rewritten match straight into the output buffer.
+struct MappedIdReplacer<'l, L: ?Sized> {
+    mappings: &'l L,
+}
+
+impl<L: IdLookup + ?Sized> regex::Replacer for MappedIdReplacer<'_, L> {
+    fn replace_append(&mut self, captures: &Captures<'_>, dst: &mut String) {
         let asset_id = captures.get(2).map_or("", |item| item.as_str());
-        mappings
-            .get(asset_id)
-            .map_or_else(|| captures[0].to_string(), |new_id| format!("{prefix}{new_id}"))
-    })
+        if let Some(new_id) = self.mappings.new_id(asset_id) {
+            dst.push_str(captures.get(1).map_or("", |item| item.as_str()));
+            dst.push_str(new_id);
+        } else {
+            dst.push_str(captures.get(0).map_or("", |item| item.as_str()));
+        }
+    }
+}
+
+/// Like `Regex::replace_all`, the result is owned whenever any id-like number
+/// matched, even if none was mapped.
+fn replace_numeric_script_asset_ids<'a, L: IdLookup + ?Sized>(
+    source: &'a str,
+    mappings: &L,
+) -> Cow<'a, str> {
+    script_rewrite_pattern().replace_all(source, MappedIdReplacer { mappings })
 }
 
 #[must_use]
@@ -1829,5 +1937,1020 @@ mod tests {
             &[json!({"originalId": "rbxasset://textures/face.png", "newId": "invalid"})]
         )
         .is_empty());
+    }
+
+    // Serial reference of the original record analysis and patch planning. The
+    // optimized versions must produce exactly the same stores and patches.
+
+    fn reference_infer_category_from_line(line: &str) -> Option<&'static str> {
+        let lower = line.to_lowercase();
+        if lower.contains("anim") {
+            return Some("animation");
+        }
+        if lower.contains("sound") || lower.contains("audio") || lower.contains("music") {
+            return Some("sound");
+        }
+        if lower.contains("mesh") {
+            return Some("mesh");
+        }
+        if lower.contains("texture") || lower.contains("image") {
+            return Some("image");
+        }
+        None
+    }
+
+    fn reference_find_line_containing(source: &str, index: usize) -> &str {
+        let bytes = source.as_bytes();
+        let mut start = index;
+        while start > 0 && bytes[start - 1] != b'\n' {
+            start -= 1;
+        }
+        let mut end = index;
+        while end < source.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+            end += 1;
+        }
+        &source[start..end]
+    }
+
+    fn reference_table_block_ids(
+        source: &str,
+    ) -> Vec<(String, Option<&'static str>, Option<String>)> {
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        for captures in table_block_pattern().captures_iter(source) {
+            let (Some(match_whole), Some(keyword_match)) = (captures.get(0), captures.get(1))
+            else {
+                continue;
+            };
+            let keyword = keyword_match.as_str().to_lowercase();
+            let hint = if keyword.contains("anim") {
+                Some("animation")
+            } else if keyword.contains("sound")
+                || keyword.contains("audio")
+                || keyword.contains("music")
+            {
+                Some("sound")
+            } else if keyword.contains("mesh") {
+                Some("mesh")
+            } else if keyword.contains("texture") || keyword.contains("image") {
+                Some("image")
+            } else {
+                None
+            };
+            let mut depth = 1;
+            let mut block_end = match_whole.end();
+            let bytes = source.as_bytes();
+            let max_scan = block_end + 20_000;
+            let mut in_string = false;
+            let mut string_char = 0;
+            let mut escape = false;
+            while block_end < bytes.len() && depth > 0 && block_end < max_scan {
+                let ch = bytes[block_end];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if ch == b'\\' {
+                        escape = true;
+                    } else if ch == string_char {
+                        in_string = false;
+                    }
+                } else if ch == b'"' || ch == b'\'' || ch == b'`' {
+                    in_string = true;
+                    string_char = ch;
+                } else if ch == b'{' {
+                    depth += 1;
+                } else if ch == b'}' {
+                    depth -= 1;
+                }
+                block_end += 1;
+            }
+            if depth == 0 && source.is_char_boundary(block_end - 1) {
+                let block_text = &source[match_whole.end()..block_end - 1];
+                for id_cap in loose_num_re().captures_iter(block_text) {
+                    let (Some(full_match), Some(asset_id)) = (id_cap.get(0), id_cap.get(1)) else {
+                        continue;
+                    };
+                    if !is_blocked_asset_id(asset_id.as_str())
+                        && seen.insert(asset_id.as_str().to_string())
+                    {
+                        let line = reference_find_line_containing(
+                            source,
+                            match_whole.end() + full_match.start(),
+                        );
+                        results.push((
+                            asset_id.as_str().to_string(),
+                            hint,
+                            extract_variable_name(line),
+                        ));
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    fn reference_script_ids_with_context(
+        source: &str,
+    ) -> Vec<(String, Option<&'static str>, Option<String>)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut results = Vec::new();
+        for captures in script_ref_pattern().captures_iter(source) {
+            let Some(mat) = captures.get(1) else {
+                continue;
+            };
+            let asset_id = mat.as_str();
+            if is_blocked_asset_id(asset_id) {
+                continue;
+            }
+            let start = mat.start();
+            let line = reference_find_line_containing(source, start);
+            let mut hint = reference_infer_category_from_line(line);
+            let var_name = extract_variable_name(line);
+            if hint.is_none() {
+                let mut context_start = start.saturating_sub(160);
+                while context_start > 0 && !source.is_char_boundary(context_start) {
+                    context_start -= 1;
+                }
+                let mut context_end = (start + 160).min(source.len());
+                while context_end < source.len() && !source.is_char_boundary(context_end) {
+                    context_end += 1;
+                }
+                hint = reference_infer_category_from_line(&source[context_start..context_end]);
+            }
+            if seen.insert(asset_id.to_string()) {
+                results.push((asset_id.to_string(), hint, var_name));
+            }
+        }
+        results
+    }
+
+    fn reference_has_explicit_asset_reference(source: &str, asset_id: &str) -> bool {
+        source.contains(&format!("rbxassetid://{asset_id}"))
+            || source.contains(&format!("rbxasset://{asset_id}"))
+            || source.contains(&format!("id={asset_id}"))
+            || source.contains(&format!("roblox.com/asset/?id={asset_id}"))
+            || source.contains(&format!("roblox.com/library/{asset_id}"))
+            || source.contains(&format!("create.roblox.com/marketplace/asset/{asset_id}"))
+    }
+
+    /// Always attempts the Luau parse, without the digit and syntax prefilters.
+    fn reference_extract_script_asset_ids(source: &str) -> Vec<String> {
+        struct Collector {
+            ids: UniqueIds,
+        }
+
+        impl full_moon::visitors::Visitor for Collector {
+            fn visit_string_literal(&mut self, token: &full_moon::tokenizer::Token) {
+                let text = token.to_string();
+                for captures in script_ref_pattern().captures_iter(&text) {
+                    if let Some(asset_id) = captures.get(1) {
+                        if !is_blocked_asset_id(asset_id.as_str()) {
+                            self.ids.insert(asset_id.as_str());
+                        }
+                    }
+                }
+            }
+
+            fn visit_number(&mut self, token: &full_moon::tokenizer::Token) {
+                let text = token.to_string();
+                if text.len() >= 7
+                    && text.chars().all(|c| c.is_ascii_digit())
+                    && !is_repeating_digits(&text)
+                    && !is_blocked_asset_id(&text)
+                {
+                    self.ids.insert(&text);
+                }
+            }
+        }
+
+        if let Ok(ast) = full_moon::parse(source) {
+            let mut collector = Collector { ids: UniqueIds::default() };
+            full_moon::visitors::Visitor::visit_ast(&mut collector, &ast);
+            return collector.ids.ids;
+        }
+        let mut ids = UniqueIds::default();
+        for captures in script_ref_pattern().captures_iter(source) {
+            if let Some(asset_id) = captures.get(1) {
+                if !is_blocked_asset_id(asset_id.as_str()) {
+                    ids.insert(asset_id.as_str());
+                }
+            }
+        }
+        ids.ids
+    }
+
+    fn reference_store(category: &str) -> Option<usize> {
+        match category {
+            "animation" => Some(0),
+            "sound" => Some(1),
+            "image" => Some(2),
+            "mesh" => Some(3),
+            _ => None,
+        }
+    }
+
+    fn reference_group(
+        stores: &mut [Vec<Value>; 5],
+        indices: &mut HashMap<(&'static str, String, String), usize>,
+        category: &'static str,
+        record: &StudioRecord,
+        asset_id: &str,
+        name: String,
+        hint: &str,
+    ) {
+        let Some(store) = reference_store(category) else {
+            return;
+        };
+        match indices.entry((category, record.token.clone(), asset_id.to_string())) {
+            Entry::Vacant(slot) => {
+                slot.insert(stores[store].len());
+                stores[store].push(json!({
+                    "kind": record.class_name,
+                    "name": name,
+                    "fullName": record.full_name,
+                    "property": record.property,
+                    "assetId": asset_id,
+                    "instanceCount": 1,
+                    "sourceHint": hint
+                }));
+            }
+            Entry::Occupied(slot) => {
+                if let Some(existing) = stores[store].get_mut(*slot.get()) {
+                    existing["instanceCount"] =
+                        json!(existing["instanceCount"].as_u64().unwrap_or(1) + 1);
+                }
+            }
+        }
+    }
+
+    fn reference_script_ref(kind: &str, record: &StudioRecord, asset_id: &str) -> Value {
+        json!({
+            "kind": kind,
+            "script": record.full_name,
+            "scriptType": record.class_name,
+            "assetId": asset_id,
+            "rawUrl": format!("rbxassetid://{asset_id}"),
+            "resolvedType": "unknown"
+        })
+    }
+
+    fn reference_analyze(records: &[StudioRecord]) -> [Vec<Value>; 5] {
+        let mut stores: [Vec<Value>; 5] = Default::default();
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        let mut seen_instance_tokens: HashSet<(String, String, String)> = HashSet::new();
+        let mut indices: HashMap<(&'static str, String, String), usize> = HashMap::new();
+        for record in records
+            .iter()
+            .filter(|record| record.property != "__Attribute__:TrapSpooferClipAssetId")
+        {
+            if record.property == "KeyframeSequence" {
+                if seen.insert(("kf".into(), record.token.clone(), record.full_name.clone())) {
+                    stores[4].push(json!({
+                        "kind": "UnuploadedAnimation",
+                        "script": record.full_name,
+                        "scriptType": record.class_name,
+                        "assetId": null,
+                        "rawUrl": null,
+                        "resolvedType": "unuploaded",
+                        "warning": "This animation has not been uploaded to Roblox yet and cannot be spoofed."
+                    }));
+                }
+                continue;
+            }
+            let is_script =
+                matches!(record.class_name.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                    && record.property == "Source";
+            let is_blob =
+                matches!(record.property.as_str(), "__Tags__" | "__Emotes__" | "__Accessories__");
+            if is_script || is_blob {
+                if is_script {
+                    for load in extract_runtime_load_ids(&record.value) {
+                        if seen.insert((
+                            "runtime".to_string(),
+                            record.token.clone(),
+                            load.asset_id.clone(),
+                        )) {
+                            stores[4].push(json!({
+                                "kind": "RuntimeLoad",
+                                "script": record.full_name,
+                                "scriptType": record.class_name,
+                                "assetId": load.asset_id,
+                                "rawUrl": format!("rbxassetid://{}", load.asset_id),
+                                "resolvedType": "unknown",
+                                "callType": load.call_type
+                            }));
+                        }
+                    }
+                }
+                let all_extracted: Vec<(String, Option<&'static str>, Option<String>)> =
+                    if is_script {
+                        let mut table = reference_table_block_ids(&record.value);
+                        let mut block_seen: HashSet<String> =
+                            table.iter().map(|(id, _, _)| id.clone()).collect();
+                        for (id, hint, var_name) in reference_script_ids_with_context(&record.value)
+                        {
+                            if block_seen.insert(id.clone()) {
+                                table.push((id, hint, var_name));
+                            }
+                        }
+                        table
+                    } else {
+                        let hint = match record.property.as_str() {
+                            "__Emotes__" => Some("animation"),
+                            "__Accessories__" => Some("mesh"),
+                            _ => None,
+                        };
+                        reference_extract_script_asset_ids(&record.value)
+                            .into_iter()
+                            .map(|id| (id, hint, None))
+                            .collect()
+                    };
+                for (asset_id, hint, var_name) in all_extracted {
+                    if let Some(category @ ("animation" | "sound" | "image" | "mesh")) = hint {
+                        let name = var_name.unwrap_or_else(|| record.name.clone());
+                        reference_group(
+                            &mut stores,
+                            &mut indices,
+                            category,
+                            record,
+                            &asset_id,
+                            name,
+                            category,
+                        );
+                        continue;
+                    }
+                    if reference_has_explicit_asset_reference(&record.value, &asset_id)
+                        && seen.insert((
+                            "script".to_string(),
+                            record.token.clone(),
+                            asset_id.clone(),
+                        ))
+                    {
+                        stores[4].push(reference_script_ref("ScriptReference", record, &asset_id));
+                    }
+                }
+                continue;
+            }
+
+            if !record.value.is_empty() && record.property != "Source" {
+                for asset_id in extract_rich_text_asset_ids(&record.value) {
+                    if seen.insert(("richtext".to_string(), record.token.clone(), asset_id.clone()))
+                    {
+                        stores[2].push(json!({
+                            "kind": record.class_name,
+                            "name": record.name.clone(),
+                            "fullName": record.full_name,
+                            "property": record.property,
+                            "assetId": asset_id,
+                            "instanceCount": 1,
+                            "sourceHint": "richtext"
+                        }));
+                    }
+                }
+                for asset_id in reference_extract_script_asset_ids(&record.value) {
+                    if let Some(category) = infer_category_from_property(&record.property) {
+                        reference_group(
+                            &mut stores,
+                            &mut indices,
+                            category,
+                            record,
+                            &asset_id,
+                            record.name.clone(),
+                            "embedded",
+                        );
+                    }
+                }
+            }
+
+            if record.value.len() >= 20 && record.property != "Source" {
+                for asset_id in deep_scan_string(&record.value) {
+                    let category = infer_category_from_property(&record.property)
+                        .or_else(|| {
+                            record
+                                .property
+                                .strip_prefix("__Attribute__:")
+                                .map(infer_category_from_attribute_name)
+                        })
+                        .filter(|category| *category != "unknown");
+                    if let Some(category) = category {
+                        reference_group(
+                            &mut stores,
+                            &mut indices,
+                            category,
+                            record,
+                            &asset_id,
+                            record.name.clone(),
+                            "deepscan",
+                        );
+                        continue;
+                    }
+                    if seen.insert(("deepscan".to_string(), record.token.clone(), asset_id.clone()))
+                    {
+                        stores[4].push(reference_script_ref("DeepScan", record, &asset_id));
+                    }
+                }
+            }
+
+            let Some(asset_id) = normalize_asset_id(&record.value) else {
+                continue;
+            };
+            let category = if let Some(attribute) = record.property.strip_prefix("__Attribute__:") {
+                infer_category_from_attribute_name(attribute)
+            } else if record.property == "Value" {
+                let lower = record.name.to_lowercase();
+                if lower.contains("anim") {
+                    "animation"
+                } else if lower.contains("sound")
+                    || lower.contains("audio")
+                    || lower.contains("music")
+                {
+                    "sound"
+                } else if lower.contains("mesh") {
+                    "mesh"
+                } else if lower.contains("image")
+                    || lower.contains("texture")
+                    || lower.contains("video")
+                {
+                    "image"
+                } else {
+                    "unknown"
+                }
+            } else {
+                infer_category_from_property(&record.property).unwrap_or("unknown")
+            };
+            if category == "unknown" {
+                if reference_has_explicit_asset_reference(&record.value, asset_id)
+                    && seen.insert((
+                        "script".to_string(),
+                        record.token.clone(),
+                        asset_id.to_string(),
+                    ))
+                {
+                    stores[4].push(reference_script_ref("ScriptReference", record, asset_id));
+                }
+                continue;
+            }
+            let Some(store) = reference_store(category) else {
+                continue;
+            };
+            if !seen.insert((category.to_string(), record.token.clone(), asset_id.to_string())) {
+                if let Some(last) =
+                    stores[store].iter_mut().find(|asset| asset["assetId"] == asset_id)
+                {
+                    if seen_instance_tokens.insert((
+                        category.to_string(),
+                        asset_id.to_string(),
+                        record.token.clone(),
+                    )) {
+                        last["instanceCount"] =
+                            json!(last["instanceCount"].as_u64().unwrap_or(1) + 1);
+                    }
+                }
+                continue;
+            }
+            seen_instance_tokens.insert((
+                category.to_string(),
+                asset_id.to_string(),
+                record.token.clone(),
+            ));
+            stores[store].push(json!({
+                "kind": record.class_name,
+                "name": record.name.clone(),
+                "fullName": record.full_name,
+                "property": record.property,
+                "assetId": asset_id,
+                "instanceCount": 1
+            }));
+        }
+        stores
+    }
+
+    fn studio_record(
+        token: &str,
+        class_name: &str,
+        name: &str,
+        property: &str,
+        value: &str,
+    ) -> StudioRecord {
+        StudioRecord {
+            token: token.into(),
+            class_name: class_name.into(),
+            name: name.into(),
+            full_name: format!("Workspace.{name}"),
+            property: property.into(),
+            value: value.into(),
+        }
+    }
+
+    fn analysis_fixture() -> Vec<StudioRecord> {
+        use base64::Engine as _;
+        let filler = format!("-- {}\n", "x".repeat(200));
+        let main_script = format!(
+            "local Animations = {{\n    Idle = \"rbxassetid://1000001\",\n    Run = 1000002,\n    Nested = {{ Jump = 1000003 }}\n}}\nlocal backgroundMusic = 2000001\nlocal SOUND_ID = 2000001\npart.TextureId = \"rbxassetid://4000001\"\nlocal obj = InsertService:LoadAsset(6000001)\nrequire(6000002)\nrequire(6000002)\nlocal again = 1000002\nlocal a = 1000004; local b = 1000005; local walkAnim = 1000006\nlocal meshes = {{ Body = 'rbxassetid://3000001' }}\r local tail = 3000002\n{filler}{filler}local thing = \"rbxassetid://5000001\"\n{filler}{filler}local plain = 5000002\n{filler}{filler}local url = \"https://www.roblox.com/asset/?id=5000003\"\nlocal store = DataStoreService:GetDataStore(\"7000001\")\n"
+        );
+        let other_script = format!(
+            "local walkAnimation = 1000001\nlocal ui = {{ image = 'rbxassetid://4000002' }}\n{filler}{filler}local lib = 'roblox.com/library/5000004'\n"
+        );
+        let config = json!({
+            "walk": 9_500_001,
+            "nested": json!({"x": "rbxassetid://9500002", "pad": "a".repeat(60)}).to_string()
+        })
+        .to_string();
+        let blob = B64.encode(r#"{"anim": 9700001, "pad": "abcdefghij"}"#);
+        vec![
+            studio_record("a", "Animation", "Wave", "AnimationId", "rbxassetid://1000001"),
+            studio_record("a", "Animation", "Wave", "AnimationContent", "rbxassetid://1000001"),
+            studio_record("b", "Animation", "Wave2", "AnimationId", "rbxassetid://1000001"),
+            studio_record("s1", "Script", "Main", "Source", &main_script),
+            studio_record("s1", "Script", "Main", "Source", &main_script),
+            studio_record("s2", "LocalScript", "Client", "Source", &other_script),
+            studio_record("s3", "ModuleScript", "Empty", "Source", "return { level = 12 }"),
+            studio_record("k", "KeyframeSequence", "Run", "KeyframeSequence", "Workspace.Run"),
+            studio_record("k", "KeyframeSequence", "Run", "KeyframeSequence", "Workspace.Run"),
+            studio_record("k2", "KeyframeSequence", "Walk", "KeyframeSequence", "Workspace.Walk"),
+            studio_record(
+                "p",
+                "Part",
+                "Door",
+                "__Attribute__:RunAnimationId",
+                "rbxassetid://9400001",
+            ),
+            studio_record("p", "Part", "Door", "__Attribute__:Config", &config),
+            studio_record(
+                "p",
+                "Part",
+                "Door",
+                "__Attribute__:SoundData",
+                "[9600001, 9600002, 9600003]",
+            ),
+            studio_record("p", "Part", "Door", "__Attribute__:Blob", &blob),
+            studio_record(
+                "p",
+                "Part",
+                "Door",
+                "__Attribute__:TrapSpooferClipAssetId",
+                "rbxassetid://9990001",
+            ),
+            studio_record(
+                "t",
+                "TextLabel",
+                "Label",
+                "Text",
+                r#"Hi <image="rbxassetid://9300001"/> and <image=9300001> and <IMAGE = 9300002 />"#,
+            ),
+            studio_record("v", "StringValue", "MusicId", "Value", "rbxassetid://9800001"),
+            studio_record("v", "StringValue", "MusicId", "Value", "rbxassetid://9800001"),
+            studio_record("v2", "StringValue", "MusicId", "Value", "rbxassetid://9800001"),
+            studio_record(
+                "v3",
+                "StringValue",
+                "Notes",
+                "Value",
+                "build 9800002 rbxassetid://9800003",
+            ),
+            studio_record("f", "Folder", "Holder", "Source", "rbxassetid://9900001"),
+            studio_record(
+                "n",
+                "Model",
+                "http://www.roblox.com/asset/?id=9910001",
+                "Name",
+                "http://www.roblox.com/asset/?id=9910001",
+            ),
+            studio_record("m", "MeshPart", "Rock", "MeshId", "rbxassetid://9920001"),
+            studio_record("m", "MeshPart", "Rock", "TextureID", "rbxassetid://9920002"),
+            studio_record("m", "MeshPart", "Rock", "MeshContent", "rbxassetid://9920001"),
+            studio_record(
+                "e",
+                "Animation",
+                "Emote",
+                "AnimationId",
+                "local wave = 9930001 local run = \"rbxassetid://9930002\"",
+            ),
+            studio_record(
+                "u",
+                "Sound",
+                "Wide",
+                "SoundId",
+                "rbxassetid://\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}\u{ff16}\u{ff17}",
+            ),
+            studio_record(
+                "h",
+                "HumanoidDescription",
+                "Desc",
+                "__Tags__",
+                r#"["rbxassetid://8000001","8000002 rbxassetid://8000003"]"#,
+            ),
+            studio_record(
+                "h",
+                "HumanoidDescription",
+                "Desc",
+                "__Emotes__",
+                r#"{"Wave":[9000001],"Dance":["rbxassetid://9000002"]}"#,
+            ),
+            studio_record(
+                "h",
+                "HumanoidDescription",
+                "Desc",
+                "__Accessories__",
+                "local hat = 9100001 local hair = 9100002",
+            ),
+            studio_record("d", "Decal", "Logo", "Texture", "rbxassetid://1111111"),
+            studio_record("z", "Part", "Plain", "Name", "Part"),
+        ]
+    }
+
+    #[test]
+    fn parallel_analysis_matches_serial_reference() {
+        let base = analysis_fixture();
+        let mut records = Vec::new();
+        for copy in 0..40 {
+            for record in &base {
+                let mut record = record.clone();
+                record.token = format!("{}-{}", record.token, copy % 3);
+                records.push(record);
+            }
+        }
+        let expected = reference_analyze(&records);
+        let (animations, sounds, images, meshes, script_refs) = analyze_records(&records);
+        for (store, actual) in
+            [animations, sounds, images, meshes, script_refs].into_iter().enumerate()
+        {
+            assert!(actual.complete && !actual.scanning, "store {store}");
+            assert_eq!(actual.assets, expected[store], "store {store}");
+        }
+        assert!(expected.iter().all(|store| !store.is_empty()), "fixture covers every store");
+        assert!(
+            expected[0].iter().any(|asset| asset["instanceCount"].as_u64() > Some(1)),
+            "fixture exercises repeated grouped ids"
+        );
+    }
+
+    #[test]
+    fn prefilters_only_skip_work_that_finds_nothing() {
+        let inputs = [
+            "rbxassetid://1234567",
+            "http://www.roblox.com/asset/?id=1234567&v=2",
+            "rbxasset://textures/face1234567.png",
+            "local://1234567",
+            "1234567890",
+            "  9876543",
+            "[\"rbxassetid://1234567\", 7654321]",
+            "{\"id\": 1234567}",
+            "'rbxassetid://1234567'",
+            "\"rbxassetid://1234567\"",
+            "local animationId = 1234567",
+            "local sound = \"rbxassetid://7654321\"\nlocal n = 2345678",
+            "return { walk = 1234567, run = 'rbxassetid://7654321' }",
+            "-- 1234567\nlocal x = 1",
+            "short 123456 numbers only",
+            "anim_id = \u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}\u{ff16}\u{ff17}",
+            "",
+        ];
+        for input in inputs {
+            assert_eq!(
+                extract_script_asset_ids(input),
+                reference_extract_script_asset_ids(input),
+                "{input:?}"
+            );
+            if cannot_parse_as_luau(input) {
+                assert!(full_moon::parse(input).is_err(), "{input:?} must not parse");
+            }
+            if !may_contain_digit_run(input, 7) {
+                assert!(reference_extract_script_asset_ids(input).is_empty(), "{input:?}");
+                assert!(reference_script_ids_with_context(input).is_empty(), "{input:?}");
+                assert!(reference_table_block_ids(input).is_empty(), "{input:?}");
+                assert!(extract_runtime_load_ids(input).is_empty(), "{input:?}");
+            }
+            assert!(
+                may_be_json(input) || serde_json::from_str::<Value>(input).is_err(),
+                "{input:?}"
+            );
+        }
+        assert!(cannot_parse_as_luau("rbxassetid://1234567"));
+        assert!(cannot_parse_as_luau("1234567"));
+        assert!(!cannot_parse_as_luau("local x = 1234567"));
+        assert!(!may_contain_digit_run("abc 123456 def", 7));
+        assert!(may_contain_digit_run("abc \u{ff11}\u{ff12}\u{ff13}\u{ff14}", 7));
+    }
+
+    #[test]
+    fn keyword_categories_match_unicode_lowercasing() {
+        for line in [
+            "local RunAnimation = 1",
+            "SOUND",
+            "AuDiO",
+            "MuSiC",
+            "MESH",
+            "Texture",
+            "IMAGE",
+            "nothing here",
+            "\u{212a}",
+            "\u{130}mage",
+            "an\u{130}m",
+            "animesh",
+            "meshanim",
+            "sound and mesh",
+            "\u{c0}NIM",
+            "texture and audio",
+        ] {
+            assert_eq!(
+                infer_category_from_line(line),
+                reference_infer_category_from_line(line),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_context_and_explicit_references_match_reference_scans() {
+        let sources = [
+            "local walkAnim = 1234567; local soundId = 7654321; local plain = 2345678",
+            "a = 1234567\rlocal music = 7654321\nlocal x = 'id=2345678'",
+            "local t = { anim = 'rbxassetid://1234567', other = 7654321 }",
+            "local url = \"https://www.roblox.com/asset/?id=1234567\"\nlocal lib = 'roblox.com/library/7654321'",
+            "local m = 'create.roblox.com/marketplace/asset/2345678' -- rbxasset://3456789",
+        ];
+        for source in sources {
+            assert_eq!(
+                extract_script_asset_ids_with_context(source),
+                reference_script_ids_with_context(source),
+                "{source:?}"
+            );
+            assert_eq!(
+                extract_table_block_ids_with_context(source),
+                reference_table_block_ids(source),
+                "{source:?}"
+            );
+            let tails = explicit_reference_tails(source);
+            for id in ["1234567", "7654321", "2345678", "3456789", "123456", "9999999"] {
+                let expected = reference_has_explicit_asset_reference(source, id);
+                assert_eq!(has_explicit_asset_reference(source, id), expected, "{source:?} {id}");
+                assert_eq!(tails.iter().any(|tail| tail.starts_with(id)), expected, "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn replacer_matches_closure_replacement() {
+        let mappings = HashMap::from([("1234567", "7654321"), ("2345678", "8765432")]);
+        for source in [
+            "local a = 1234567\nlocal b = \"rbxassetid://2345678\"\nlocal c = 3456789",
+            "nothing to see",
+            "local c = 3456789",
+            "anim_id = 1234567, sound = 2345678",
+        ] {
+            let expected =
+                script_rewrite_pattern().replace_all(source, |captures: &Captures<'_>| {
+                    let prefix = captures.get(1).map_or("", |item| item.as_str());
+                    let asset_id = captures.get(2).map_or("", |item| item.as_str());
+                    mappings.get(asset_id).map_or_else(
+                        || captures[0].to_string(),
+                        |new_id| format!("{prefix}{new_id}"),
+                    )
+                });
+            let actual = replace_numeric_script_asset_ids(source, &mappings);
+            assert_eq!(actual, expected, "{source:?}");
+            assert_eq!(
+                matches!(actual, Cow::Owned(_)),
+                matches!(expected, Cow::Owned(_)),
+                "{source:?}"
+            );
+        }
+    }
+
+    fn reference_path_matches_target(target: &str, record_full_name: &str) -> bool {
+        let target_text = target.trim();
+        let record_text = record_full_name.trim();
+        if target_text == record_text {
+            return true;
+        }
+        let dotted_target = target_text.replace('/', ".");
+        let dotted_record = record_text.replace('/', ".");
+        if dotted_target == dotted_record {
+            return true;
+        }
+        let bare_target = dotted_target.trim_start_matches("game.");
+        let bare_record = dotted_record.trim_start_matches("game.");
+        if bare_target == bare_record {
+            return true;
+        }
+        !bare_target.is_empty()
+            && !bare_record.is_empty()
+            && (bare_target.ends_with(bare_record) || bare_record.ends_with(bare_target))
+    }
+
+    fn reference_plan(records: &[StudioRecord], mappings: &[Value]) -> Vec<Value> {
+        let mapping_map: HashMap<&str, &str> = mappings
+            .iter()
+            .filter_map(|mapping| {
+                Some((mapping.get("originalId")?.as_str()?, mapping.get("newId")?.as_str()?))
+            })
+            .collect();
+        let mapping_targets: HashMap<&str, Vec<&str>> = mappings
+            .iter()
+            .filter_map(|mapping| {
+                let original = mapping.get("originalId")?.as_str()?;
+                let targets = mapping
+                    .get("targetPaths")
+                    .and_then(Value::as_array)
+                    .map(|paths| paths.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                Some((original, targets))
+            })
+            .collect();
+        let is_path_allowed = |asset_id: &str, full_name: &str| match mapping_targets.get(asset_id)
+        {
+            Some(targets) if !targets.is_empty() => {
+                targets.iter().any(|target| reference_path_matches_target(target, full_name))
+            }
+            _ => true,
+        };
+        let bounded_re_cache: HashMap<&str, Regex> = mapping_map
+            .keys()
+            .filter_map(|id| {
+                Regex::new(&format!(r"(?<![0-9]){}(?![0-9])", regex::escape(id)))
+                    .ok()
+                    .map(|re| (*id, re))
+            })
+            .collect();
+        let mut patches = Vec::new();
+        let mut mesh_patches: HashMap<String, Value> = HashMap::new();
+        for record in records
+            .iter()
+            .filter(|record| record.property != "__Attribute__:TrapSpooferClipAssetId")
+        {
+            let action = match record.property.as_str() {
+                "Source" => Some("replaceScriptSource"),
+                "__Tags__" => Some("replaceTags"),
+                "__Emotes__" => Some("replaceEmotes"),
+                "__Accessories__" => Some("replaceAccessories"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let filtered: HashMap<&str, &str> = mapping_map
+                    .iter()
+                    .filter(|(original, _)| is_path_allowed(original, &record.full_name))
+                    .map(|(original, new_id)| (*original, *new_id))
+                    .collect();
+                if filtered.is_empty() {
+                    continue;
+                }
+                if let Cow::Owned(rewritten) = replace_script_asset_ids(&record.value, &filtered) {
+                    let mut patch = json!({
+                        "action": action,
+                        "token": record.token,
+                        "fullName": record.full_name,
+                        "value": rewritten
+                    });
+                    if record.property == "Source"
+                        && super::super::local_references::local_uri_pattern()
+                            .find_iter(&record.value)
+                            .any(|uri| filtered.contains_key(uri.as_str()))
+                    {
+                        patch["expectedValue"] = json!(record.value);
+                    }
+                    patches.push(patch);
+                }
+                continue;
+            }
+            let is_local = super::super::local_references::is_local_asset_uri(&record.value);
+            let Some(asset_id) = (if is_local {
+                Some(record.value.as_str())
+            } else {
+                normalize_asset_id(&record.value)
+            }) else {
+                continue;
+            };
+            let Some(new_id) = mapping_map.get(&asset_id) else {
+                continue;
+            };
+            if !is_path_allowed(asset_id, &record.full_name) {
+                continue;
+            }
+            let local_value = if is_local {
+                let Some(id) = normalize_asset_id(new_id) else {
+                    continue;
+                };
+                Some(format!("rbxassetid://{id}"))
+            } else {
+                None
+            };
+            if record.class_name == "MeshPart"
+                && matches!(
+                    record.property.as_str(),
+                    "MeshId" | "MeshContent" | "TextureID" | "TextureId"
+                )
+            {
+                let patch = mesh_patches.entry(record.token.clone()).or_insert_with(|| {
+                    json!({
+                        "action": "replaceMeshPart",
+                        "token": record.token,
+                        "fullName": record.full_name
+                    })
+                });
+                let is_texture = matches!(record.property.as_str(), "TextureID" | "TextureId");
+                patch[if is_texture { "textureId" } else { "meshId" }] =
+                    Value::String((*new_id).to_string());
+                if is_local {
+                    patch[if is_texture { "expectedTextureId" } else { "expectedMeshId" }] =
+                        json!(record.value);
+                }
+                continue;
+            }
+            let replaced = local_value.unwrap_or_else(|| {
+                bounded_re_cache.get(asset_id).map_or_else(
+                    || record.value.replace(asset_id, new_id),
+                    |re| re.replace_all(&record.value, *new_id).into_owned(),
+                )
+            });
+            let mut patch = if let Some(attribute) = record.property.strip_prefix("__Attribute__:")
+            {
+                let value = if replaced.chars().all(|c| c.is_ascii_digit()) {
+                    Value::Number(replaced.parse::<u64>().unwrap_or(0).into())
+                } else {
+                    Value::String(replaced)
+                };
+                json!({
+                    "action": "replaceAttribute",
+                    "token": record.token,
+                    "fullName": record.full_name,
+                    "property": attribute,
+                    "value": value
+                })
+            } else {
+                json!({
+                    "action": "setProperty",
+                    "token": record.token,
+                    "fullName": record.full_name,
+                    "property": record.property,
+                    "value": replaced
+                })
+            };
+            if is_local {
+                patch["expectedValue"] = json!(record.value);
+            }
+            patches.push(patch);
+        }
+        patches.extend(mesh_patches.into_values());
+        patches.truncate(100_000);
+        patches
+    }
+
+    fn assert_same_plan(records: &[StudioRecord], mappings: &[Value]) {
+        let actual = plan_patches(records, mappings);
+        let expected = reference_plan(records, mappings);
+        let in_order = |patches: &[Value]| -> Vec<Value> {
+            patches.iter().filter(|patch| patch["action"] != "replaceMeshPart").cloned().collect()
+        };
+        assert_eq!(in_order(&actual), in_order(&expected));
+        let as_set = |patches: &[Value]| -> Vec<String> {
+            let mut serialized: Vec<String> = patches.iter().map(Value::to_string).collect();
+            serialized.sort_unstable();
+            serialized
+        };
+        assert_eq!(as_set(&actual), as_set(&expected));
+    }
+
+    #[test]
+    fn plan_matches_reference_with_target_paths_and_local_uris() {
+        let mut records = analysis_fixture();
+        records.extend([
+            studio_record(
+                "s4",
+                "Script",
+                "Local",
+                "Source",
+                "local face = 'rbxasset://textures/face.png'\nlocal id = 1000002\nlocal keep = 4000001",
+            ),
+            studio_record("m2", "MeshPart", "Body", "MeshId", "rbxasset://models/body.mesh"),
+            studio_record("m2", "MeshPart", "Body", "TextureID", "rbxassetid://9920002"),
+            studio_record("i", "ImageLabel", "Icon", "Image", "rbxasset://textures/face.png"),
+            studio_record("p2", "Part", "Lever", "__Attribute__:SoundAsset", "2000001"),
+            studio_record("s5", "Script", "Unmapped", "Source", "local n = 1212121"),
+        ]);
+        let unrestricted = vec![
+            json!({"originalId": "1000001", "newId": "1999999"}),
+            json!({"originalId": "1000002", "newId": "1888888", "targetPaths": ["Workspace.Main", "game/Workspace/Local"]}),
+            json!({"originalId": "2000001", "newId": "2999999"}),
+            json!({"originalId": "4000001", "newId": "4999999"}),
+            json!({"originalId": "4000001", "targetPaths": ["Workspace.Nowhere", "Client"]}),
+            json!({"originalId": "9920001", "newId": "9929999"}),
+            json!({"originalId": "9920002", "newId": "9928888"}),
+            json!({"originalId": "rbxasset://models/body.mesh", "newId": "9927777"}),
+            json!({"originalId": "rbxasset://textures/face.png", "newId": "rbxassetid://9926666"}),
+            json!({"originalId": "9800001", "newId": "9809999", "targetPaths": ["MusicId"]}),
+            json!({"originalId": "8000001", "newId": "8999999"}),
+            json!({"originalId": "9400001", "newId": "9499999"}),
+            json!({"originalId": "9900001", "newId": "9909999"}),
+        ];
+        assert_same_plan(&records, &unrestricted);
+
+        let restricted = vec![
+            json!({"originalId": "1000001", "newId": "1999999", "targetPaths": ["Workspace.Main"]}),
+            json!({"originalId": "2000001", "newId": "2999999", "targetPaths": ["Client"]}),
+            json!({"originalId": "9920001", "newId": "9929999", "targetPaths": ["game.Workspace.Rock"]}),
+        ];
+        assert_same_plan(&records, &restricted);
+        assert_same_plan(&records, &[]);
     }
 }

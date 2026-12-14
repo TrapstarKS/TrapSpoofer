@@ -131,6 +131,13 @@ pub fn set_permission_rate_limit(max_attempts: u32, concurrency: u32, requests_p
     MILLI_RPS.store((requests_per_second.clamp(0.2, 20.0) * 1000.0) as u32, Ordering::Relaxed);
 }
 
+/// How many permission requests the process-wide limiter runs at once. Callers
+/// that check several assets keep this many in flight, so a check never waits
+/// out its own timeout behind its siblings.
+pub fn request_concurrency() -> usize {
+    CONCURRENCY.load(Ordering::Relaxed).max(1)
+}
+
 struct Slot;
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -251,6 +258,14 @@ async fn request_with_retry(
     Err("Permission request exhausted its retry attempts".into())
 }
 
+/// Place to universe mappings never change, and a permission job asks for the
+/// same place once per asset; later grants reuse the first answer.
+fn place_universes() -> &'static dashmap::DashMap<String, String> {
+    static PLACE_UNIVERSES: std::sync::OnceLock<dashmap::DashMap<String, String>> =
+        std::sync::OnceLock::new();
+    PLACE_UNIVERSES.get_or_init(dashmap::DashMap::new)
+}
+
 fn parse_grant_response(value: &Value, asset_id: u64) -> Result<(), String> {
     if value.get("successAssetIds").and_then(Value::as_array).is_some_and(|ids| {
         ids.iter()
@@ -296,22 +311,29 @@ pub async fn batch_grant_asset_permissions(
     let mut subjects = Vec::new();
     for id in req.subject_ids.iter().flat_map(|id| id.split(',')).map(str::trim) {
         let id = if places {
-            let value = request_with_retry(
-                &client,
-                reqwest::Method::GET,
-                &format!("https://apis.roblox.com/universes/v1/places/{id}/universe"),
-                None,
-                None,
-                None,
-                &mut csrf,
-            )
-            .await?;
-            value
-                .get("universeId")
-                .and_then(Value::as_u64)
-                .filter(|id| *id > 0)
-                .ok_or("Could not resolve Place ID to a Universe ID")?
-                .to_string()
+            let cached = place_universes().get(id).map(|entry| entry.value().clone());
+            if let Some(universe_id) = cached {
+                universe_id
+            } else {
+                let value = request_with_retry(
+                    &client,
+                    reqwest::Method::GET,
+                    &format!("https://apis.roblox.com/universes/v1/places/{id}/universe"),
+                    None,
+                    None,
+                    None,
+                    &mut csrf,
+                )
+                .await?;
+                let universe_id = value
+                    .get("universeId")
+                    .and_then(Value::as_u64)
+                    .filter(|id| *id > 0)
+                    .ok_or("Could not resolve Place ID to a Universe ID")?
+                    .to_string();
+                place_universes().insert(id.to_owned(), universe_id.clone());
+                universe_id
+            }
         } else {
             id.to_owned()
         };
@@ -768,5 +790,13 @@ mod rate_limit_tests {
         assert_eq!(value["retryAfterSeconds"], 12);
         assert!(failed_status("boom").get("code").is_none());
         assert!(backoff_ms(0, Some(5000)) >= 5000);
+    }
+
+    #[test]
+    fn place_universe_answers_are_reused() {
+        place_universes().insert("9900000000001".into(), "42".into());
+        let cached = place_universes().get("9900000000001").map(|entry| entry.value().clone());
+        assert_eq!(cached.as_deref(), Some("42"));
+        assert!(place_universes().get("9900000000002").is_none());
     }
 }

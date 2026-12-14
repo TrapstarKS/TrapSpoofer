@@ -9,10 +9,16 @@ local objectTokens: { [Instance]: string } = {}
 
 local scanGeneration: number = 0
 
+-- Tokens are "<generation>:<random prefix>:<counter>": one GUID per generation
+-- instead of one per registered object.
+local tokenState = { prefix = nil, counter = 0 }
+
 local function resetObjectRegistry()
 	scanGeneration += 1
 	objectRegistry = {}
 	objectTokens = {}
+	tokenState.prefix = nil
+	tokenState.counter = 0
 end
 
 local function registerObject(obj: Instance): string
@@ -21,7 +27,14 @@ local function registerObject(obj: Instance): string
 		return existing
 	end
 
-	local token = tostring(scanGeneration) .. ":" .. HttpService:GenerateGUID(false)
+	local prefix = tokenState.prefix
+	if not prefix then
+		local guid = string.gsub(tostring(HttpService:GenerateGUID(false)), "-", "")
+		prefix = tostring(scanGeneration) .. ":" .. string.sub(guid, 1, 12) .. ":"
+		tokenState.prefix = prefix
+	end
+	tokenState.counter += 1
+	local token = prefix .. tostring(tokenState.counter)
 	objectTokens[obj] = token
 	objectRegistry[token] = obj
 	return token

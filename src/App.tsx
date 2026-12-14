@@ -2,8 +2,10 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 
 import { useFlowAutoAdvance } from './components/app/hooks';
 import { goTo, normalizeTab, setConsoleOpen, type TabId } from './components/app/nav';
+import { useCommandUi } from './components/layout/commandStore';
 import Sidebar from './components/layout/Sidebar';
 import Titlebar from './components/layout/Titlebar';
+import { useGlobalShortcuts } from './components/layout/useGlobalShortcuts';
 import { PortDiagnosticBanner } from './components/shared/PortDiagnosticBanner';
 import { RobloxStatusBanner } from './components/shared/RobloxStatusBanner';
 import { TutorialGate } from './components/tutorial/TutorialGate';
@@ -20,6 +22,8 @@ const AccountsView = lazy(() => import('./components/views/accounts/AccountsView
 const SettingsView = lazy(() => import('./components/views/SettingsView'));
 const DebugConsole = lazy(() => import('./components/views/DebugConsole'));
 const PasteIdsModal = lazy(() => import('./components/modals/PasteIdsModal'));
+const CommandPalette = lazy(() => import('./components/layout/CommandPalette'));
+const ShortcutHelp = lazy(() => import('./components/layout/ShortcutHelp'));
 
 function PageFallback() {
   return (
@@ -57,6 +61,9 @@ export default function App() {
   const { isRobloxApiDown } = useAppInitialization();
   useMcpBridge();
   useFlowAutoAdvance();
+  useGlobalShortcuts();
+  const paletteOpen = useCommandUi((s) => s.paletteOpen);
+  const helpOpen = useCommandUi((s) => s.helpOpen);
 
   const [pasteOpen, setPasteOpen] = useState(false);
   const openPasteIds = useCallback(() => setPasteOpen(true), []);
@@ -102,6 +109,17 @@ export default function App() {
       {pasteOpen && (
         <Suspense fallback={null}>
           <PasteIdsModal open={pasteOpen} onOpenChange={setPasteOpen} />
+        </Suspense>
+      )}
+
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette />
+        </Suspense>
+      )}
+      {helpOpen && (
+        <Suspense fallback={null}>
+          <ShortcutHelp />
         </Suspense>
       )}
 

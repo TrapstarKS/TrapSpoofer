@@ -193,11 +193,29 @@ export function ProgressBar({
         <div className={cn('ts-indeterminate absolute inset-y-0 w-2/5 rounded-full', fill)} />
       ) : (
         <div
-          className={cn('h-full rounded-full transition-[width] duration-300 ease-out', fill)}
+          className={cn(
+            'h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none',
+            fill,
+          )}
           style={{ width: `${pct}%` }}
         />
       )}
     </div>
+  );
+}
+
+/** Keyboard shortcut hint shown next to an action. */
+export function Kbd({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <kbd
+      aria-hidden
+      className={cn(
+        'inline-flex h-5 items-center rounded border border-current/20 bg-current/[0.06] px-1.5 font-sans text-[10.5px] font-medium tracking-wide opacity-75',
+        className,
+      )}
+    >
+      {children}
+    </kbd>
   );
 }
 

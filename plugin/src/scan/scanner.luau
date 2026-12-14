@@ -34,12 +34,15 @@ local SCAN_CHUNK_BYTES: number = 500000
 local SCAN_MAX_TAGS_PER_OBJECT: number = 100
 local SCAN_MAX_TAG_BYTES: number = 100
 
-local function scanAttributeRecords(records: { Record }, obj: Instance)
-	local okAttrs, attrs = pcall(function()
-		return obj:GetAttributes()
-	end)
+-- Shared caller so pcall needs no closure per instance.
+local function callInstanceMethod(obj: Instance, method: string): any
+	return (obj :: any)[method](obj)
+end
 
-	if not okAttrs or type(attrs) ~= "table" then
+local function scanAttributeRecords(records: { Record }, obj: Instance)
+	local okAttrs, attrs = pcall(callInstanceMethod, obj, "GetAttributes")
+
+	if not okAttrs or type(attrs) ~= "table" or next(attrs) == nil then
 		return
 	end
 
@@ -70,6 +73,11 @@ local function validScannedTags(tags: any): boolean
 end
 
 local function scanTagRecords(records: { Record }, obj: Instance)
+	local taggedSet = scanPlanState.taggedSet
+	if taggedSet and not taggedSet[obj] then
+		return
+	end
+
 	local okTags, tags = pcall(function()
 		return CollectionService:GetTags(obj)
 	end)
@@ -99,14 +107,9 @@ local function scanTagRecords(records: { Record }, obj: Instance)
 	end
 end
 
+-- Only called for StringValue/IntValue/NumberValue (decided by the scan plan).
 local function scanValueObjectRecord(records: { Record }, obj: Instance)
-	if not (obj:IsA("StringValue") or obj:IsA("IntValue") or obj:IsA("NumberValue")) then
-		return
-	end
-
-	local ok, val = pcall(function()
-		return (obj :: any).Value
-	end)
+	local ok, val = pcall(readInstanceProperty, obj, "Value")
 
 	if not ok then
 		return
@@ -122,25 +125,9 @@ local function scanValueObjectRecord(records: { Record }, obj: Instance)
 	end
 end
 
+-- Only called for scripts while the "scripts" scan type is on (decided by the scan plan).
 local function scanScriptSourceRecord(records: { Record }, obj: Instance)
-	if not obj:IsA("LuaSourceContainer") or obj.ClassName == "CoreScript" then
-		return
-	end
-
-	local scanScripts = false
-	for _, scanType in ipairs(activeScanTypes) do
-		if scanType == "scripts" then
-			scanScripts = true
-			break
-		end
-	end
-	if not scanScripts then
-		return
-	end
-
-	local sourceOk, source = pcall(function()
-		return (obj :: any).Source
-	end)
+	local sourceOk, source = pcall(readInstanceProperty, obj, "Source")
 	if not sourceOk then
 		local fullName = "Unknown"
 		pcall(function()
@@ -247,55 +234,91 @@ local function discardPendingScanFlush()
 end
 
 local function processScannedObject(records: { Record }, obj: Instance)
-	if obj:IsA("Sound") or obj:IsA("AudioPlayer") or obj:IsA("AudioEmitter") then
-		if not isScanTypeEnabled("sounds") then
-			return
-		end
-	elseif obj:IsA("Animation") then
-		if not isScanTypeEnabled("animations") then
-			return
-		end
-	elseif
-		obj:IsA("Decal")
-		or obj:IsA("Texture")
-		or obj:IsA("ImageLabel")
-		or obj:IsA("ImageButton")
-		or obj:IsA("Sky")
-	then
-		if not isScanTypeEnabled("images") then
-			return
-		end
-	elseif
-		obj:IsA("SpecialMesh")
-		or obj:IsA("FileMesh")
-		or obj:IsA("MeshPart")
-		or obj:IsA("CharacterMesh")
-	then
-		if not isScanTypeEnabled("meshes") then
-			return
-		end
+	local state = scanPlanState
+	if state.assetProps ~= ASSET_PROPERTIES or state.stringProps ~= STRING_SCAN_PROPERTIES then
+		-- The API dump finished loading mid-scan: rebuild plans from the new data.
+		state.plans = {}
+		state.assetProps = ASSET_PROPERTIES
+		state.stringProps = STRING_SCAN_PROPERTIES
+	end
+	local className = obj.ClassName
+	local plan = state.plans[className] or buildScanPlan(obj, className)
+	if plan.skip then
+		return
 	end
 
 	scanAttributeRecords(records, obj)
 	scanTagRecords(records, obj)
 
-	local scannedProps: { [string]: boolean } = {}
-	scanSpecialInstanceAssets(records, obj, scannedProps)
+	for _, prop in ipairs(plan.special) do
+		local ok, value = pcall(readInstanceProperty, obj, prop)
+		if ok then
+			addRecord(records, obj, prop, value)
+		end
+	end
 
-	local assetProps = ASSET_PROPERTIES[obj.ClassName]
-	if assetProps then
-		for _, prop in ipairs(assetProps) do
-			if not scannedProps[prop] then
-				scannedProps[prop] = true
-				captureProperty(records, obj, prop)
+	if plan.humanoid then
+		local okEmotes, emotes = pcall(callInstanceMethod, obj, "GetEmotes")
+		if okEmotes and type(emotes) == "table" and next(emotes) then
+			local okJson, jsonStr = pcall(function()
+				return HttpService:JSONEncode(emotes)
+			end)
+			if okJson and jsonStr then
+				addRecord(records, obj, "__Emotes__", jsonStr)
+			end
+		end
+
+		local okAcc, accessories = pcall(callInstanceMethod, obj, "GetAccessories")
+		if okAcc and type(accessories) == "table" and #accessories > 0 then
+			local okJson, jsonStr = pcall(function()
+				return HttpService:JSONEncode(accessories)
+			end)
+			if okJson and jsonStr then
+				addRecord(records, obj, "__Accessories__", jsonStr)
 			end
 		end
 	end
 
-	scanBundledStringProperties(records, obj, scannedProps)
-	scanValueObjectRecord(records, obj)
-	scanScriptSourceRecord(records, obj)
-	scanEmbeddedStringAssets(records, obj)
+	for _, prop in ipairs(plan.asset) do
+		local ok, value = pcall(readInstanceProperty, obj, prop)
+		if ok then
+			addRecord(records, obj, prop, value)
+		end
+	end
+
+	for _, prop in ipairs(plan.strings) do
+		local ok, value = pcall(readInstanceProperty, obj, prop)
+		if ok then
+			local normalized = contentValueToString(value)
+			if normalized and textHasAssetReference(normalized) then
+				addRecord(records, obj, prop, normalized)
+			end
+		end
+	end
+
+	if plan.valueObject then
+		scanValueObjectRecord(records, obj)
+	end
+	if plan.script then
+		scanScriptSourceRecord(records, obj)
+	end
+
+	-- Text, Image, Name...: a property the class lacks fails once, then is skipped
+	-- for the rest of the scan instead of raising an error on every instance.
+	local missing = plan.missing
+	for _, prop in ipairs(state.embedded) do
+		if not missing[prop] then
+			local ok, value = pcall(readInstanceProperty, obj, prop)
+			if ok then
+				local normalized = contentValueToString(value)
+				if normalized and textHasAssetReference(normalized) then
+					addRecord(records, obj, prop, normalized)
+				end
+			elseif type(value) == "string" and string.find(value, "valid member", 1, true) then
+				missing[prop] = true
+			end
+		end
+	end
 end
 
 local function scanAssets(): ()
@@ -342,42 +365,28 @@ local function scanAssets(): ()
 
 	resetObjectRegistry()
 	resetScanRecordState()
+	resetScanPlans(true)
 
 	local records: { Record } = {}
 	local captured = 0
 	local processed = 0
-	local lastYieldTime = os.clock()
+	local scanStartedAt = os.clock()
+	local lastYieldTime = scanStartedAt
 	local lastProgressTime = 0
 	local progressInFlight = false
+	local hasProgressUi = type(setPluginProgress) == "function"
 
-	-- parentPath: full name of the parent (children derive their full name from
-	-- it); fullName: known full name for roots; exactPath=false means the path
-	-- could not be derived and GetFullName must be used instead.
-	local stack: {
-		{
-			obj: Instance,
-			currentService: string,
-			parentPath: string?,
-			fullName: string?,
-			exactPath: boolean,
-		}
-	} =
-		{}
+	-- fullName: known full name of a root; exact=false means paths below it
+	-- cannot be derived and GetFullName is used instead.
+	local roots: { { obj: Instance, service: string, fullName: string?, exact: boolean } } = {}
 
-	local function pushServiceRoots()
-		for i = #SERVICES_TO_SCAN, 1, -1 do
-			local serviceName = SERVICES_TO_SCAN[i]
+	local function addServiceRoots()
+		for _, serviceName in ipairs(SERVICES_TO_SCAN) do
 			local ok, service = pcall(function()
 				return game:GetService(serviceName)
 			end)
 			if ok and service then
-				table.insert(stack, {
-					obj = service,
-					currentService = serviceName,
-					parentPath = nil,
-					fullName = nil,
-					exactPath = true,
-				})
+				table.insert(roots, { obj = service, service = serviceName, exact = true })
 			end
 		end
 	end
@@ -390,12 +399,11 @@ local function scanAssets(): ()
 				fullPath = targetObj:GetFullName()
 			end)
 			logToPlugin("[TrapSpoofer] Scanning targeted path: " .. fullPath)
-			table.insert(stack, {
+			table.insert(roots, {
 				obj = targetObj,
-				currentService = fullPath,
-				parentPath = nil,
+				service = fullPath,
 				fullName = if okPath then fullPath else nil,
-				exactPath = okPath,
+				exact = okPath,
 			})
 		else
 			logToPlugin(
@@ -403,72 +411,93 @@ local function scanAssets(): ()
 					.. tostring(activeScanPath)
 					.. ", scanning all services."
 			)
-			pushServiceRoots()
+			addServiceRoots()
 		end
 		activeScanPath = nil
 	else
-		pushServiceRoots()
+		addServiceRoots()
 	end
 
-	while #stack > 0 do
-		local current = table.remove(stack)
-		local obj = current.obj
-		local currentService = current.currentService
+	-- Depth-first walk over two parallel arrays (no table per instance).
+	-- stackPath holds the parent's full name, true for a root, or false when
+	-- the path is unknown.
+	local stackObj: { Instance } = {}
+	local stackPath: { any } = {}
 
-		if current.exactPath then
-			setScanCurrentObject(obj, current.parentPath, current.fullName)
-		else
-			setScanCurrentObject(nil, nil, nil)
-		end
+	for _, root in ipairs(roots) do
+		local currentService = root.service
+		local rootFullName = root.fullName
+		local top = 1
+		stackObj[1] = root.obj
+		stackPath[1] = root.exact
 
-		processed += 1
-		processScannedObject(records, obj)
+		while top > 0 do
+			local obj = stackObj[top]
+			local parentPath = stackPath[top]
+			stackObj[top] = nil
+			stackPath[top] = nil
+			top -= 1
 
-		if #records >= SEND_CHUNK_SIZE or getPendingRecordBytes() >= SCAN_CHUNK_BYTES then
-			captured += #records
-			flushScanRecordsPipelined(records)
-		end
+			if parentPath == false then
+				setScanCurrentObject(nil, nil, nil)
+			elseif parentPath == true then
+				setScanCurrentObject(obj, nil, rootFullName)
+			else
+				setScanCurrentObject(obj, parentPath, nil)
+			end
 
-		local now = os.clock()
-		if now - lastProgressTime >= 0.25 and not progressInFlight then
-			-- Fire-and-forget: progress must never stall the DFS.
-			progressInFlight = true
-			local payload = {
-				scanning = true,
-				current_service = currentService,
-				scanned = processed,
-			}
-			task.spawn(function()
-				pcall(postJson, "/scan-progress", payload)
-				progressInFlight = false
-			end)
-			lastProgressTime = now
-		end
+			processed += 1
+			processScannedObject(records, obj)
 
-		if now - lastYieldTime >= 0.025 then
-			task.wait(0)
-			lastYieldTime = os.clock()
-		end
+			if #records >= SEND_CHUNK_SIZE or getPendingRecordBytes() >= SCAN_CHUNK_BYTES then
+				captured += #records
+				flushScanRecordsPipelined(records)
+			end
 
-		local ok, children = pcall(function()
-			return obj:GetChildren()
-		end)
-		if ok and type(children) == "table" and #children > 0 then
-			local childPath = if current.exactPath then getScanCurrentFullName(obj) else nil
-			local childExact = childPath ~= nil
-			for i = #children, 1, -1 do
-				table.insert(stack, {
-					obj = children[i],
-					currentService = currentService,
-					parentPath = childPath,
-					fullName = nil,
-					exactPath = childExact,
-				})
+			local now = os.clock()
+			if now - lastProgressTime >= 0.25 and not progressInFlight then
+				-- Fire-and-forget: progress must never stall the DFS.
+				progressInFlight = true
+				local payload = {
+					scanning = true,
+					current_service = currentService,
+					scanned = processed,
+				}
+				task.spawn(function()
+					pcall(postJson, "/scan-progress", payload)
+					progressInFlight = false
+				end)
+				lastProgressTime = now
+				if hasProgressUi then
+					setPluginProgress("scan", processed, nil, currentService)
+				end
+			end
+
+			if now - lastYieldTime >= 0.025 then
+				task.wait(0)
+				lastYieldTime = os.clock()
+			end
+
+			local ok, children = pcall(callInstanceMethod, obj, "GetChildren")
+			if ok and type(children) == "table" then
+				local count = #children
+				if count > 0 then
+					local childPath = if parentPath ~= false
+						then getScanCurrentFullName(obj)
+						else nil
+					local childEntry = if childPath ~= nil then childPath else false
+					for i = count, 1, -1 do
+						top += 1
+						stackObj[top] = children[i]
+						stackPath[top] = childEntry
+					end
+				end
 			end
 		end
 	end
 
 	setScanCurrentObject(nil, nil, nil)
+	scanPlanState.taggedSet = nil
 
 	captured += #records
 	flushScanRecordsPipelined(records)
@@ -506,6 +535,7 @@ local function scanAssets(): ()
 		end
 	end
 
+	local elapsed = os.clock() - scanStartedAt
 	logToPlugin(
 		string.format(
 			"[TrapSpoofer] Scan complete: %d records captured, %d animations, %d sounds, %d images, %d meshes, %d script refs",
@@ -517,6 +547,28 @@ local function scanAssets(): ()
 			tonumber(totals.scriptRefs) or 0
 		)
 	)
+	logToPlugin(
+		string.format(
+			"[TrapSpoofer] Scanned %d instances in %.1fs (%d/s)",
+			processed,
+			elapsed,
+			math.floor(processed / math.max(elapsed, 0.001))
+		)
+	)
+	if type(finishPluginProgress) == "function" then
+		finishPluginProgress(
+			string.format(
+				"Last scan: %d instances in %.1fs - %d animations, %d sounds, %d images, %d meshes",
+				processed,
+				elapsed,
+				tonumber(totals.animations) or 0,
+				tonumber(totals.sounds) or 0,
+				tonumber(totals.images) or 0,
+				tonumber(totals.meshes) or 0
+			),
+			false
+		)
+	end
 	if autoReplaceEnabled then
 		table.clear(records)
 		setPluginGuiStatus("Waiting for new scan or replacements...")
@@ -544,6 +596,7 @@ local function scan(): ()
 
 	if not ok then
 		setScanCurrentObject(nil, nil, nil)
+		scanPlanState.taggedSet = nil
 		resetObjectRegistry()
 		resetScanRecordState()
 		-- The registry reset stops the background sender's retries; let an
@@ -554,6 +607,14 @@ local function scan(): ()
 		end)
 		logToPlugin("[Warning] " .. "[TrapSpoofer] Scan failed: " .. tostring(err))
 		setPluginGuiStatus("Scan Failed. Waiting for scan or replacements...")
+		if type(finishPluginProgress) == "function" then
+			finishPluginProgress(
+				"Scan failed: "
+					.. tostring(err)
+					.. ". Check the app is open and this window is selected, then scan again.",
+				true
+			)
+		end
 	end
 	ACTIVE_SCAN_ID = nil
 end

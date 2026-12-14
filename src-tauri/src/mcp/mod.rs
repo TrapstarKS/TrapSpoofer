@@ -234,10 +234,15 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// Returns `None` for notifications (no `id`).
-async fn dispatch(state: &McpState, message: Value, sink: Option<ProgressSink>) -> Option<Value> {
+async fn dispatch(
+    state: &McpState,
+    mut message: Value,
+    sink: Option<ProgressSink>,
+) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
     let id = message.get("id").cloned();
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    // Moved, not cloned: tool arguments can carry thousands of mappings or files.
+    let mut params = message.get_mut("params").map(Value::take).unwrap_or(Value::Null);
 
     let Some(id) = id else {
         // notifications/initialized, notifications/cancelled, ...
@@ -263,12 +268,18 @@ async fn dispatch(state: &McpState, message: Value, sink: Option<ProgressSink>) 
         "ping" => rpc_result(id, json!({})),
         "tools/list" => rpc_result(id, json!({ "tools": tools::list_json() })),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
-            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match tools::find(name) {
-                None => rpc_error(id, -32602, &format!("Unknown tool: {name}")),
+            let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+            let progress_token = params.pointer("/_meta/progressToken").cloned();
+            let arguments =
+                params.get_mut("arguments").map(Value::take).unwrap_or_else(|| json!({}));
+            match tools::find(&name) {
+                None => rpc_error(
+                    id,
+                    -32602,
+                    &format!("Unknown tool: {name}. Call tools/list for the available tools."),
+                ),
                 Some(tool) => {
-                    let progress = params.pointer("/_meta/progressToken").cloned().zip(sink);
+                    let progress = progress_token.zip(sink);
                     let result = call_frontend(&state.app, tool, arguments, progress).await;
                     rpc_result(id, result)
                 }
@@ -311,15 +322,18 @@ fn sanitized_payload(payload: &Value) -> Value {
     }
 }
 
+/// The text block is compact JSON: pretty printing roughly doubled the size of
+/// large job/asset results that agents read token by token.
 fn tool_text(is_error: bool, payload: &Value) -> Value {
     let payload = sanitized_payload(payload);
     let text = match &payload {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        other => serde_json::to_string(other).unwrap_or_default(),
     };
+    let structured = !is_error && payload.is_object();
     let mut result = json!({ "content": [{ "type": "text", "text": text }], "isError": is_error });
-    if !is_error && payload.is_object() {
-        result["structuredContent"] = payload.clone();
+    if structured {
+        result["structuredContent"] = payload;
     }
     result
 }
@@ -479,6 +493,20 @@ mod tests {
             headers.insert("origin", origin.parse().expect("header"));
             assert!(!origin_allowed(&headers));
         }
+    }
+
+    #[test]
+    fn tool_text_is_compact_and_only_successes_carry_structured_content() {
+        let response = tool_text(false, &json!({"a": [1, 2], "b": {"c": "d"}}));
+        assert_eq!(response["content"][0]["text"], r#"{"a":[1,2],"b":{"c":"d"}}"#);
+        assert_eq!(response["structuredContent"]["b"]["c"], "d");
+        assert_eq!(response["isError"], false);
+        let error = tool_text(true, &json!({"error": {"code": "STUDIO_BUSY"}}));
+        assert!(error.get("structuredContent").is_none());
+        assert_eq!(error["isError"], true);
+        let plain = tool_text(false, &json!("done"));
+        assert_eq!(plain["content"][0]["text"], "done");
+        assert!(plain.get("structuredContent").is_none());
     }
 
     #[test]

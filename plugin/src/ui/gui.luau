@@ -17,6 +17,66 @@ local logCounter = 0
 
 local updateBatchUIFunc = nil
 
+-- Live scan/apply progress plus the connection detail. Kept outside the GUI so
+-- reopening the widget shows the latest state.
+local pluginProgress = {
+	label = nil,
+	fill = nil,
+	kind = nil,
+	text = "No scan or replacement yet",
+	ratio = 0,
+	isError = false,
+	done = false,
+	startedAt = 0,
+	startCount = 0,
+	lastCount = 0,
+	connectionDetail = nil,
+}
+
+function pluginProgress.formatCount(value: number): string
+	local digits = tostring(math.floor(math.max(value, 0) + 0.5))
+	local grouped = string.reverse((string.gsub(string.reverse(digits), "(%d%d%d)", "%1,")))
+	return (string.gsub(grouped, "^,", ""))
+end
+
+function pluginProgress.formatDuration(seconds: number): string
+	seconds = math.max(0, math.floor(seconds + 0.5))
+	if seconds < 60 then
+		return string.format("%ds", seconds)
+	end
+	return string.format("%dm %02ds", math.floor(seconds / 60), seconds % 60)
+end
+
+function pluginProgress.render()
+	local state = pluginProgress
+	local label = state.label
+	local fill = state.fill
+	if not label or not fill then
+		return
+	end
+	label.Text = state.text
+	if state.isError then
+		label.TextColor3 = Color3.fromHex("#f87171")
+	elseif state.done then
+		label.TextColor3 = Color3.fromHex("#a1a1aa")
+	else
+		label.TextColor3 = Color3.fromHex("#fafafa")
+	end
+	fill.BackgroundColor3 = if state.isError
+		then Color3.fromHex("#ef4444")
+		elseif state.done then Color3.fromHex("#22c55e")
+		else Color3.fromHex("#d4d4d8")
+	if state.ratio == nil then
+		-- Unknown total: a sliding segment shows the work is alive.
+		local position = (os.clock() * 0.6) % 1
+		fill.Position = UDim2.fromScale(position * 0.75, 0)
+		fill.Size = UDim2.fromScale(0.25, 1)
+	else
+		fill.Position = UDim2.fromScale(0, 0)
+		fill.Size = UDim2.fromScale(math.clamp(state.ratio, 0, 1), 1)
+	end
+end
+
 local function clearPluginLogs()
 	if not logsScrollingFrame then
 		return
@@ -374,10 +434,56 @@ local function createPluginGui()
 
 	local contentArea = Instance.new("Frame")
 	contentArea.Name = "ContentArea"
-	contentArea.Size = UDim2.new(1, -32, 1, -144)
+	contentArea.Size = UDim2.new(1, -32, 1, -180)
 	contentArea.Position = UDim2.fromOffset(16, 96)
 	contentArea.BackgroundTransparency = 1
 	contentArea.Parent = container
+
+	local progressRow = Instance.new("Frame")
+	progressRow.Name = "ProgressRow"
+	progressRow.Size = UDim2.new(1, -32, 0, 30)
+	progressRow.Position = UDim2.new(0, 16, 1, -78)
+	progressRow.BackgroundTransparency = 1
+	progressRow.Parent = container
+
+	local progressLabel = Instance.new("TextLabel")
+	progressLabel.Name = "ProgressLabel"
+	progressLabel.Size = UDim2.new(1, 0, 0, 16)
+	progressLabel.BackgroundTransparency = 1
+	progressLabel.Font = Enum.Font.BuilderSansMedium
+	progressLabel.TextSize = 12
+	progressLabel.TextColor3 = Color3.fromHex("#a1a1aa")
+	progressLabel.TextXAlignment = Enum.TextXAlignment.Left
+	progressLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	progressLabel.Text = ""
+	progressLabel.Parent = progressRow
+
+	local progressTrack = Instance.new("Frame")
+	progressTrack.Name = "ProgressTrack"
+	progressTrack.Size = UDim2.new(1, 0, 0, 4)
+	progressTrack.Position = UDim2.fromOffset(0, 22)
+	progressTrack.BackgroundColor3 = Color3.fromHex("#27272a")
+	progressTrack.BorderSizePixel = 0
+	progressTrack.ClipsDescendants = true
+	progressTrack.Parent = progressRow
+
+	local progressTrackCorner = Instance.new("UICorner")
+	progressTrackCorner.CornerRadius = UDim.new(1, 0)
+	progressTrackCorner.Parent = progressTrack
+
+	local progressFill = Instance.new("Frame")
+	progressFill.Name = "ProgressFill"
+	progressFill.Size = UDim2.fromScale(0, 1)
+	progressFill.BackgroundColor3 = Color3.fromHex("#d4d4d8")
+	progressFill.BorderSizePixel = 0
+	progressFill.Parent = progressTrack
+
+	local progressFillCorner = Instance.new("UICorner")
+	progressFillCorner.CornerRadius = UDim.new(1, 0)
+	progressFillCorner.Parent = progressFill
+
+	pluginProgress.label = progressLabel
+	pluginProgress.fill = progressFill
 
 	local logsContainer = Instance.new("Frame")
 	logsContainer.Name = "LogsContainer"
@@ -771,9 +877,11 @@ local function createPluginGui()
 	connectionStatusText.TextSize = 13
 	connectionStatusText.TextColor3 = Color3.fromHex("#ef4444")
 	connectionStatusText.TextXAlignment = Enum.TextXAlignment.Center
+	connectionStatusText.TextTruncate = Enum.TextTruncate.AtEnd
 	connectionStatusText.Text = "Disconnected from Desktop App"
 	connectionStatusText.Parent = container
 
+	pluginProgress.render()
 	return gui
 end
 
@@ -856,6 +964,8 @@ function hidePluginGui()
 		statusText = nil
 		logsScrollingFrame = nil
 		connectionStatusText = nil
+		pluginProgress.label = nil
+		pluginProgress.fill = nil
 
 		logCounter = 0
 	end
@@ -870,24 +980,90 @@ function togglePluginGui()
 	if not gui then
 		createPluginGui()
 		setPluginGuiStatus(lastGuiStatus, true)
-		setConnectionStatus(lastConnectionStatus)
+		setConnectionStatus(lastConnectionStatus, pluginProgress.connectionDetail)
 	end
 	if gui then
 		gui.Enabled = not gui.Enabled
 	end
 end
 
-function setConnectionStatus(isConnected)
+-- detail: the app address when connected, or why the connection failed.
+function setConnectionStatus(isConnected, detail)
 	lastConnectionStatus = isConnected
+	if type(detail) == "string" and detail ~= "" then
+		pluginProgress.connectionDetail = detail
+	elseif isConnected ~= nil then
+		pluginProgress.connectionDetail = nil
+	end
 	if connectionStatusText then
+		local shown = pluginProgress.connectionDetail
 		if isConnected then
-			connectionStatusText.Text = "Connected to Desktop App"
+			connectionStatusText.Text = if shown
+				then "Connected to Desktop App (" .. string.gsub(shown, "^https?://", "") .. ")"
+				else "Connected to Desktop App"
 			connectionStatusText.TextColor3 = Color3.fromHex("#22c55e")
 		else
-			connectionStatusText.Text = "Disconnected from Desktop App"
+			connectionStatusText.Text = if shown
+				then "Disconnected: " .. shown
+				else "Disconnected from Desktop App"
 			connectionStatusText.TextColor3 = Color3.fromHex("#ef4444")
 		end
 	end
+end
+
+-- kind is "scan" (total unknown) or "apply". Shows count, rate and ETA.
+function setPluginProgress(kind: string, current: number, total: number?, detail: string?)
+	local state = pluginProgress
+	local now = os.clock()
+	current = tonumber(current) or 0
+	if state.kind ~= kind or state.done or current < state.lastCount then
+		state.kind = kind
+		state.startedAt = now
+		state.startCount = current
+	end
+	state.lastCount = current
+	state.done = false
+	state.isError = false
+
+	local elapsed = now - state.startedAt
+	local rate = if elapsed >= 0.5 then (current - state.startCount) / elapsed else 0
+	local parts = {}
+	if kind == "scan" then
+		table.insert(
+			parts,
+			if detail and detail ~= "" then "Scanning " .. tostring(detail) else "Scanning"
+		)
+		table.insert(parts, state.formatCount(current) .. " instances")
+	else
+		local applied = "Applying " .. state.formatCount(current)
+		if total and total > 0 then
+			applied ..= "/" .. state.formatCount(total)
+		end
+		table.insert(parts, applied)
+		if detail and detail ~= "" then
+			table.insert(parts, tostring(detail))
+		end
+	end
+	if rate > 0 then
+		table.insert(parts, state.formatCount(rate) .. "/s")
+	end
+	if total and total > 0 and rate > 0 and current < total then
+		table.insert(parts, "ETA " .. state.formatDuration((total - current) / rate))
+	end
+	state.text = table.concat(parts, "  •  ")
+	state.ratio = if total and total > 0 then current / total else nil
+	state.render()
+end
+
+function finishPluginProgress(text: string, isError: boolean?)
+	local state = pluginProgress
+	state.kind = nil
+	state.done = true
+	state.isError = isError == true
+	state.text = tostring(text)
+	state.ratio = if state.isError then 0 else 1
+	state.lastCount = 0
+	state.render()
 end
 
 function setPluginBatchSize(size)

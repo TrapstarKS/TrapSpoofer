@@ -1,5 +1,6 @@
 import type { AssetStage } from '../stores/spooferStore';
-import type { SpooferAssetResult } from '../types/tauriEvents';
+import type { SpooferAssetResult, SpooferProgressPayload } from '../types/tauriEvents';
+import { appendSpoofingLogs } from './spoofingLogs';
 
 export const terminalStages = new Set<AssetStage>(['done', 'error', 'skipped', 'cancelled']);
 
@@ -117,4 +118,198 @@ export function transferStage(
     return status;
   if (status?.startsWith('downloading')) return 'downloading';
   return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Coalesced job events                                                */
+/* ------------------------------------------------------------------ */
+
+type AssetStatus = { stage: AssetStage; message?: string };
+
+/** High-frequency backend events, applied to the store in batches. */
+export type JobEvent =
+  | { kind: 'log'; jobId?: string; line: string }
+  | { kind: 'progress'; payload: SpooferProgressPayload }
+  | { kind: 'asset-status'; jobId: string; id: string; stage: AssetStage; message?: string }
+  | { kind: 'asset-result'; jobId: string; result: SpooferAssetResult }
+  | { kind: 'transfer'; id: string; originalAssetId?: string; status?: string; error?: string };
+
+export interface JobEventState {
+  activeSpooferJobId: string | null;
+  isSpoofing: boolean;
+  assetStatuses: Record<string, AssetStatus>;
+  assetMetadataMap: Record<string, { name: string; type: string }>;
+  lastAssetResults: SpooferAssetResult[];
+  spoofingLogs: string[];
+  spoofStatusText: string;
+  spoofCurrentCount: number;
+  spoofTotalCount: number;
+  spoofProgress: number;
+}
+
+export type JobEventPatch = Partial<
+  Pick<
+    JobEventState,
+    | 'assetStatuses'
+    | 'lastAssetResults'
+    | 'spoofingLogs'
+    | 'spoofStatusText'
+    | 'spoofCurrentCount'
+    | 'spoofTotalCount'
+    | 'spoofProgress'
+  >
+>;
+
+function statusOf(statuses: Record<string, AssetStatus>, id: string): AssetStatus | undefined {
+  return id && Object.hasOwn(statuses, id) ? statuses[id] : undefined;
+}
+
+/**
+ * Applies a batch of events in arrival order and returns only the fields that
+ * changed, so a burst of events costs one store update instead of one each.
+ */
+export function reduceJobEvents(
+  state: JobEventState,
+  events: readonly JobEvent[],
+  logLimit = 500,
+): JobEventPatch {
+  const accepted = (jobId?: string) =>
+    acceptsJobEvent(state.activeSpooferJobId, state.isSpoofing, jobId);
+  let statuses: Record<string, AssetStatus> | null = null;
+  const lines: string[] = [];
+  const results: SpooferAssetResult[] = [];
+  let statusText = state.spoofStatusText;
+  let current = state.spoofCurrentCount;
+  let total = state.spoofTotalCount;
+  let progress = state.spoofProgress;
+
+  for (const event of events) {
+    switch (event.kind) {
+      case 'log':
+        if (!event.jobId || accepted(event.jobId)) lines.push(event.line);
+        break;
+      case 'progress': {
+        const payload = event.payload;
+        if (!accepted(payload.jobId)) break;
+        if (payload.message) statusText = payload.message;
+        const reported = payload.current;
+        if (reported !== undefined) current = Math.max(current, reported);
+        if (payload.total !== undefined) total = payload.total;
+        if (payload.progress !== undefined) {
+          progress = payload.progress;
+        } else if (reported !== undefined && payload.total !== undefined && payload.total > 0) {
+          progress = Math.min(100, (current / payload.total) * 100);
+        }
+        break;
+      }
+      case 'asset-status': {
+        if (!accepted(event.jobId)) break;
+        const existing = statusOf(statuses ?? state.assetStatuses, event.id);
+        if (!existing || terminalStages.has(existing.stage)) break;
+        statuses ??= { ...state.assetStatuses };
+        statuses[event.id] = { stage: event.stage, message: event.message };
+        break;
+      }
+      case 'asset-result': {
+        if (!accepted(event.jobId)) break;
+        const id = event.result.id;
+        if (!id || !Object.hasOwn(state.assetMetadataMap, id)) break;
+        results.push(event.result);
+        break;
+      }
+      case 'transfer': {
+        const jobId = state.activeSpooferJobId;
+        if (!jobId || !state.isSpoofing) break;
+        const assetId = event.originalAssetId || event.id.split(':').at(-1) || '';
+        const existing = statusOf(statuses ?? state.assetStatuses, assetId);
+        if (!existing || !Object.hasOwn(state.assetMetadataMap, assetId)) break;
+        const stage = transferStage(existing.stage, event.id, event.status, jobId);
+        if (!stage) break;
+        statuses ??= { ...state.assetStatuses };
+        statuses[assetId] = { stage, message: event.error || event.status };
+        break;
+      }
+    }
+  }
+
+  const patch: JobEventPatch = {};
+  if (statuses !== null) patch.assetStatuses = statuses;
+  if (results.length > 0) patch.lastAssetResults = mergeJobResults(state.lastAssetResults, results);
+  if (lines.length > 0) {
+    const logs = appendSpoofingLogs(state.spoofingLogs, lines);
+    patch.spoofingLogs = logs.length > logLimit ? logs.slice(logs.length - logLimit) : logs;
+  }
+  if (statusText !== state.spoofStatusText) patch.spoofStatusText = statusText;
+  if (current !== state.spoofCurrentCount) patch.spoofCurrentCount = current;
+  if (total !== state.spoofTotalCount) patch.spoofTotalCount = total;
+  if (progress !== state.spoofProgress) patch.spoofProgress = progress;
+  return patch;
+}
+
+export interface JobEventQueue {
+  push: (event: JobEvent) => void;
+  /** Applies everything queued so far, synchronously. */
+  flush: () => void;
+  /** Drops queued events without applying them. */
+  clear: () => void;
+}
+
+export function createJobEventQueue(
+  apply: (events: JobEvent[]) => void,
+  delayMs = 100,
+): JobEventQueue {
+  let pending: JobEvent[] = [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const cancelTimer = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const flush = () => {
+    cancelTimer();
+    if (pending.length === 0) return;
+    const events = pending;
+    pending = [];
+    apply(events);
+  };
+  return {
+    push: (event) => {
+      pending.push(event);
+      timer ??= setTimeout(flush, delayMs);
+    },
+    flush,
+    clear: () => {
+      cancelTimer();
+      pending = [];
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Failure summary                                                     */
+/* ------------------------------------------------------------------ */
+
+export interface FailureGroup {
+  reason: string;
+  count: number;
+  ids: string[];
+}
+
+/** Groups failures by reason; long digit runs (asset ids) do not split a group. */
+export function groupFailureReasons(
+  failures: readonly SpooferAssetResult[],
+  fallback: string,
+): FailureGroup[] {
+  const groups = new Map<string, FailureGroup>();
+  for (const result of failures) {
+    const reason = (result.errorReason || result.reason || fallback).trim() || fallback;
+    const key = reason.replace(/\d{4,}/g, '#').toLowerCase();
+    let group = groups.get(key);
+    if (!group) {
+      group = { reason, count: 0, ids: [] };
+      groups.set(key, group);
+    }
+    group.count += 1;
+    if (result.id) group.ids.push(String(result.id));
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
 }

@@ -16,9 +16,14 @@ interface McpRequest {
   arguments: Record<string, unknown>;
 }
 
-function summarize(value: unknown): string {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
+function summarize(text: string): string {
   return text.length > 160 ? `${text.slice(0, 157)}...` : text;
+}
+
+/** Live progress line for the activity feed while a long tool runs. */
+function progressSummary(current: number, total?: number, message?: string): string {
+  const count = total ? `${current}/${total}` : String(current);
+  return summarize(message ? `${message} (${count})` : count);
 }
 
 /** Serves MCP tool calls relayed by the Rust server. Mount once at the app root. */
@@ -45,15 +50,20 @@ export function useMcpBridge() {
       let payload: unknown;
       try {
         if (!handler) throw new Error(`Tool not implemented: ${tool}`);
-        const progress = (current: number, total?: number, message?: string) =>
+        const progress = (current: number, total?: number, message?: string) => {
+          const safeMessage = message
+            ? String(sanitizeMcp(message, [...requestSecrets, ...currentSecrets()]))
+            : undefined;
+          useSessionStore.getState().updateMcpActivity(requestId, {
+            summary: progressSummary(current, total, safeMessage),
+          });
           void invoke('mcp_progress', {
             requestId,
             progress: current,
             total: total ?? null,
-            message: message
-              ? String(sanitizeMcp(message, [...requestSecrets, ...currentSecrets()]))
-              : null,
+            message: safeMessage ?? null,
           }).catch(() => undefined);
+        };
         payload = compact((await handler(args ?? {}, { progress })) ?? { ok: true });
       } catch (error) {
         isError = true;
@@ -66,14 +76,15 @@ export function useMcpBridge() {
         );
       }
       payload = sanitizeMcp(payload, [...requestSecrets, ...currentSecrets()]);
-      useSessionStore
-        .getState()
-        .updateMcpActivity(requestId, { ok: !isError, summary: summarize(payload) });
-      await invoke('mcp_respond', {
-        requestId,
-        isError,
-        payload: JSON.stringify(payload ?? null),
-      }).catch(() => undefined);
+      // Serialized once: large results are both summarized and sent from this string.
+      const serialized = JSON.stringify(payload ?? null);
+      useSessionStore.getState().updateMcpActivity(requestId, {
+        ok: !isError,
+        summary: summarize(typeof payload === 'string' ? payload : serialized),
+      });
+      await invoke('mcp_respond', { requestId, isError, payload: serialized }).catch(
+        () => undefined,
+      );
     }).then((fn) => {
       if (disposed) fn();
       else {

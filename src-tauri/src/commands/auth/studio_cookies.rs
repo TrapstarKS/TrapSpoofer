@@ -69,7 +69,7 @@ fn credential_value(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let wide: Vec<_> =
-        bytes.chunks_exact(2).map(|part| u16::from_le_bytes([part[0], part[1]])).collect();
+        bytes.as_chunks::<2>().0.iter().map(|part| u16::from_le_bytes(*part)).collect();
     String::from_utf16(&wide).ok().map(|text| text.trim_end_matches('\0').to_string())
 }
 

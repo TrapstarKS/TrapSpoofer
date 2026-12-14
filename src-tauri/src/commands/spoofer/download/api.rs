@@ -109,6 +109,36 @@ pub async fn write_download_response(
     .await
 }
 
+/// Percent updates for one download are sent at most once per interval unless
+/// progress jumps by at least `PROGRESS_EMIT_STEP` points. One event per
+/// percent per transfer flooded the webview at high download concurrency.
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
+const PROGRESS_EMIT_STEP: u64 = 10;
+
+struct ProgressThrottle {
+    last_progress: u64,
+    last_emit: std::time::Instant,
+}
+
+impl ProgressThrottle {
+    const fn new(initial_progress: u64, now: std::time::Instant) -> Self {
+        Self { last_progress: initial_progress, last_emit: now }
+    }
+
+    fn should_emit(&mut self, progress: u64, now: std::time::Instant) -> bool {
+        if progress <= self.last_progress {
+            return false;
+        }
+        let jumped = progress >= self.last_progress + PROGRESS_EMIT_STEP;
+        if !jumped && now.saturating_duration_since(self.last_emit) < PROGRESS_EMIT_INTERVAL {
+            return false;
+        }
+        self.last_progress = progress;
+        self.last_emit = now;
+        true
+    }
+}
+
 pub(super) async fn write_download_response_internal(
     app: &AppHandle,
     download_resp: reqwest::Response,
@@ -171,7 +201,7 @@ pub(super) async fn write_download_response_internal(
 
     let total_length = content_length.map(|l| l + if is_resuming { resume_offset } else { 0 });
 
-    let mut last_progress: u64 = if is_resuming && total_length.unwrap_or(0) > 0 {
+    let resumed_progress: u64 = if is_resuming && total_length.unwrap_or(0) > 0 {
         (resume_offset * 100) / total_length.unwrap_or(1)
     } else {
         0
@@ -179,6 +209,7 @@ pub(super) async fn write_download_response_internal(
 
     let mut stream = download_resp.bytes_stream();
     let mut last_emit_bytes = downloaded;
+    let mut progress_throttle = ProgressThrottle::new(resumed_progress, std::time::Instant::now());
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
@@ -188,8 +219,7 @@ pub(super) async fn write_download_response_internal(
         if let Some(total) = total_length {
             if let Some(progress) = downloaded.checked_mul(100).and_then(|d| d.checked_div(total)) {
                 let progress = progress.min(99);
-                if progress > last_progress {
-                    last_progress = progress;
+                if progress_throttle.should_emit(progress, std::time::Instant::now()) {
                     emit_transfer_update(
                         app,
                         TransferUpdate {
@@ -235,7 +265,10 @@ pub(super) async fn write_download_response_internal(
 
     let validation = if original_only {
         let bytes = tokio::fs::read(&file_path).await?;
-        super::originals::classify_original(&bytes).map(|_| ())
+        let classified = tokio::task::spawn_blocking(move || {
+            super::originals::classify_original(&bytes).map(|_| ())
+        });
+        classified.await.unwrap_or_else(|error| Err(error.to_string()))
     } else {
         validate_downloaded_payload(&file_path, asset_type.as_deref()).await
     };
@@ -690,6 +723,20 @@ pub fn batch_asset_type_name(asset_type: &str) -> &'static str {
 mod tests {
     use super::*;
     use reqwest::Client;
+
+    #[test]
+    fn progress_events_are_throttled_but_large_jumps_pass() {
+        let start = std::time::Instant::now();
+        let mut throttle = ProgressThrottle::new(0, start);
+        assert!(!throttle.should_emit(0, start));
+        assert!(!throttle.should_emit(3, start + Duration::from_millis(10)));
+        assert!(throttle.should_emit(12, start + Duration::from_millis(20)));
+        assert!(!throttle.should_emit(14, start + Duration::from_millis(30)));
+        let after_interval = start + PROGRESS_EMIT_INTERVAL + Duration::from_millis(20);
+        assert!(throttle.should_emit(15, after_interval));
+        assert!(!throttle.should_emit(15, start + Duration::from_secs(5)));
+        assert!(!throttle.should_emit(10, start + Duration::from_secs(5)));
+    }
 
     #[tokio::test]
     async fn send_asset_download_request_ua_appends_range_header_when_offset_greater_than_zero() {

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Clock,
   Download,
+  FileSpreadsheet,
   FileText,
   History,
   Play,
@@ -18,6 +19,7 @@ import {
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 
 import { useLanguage } from '../../contexts/LanguageContext';
+import { saveTextFile, timestampedFileName } from '../../lib/saveText';
 import { cn } from '../../lib/utils';
 import { buildExplorerTree, type SpoofAsset, type SpoofAssetType } from '../../services/assets';
 import { activateProfile, setUploadGroup } from '../../services/spoofer';
@@ -57,8 +59,16 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '../ui/dialog';
+import {
+  indexJobs,
+  type JobFilter,
+  jobReportCsv,
+  type JobSort,
+  selectJobs,
+} from './activity/jobReport';
 
-type JobFilter = 'all' | 'failed';
+const FILTERS: JobFilter[] = ['all', 'failed', 'uploaded'];
+const SORTS: JobSort[] = ['newest', 'oldest', 'failures'];
 
 const TYPE_ALIASES: Record<string, SpoofAssetType> = {
   animation: 'animation',
@@ -221,6 +231,22 @@ const JobCard = memo(function JobCard({
 
   const name = job.group?.name || job.account?.name || t('history.unknown');
 
+  const exportCsv = async () => {
+    try {
+      await saveTextFile(
+        timestampedFileName(
+          `trapspoofer-job-${job.id}`.replace(/[^\w.-]+/g, '_'),
+          'csv',
+          Number.isFinite(date.getTime()) ? date : new Date(),
+        ),
+        jobReportCsv(visibleResults),
+        { name: 'CSV', extensions: ['csv'] },
+      );
+    } catch (error) {
+      logIsm('error', `${t('history.exportFailed')} ${errorText(error)}`, true);
+    }
+  };
+
   return (
     <Panel className={cn('overflow-hidden transition-colors', open && 'border-border-strong')}>
       <button
@@ -333,6 +359,12 @@ const JobCard = memo(function JobCard({
               </Button>
             )}
             {pairs && <CopyButton text={pairs} label={t('history.copyPairs')} className="h-8" />}
+            {visibleResults.length > 0 && (
+              <Button size="sm" variant="outline" onClick={() => void exportCsv()}>
+                <FileSpreadsheet />
+                {t('history.exportCsv')}
+              </Button>
+            )}
             <DeleteHistoryButton
               description={t('history.deleteDescription')
                 .replace('{name}', name)
@@ -421,6 +453,7 @@ export default function ActivityView() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<JobFilter>('all');
+  const [sort, setSort] = useState<JobSort>('newest');
   const completion = useSpooferStore((s) => s.spoofCompletionVersion);
 
   useEffect(() => {
@@ -452,26 +485,11 @@ export default function ActivityView() {
   }, []);
   const toggleJob = useCallback((id: string) => setOpenId((cur) => (cur === id ? null : id)), []);
 
-  const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return jobs.flatMap((job) => {
-      const results = job.assetResults ?? [];
-      const matchJob =
-        !q ||
-        (job.account?.name ?? '').toLowerCase().includes(q) ||
-        (job.group?.name ?? '').toLowerCase().includes(q);
-      if (matchJob && filter === 'all') return [{ job, rows: results }];
-      const rows = results.filter(
-        (row) =>
-          (filter !== 'failed' || spoofJobResultKind(row) === 'failed') &&
-          (matchJob ||
-            String(row.id ?? '').includes(q) ||
-            String(row.newId ?? '').includes(q) ||
-            (row.name ?? '').toLowerCase().includes(q)),
-      );
-      return rows.length ? [{ job, rows }] : [];
-    });
-  }, [jobs, query, filter]);
+  const indexed = useMemo(() => indexJobs(jobs), [jobs]);
+  const visible = useMemo(
+    () => selectJobs(indexed, query, filter, sort),
+    [indexed, query, filter, sort],
+  );
 
   return (
     <PageShell title={t('history.title')} description={t('history.subtitle')}>
@@ -502,7 +520,7 @@ export default function ActivityView() {
             />
           </div>
           <div className="flex items-center gap-1 rounded-lg border border-border-subtle bg-bg-surface/60 p-0.5">
-            {(['all', 'failed'] as JobFilter[]).map((f) => (
+            {FILTERS.map((f) => (
               <button
                 key={f}
                 type="button"
@@ -519,6 +537,18 @@ export default function ActivityView() {
               </button>
             ))}
           </div>
+          <select
+            value={sort}
+            onChange={(e) => setSort(e.target.value as JobSort)}
+            aria-label={t('history.sort.label')}
+            className="h-9 cursor-pointer rounded-lg border border-border-subtle bg-bg-surface/60 px-2.5 text-[12.5px] font-medium text-text-secondary outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-ring/40"
+          >
+            {SORTS.map((option) => (
+              <option key={option} value={option}>
+                {t(`history.sort.${option}`)}
+              </option>
+            ))}
+          </select>
         </div>
       )}
 
@@ -554,6 +584,7 @@ export default function ActivityView() {
                 onClick={() => {
                   setQuery('');
                   setFilter('all');
+                  setSort('newest');
                 }}
               >
                 {t('history.clearFilters')}

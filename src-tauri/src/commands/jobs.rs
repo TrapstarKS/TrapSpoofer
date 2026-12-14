@@ -29,12 +29,31 @@ fn sanitize_job(job: &mut Value) -> bool {
     dirty
 }
 
+/// History files grow to many megabytes; reading and parsing them runs on the
+/// blocking pool so it does not stall async workers during jobs.
 async fn read_job_history(path: &Path) -> crate::error::Result<Vec<Value>> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
-    }
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> crate::error::Result<Vec<Value>> {
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Encodes and atomically replaces the history file on the blocking pool.
+async fn write_job_history(path: &Path, jobs: Vec<Value>) -> crate::error::Result<()> {
+    let destination = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::atomic_file::write(&destination, |writer| {
+            Ok(serde_json::to_writer_pretty(writer, &jobs)?)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn sanitize_job_history(jobs: &mut [Value]) -> bool {
@@ -68,7 +87,7 @@ pub async fn delete_job(app: AppHandle, job_id: String) -> crate::error::Result<
     if jobs.len() == before_len {
         return Ok(false);
     }
-    write_json_file(&path, &jobs).await?;
+    write_job_history(&path, jobs).await?;
     Ok(true)
 }
 
@@ -85,7 +104,7 @@ async fn persist_job_at_path(path: &Path, job: Value) -> crate::error::Result<bo
     jobs.retain(|entry| entry.get("id") != sanitized_job.get("id"));
     jobs.insert(0, sanitized_job);
     jobs.truncate(250);
-    write_json_file(path, &jobs).await?;
+    write_job_history(path, jobs).await?;
     Ok(true)
 }
 
@@ -155,7 +174,7 @@ async fn update_moderation_at_path(
     }
     if dirty {
         sanitize_job_history(&mut jobs);
-        write_json_file(path, &jobs).await?;
+        write_job_history(path, jobs).await?;
     }
     Ok(())
 }

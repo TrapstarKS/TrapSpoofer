@@ -66,6 +66,12 @@ The app connects to Roblox Studio through a companion Luau plugin. Choose the ta
 
 Also included: ownership detection (skips assets you already own), pause / resume / retry of failed uploads, spoof history, auto-updates, English and Portuguese (BR) UI, and zero telemetry.
 
+**Keyboard and search (3.8.0).** `Ctrl/⌘+K` opens a command palette with fuzzy search over pages, actions, accounts and settings. `Ctrl/⌘+/` lists every shortcut: `Ctrl/⌘+1`–`6` switch pages, `Ctrl/⌘+,` opens Settings, `Ctrl/⌘+B` toggles the sidebar and `` Ctrl/⌘+` `` the debug console. In the spoof flow, `Alt+←/→` moves between steps, `Ctrl/⌘+Enter` runs the step's main action, `Ctrl/⌘+.` cancels a running job, `/` jumps to the search box and `Ctrl/⌘+A` selects the visible rows.
+
+The Source step keeps the last opened files. Review has search, sorting and quick filters (selected, not owned, owned, used in scripts). A running job shows assets per minute and the remaining time, and a finished run exports its ID mapping as text, JSON, CSV or a Luau table. History has search, sorting and a CSV report per job; the debug console has search, pause and export.
+
+**Speed (3.8.0).** Release builds are now compiled with full optimisation, and scanning a place file, planning replacements and writing the spoofed copy were reworked to scale with the size of the place. On a synthetic 88,000-instance place with 24,000 replacements, scanning dropped from 2.8 s to 0.5 s and planning plus writing from 77 s to 0.2 s. Upload speed still depends on Roblox request limits, which are unchanged.
+
 ---
 
 ## Install
