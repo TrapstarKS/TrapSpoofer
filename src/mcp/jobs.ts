@@ -2,6 +2,21 @@ import type { SpooferAssetResult } from '../types/tauriEvents';
 
 type Job = Record<string, unknown>;
 
+export function meshSummary(
+  assets: Pick<SpooferAssetResult, 'type' | 'meshVersion' | 'warnings'>[],
+) {
+  const byMeshVersion: Record<string, number> = {};
+  let meshesWithWarnings = 0;
+  let hasMesh = false;
+  for (const { type, meshVersion, warnings } of assets) {
+    if (type !== 'Mesh' && type !== 'mesh') continue;
+    hasMesh = true;
+    if (meshVersion) byMeshVersion[meshVersion] = (byMeshVersion[meshVersion] ?? 0) + 1;
+    if (warnings?.length) meshesWithWarnings++;
+  }
+  return hasMesh ? { byMeshVersion, meshesWithWarnings } : {};
+}
+
 export function jobCounts(assets: SpooferAssetResult[], total = assets.length) {
   const counts = {
     total,
@@ -135,6 +150,7 @@ export function jobResponse(
 ) {
   const assets = (job.assets ?? []) as SpooferAssetResult[];
   const counts = jobCounts(assets, Number(job.total ?? assets.length));
+  const meshes = meshSummary(assets);
   const failures = jobFailures(assets);
   if (job.error && failures.length === 0)
     failures.push({
@@ -155,6 +171,7 @@ export function jobResponse(
       running: job.running,
       done: job.done,
       counts,
+      ...meshes,
       failures,
       rejected,
       partial: job.status === 'partial' || partial,
@@ -172,6 +189,7 @@ export function jobResponse(
     ...scoped,
     partial: job.status === 'partial' || partial,
     counts,
+    ...meshes,
     failures,
     rejected,
     ...(options.includeMappings

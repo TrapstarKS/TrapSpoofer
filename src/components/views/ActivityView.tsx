@@ -64,6 +64,7 @@ import {
   type JobFilter,
   jobReportCsv,
   type JobSort,
+  replayableRows,
   selectJobs,
 } from './activity/jobReport';
 
@@ -81,19 +82,12 @@ const TYPE_ALIASES: Record<string, SpoofAssetType> = {
 };
 
 /** Loads a past job's assets into the Spoofar flow (step "Enviar") so the user can confirm. */
-async function loadJobIntoFlow(job: SpoofJob, onlyFailed: boolean, label: string) {
-  const results = (job.assetResults ?? []).filter((r) =>
-    onlyFailed ? spoofJobResultKind(r) === 'failed' : true,
-  );
-  const assets: SpoofAsset[] = [];
-  const seen = new Set<string>();
-  for (const r of results) {
-    const id = String(r.id ?? '').replace(/\D/g, '');
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
+async function loadJobIntoFlow(job: SpoofJob, results: SpoofJobAssetResult[], label: string) {
+  const assets: SpoofAsset[] = results.map((r) => {
+    const { id } = r;
     const type = TYPE_ALIASES[String(r.type || r.assetType || '').toLowerCase()] ?? 'animation';
-    assets.push({ id, type, name: r.name || `Asset ${id}`, usages: [], fromScript: false });
-  }
+    return { id, type, name: r.name || `Asset ${id}`, usages: [], fromScript: false };
+  });
   if (assets.length === 0) return;
 
   // Switch to the profile / group the job used, when we still have it.
@@ -203,6 +197,7 @@ const JobCard = memo(function JobCard({
   const { t, lang } = useLanguage();
   const results = job.assetResults ?? [];
   const counts = countSpoofJobResults(results);
+  const replay = open ? replayableRows(results) : null;
   const pairs = open
     ? Object.entries(jobReplacements(visibleResults))
         .filter(([original, replacement]) => original !== replacement)
@@ -332,24 +327,26 @@ const JobCard = memo(function JobCard({
         />
       </button>
 
-      {open && (
+      {replay && (
         <div className="border-t border-border-subtle/70 bg-bg-base/30 px-4 pt-3 pb-4">
           <div className="mb-3 flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              onClick={() => void loadJobIntoFlow(job, false, t('history.redoLabel'))}
-            >
-              <Play />
-              {t('history.redo')}
-            </Button>
-            {counts.failed > 0 && (
+            {replay.all.length > 0 && (
+              <Button
+                size="sm"
+                onClick={() => void loadJobIntoFlow(job, replay.all, t('history.redoLabel'))}
+              >
+                <Play />
+                {t('history.redo')}
+              </Button>
+            )}
+            {replay.failed.length > 0 && (
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => void loadJobIntoFlow(job, true, t('history.retryLabel'))}
+                onClick={() => void loadJobIntoFlow(job, replay.failed, t('history.retryLabel'))}
               >
                 <RotateCcw />
-                {t('history.retryFailed').replace('{count}', String(counts.failed))}
+                {t('history.retryFailed').replace('{count}', String(replay.failed.length))}
               </Button>
             )}
             {job.logFilePath && (

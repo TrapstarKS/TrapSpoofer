@@ -185,7 +185,7 @@ The job history survives restarts. To reset development data explicitly, run
 
 ### Releasing
 
-`bun run bump` → commit → push to `main`. CI builds Windows, macOS and Linux in parallel and publishes the release (with `latest.json` for the auto-updater) whenever the version is new. Publication requires successful checks, successful builds and signed updater artifacts for every required platform. Run `node --test scripts/updater-manifest.node.mjs` to validate the manifest generator.
+Run `bun run bump` and `bun run check`, commit the version changes and tag the commit with the matching `vX.Y.Z` tag. Push `main` and the tag to GitLab. The tag starts the Windows x64 and macOS Apple Silicon builds. Once both succeed, CI publishes the installers, Studio plugin and signed updater artifacts and refreshes `latest.json`. Run `node --test scripts/updater-manifest.node.mjs` to validate the manifest generator.
 
 ---
 
@@ -264,6 +264,15 @@ Dry runs and results include `animation: {className, clipName, loop, priority, k
 Job responses contain only that job's assets. `status` is `queued`, `running`, `finished` or `failed`; `done` describes job completion, independently of pending Roblox moderation. The effective `waitSeconds` is capped at 600 seconds; `waitUntilDone:true` waits up to one hour. On timeout the response contains partial results and `done:false`; call again with the same `jobId`. `includeMappings:true` adds only the job's ID mappings. `summary:true` returns job state, counts and failures without asset payloads. `get_history` accepts `jobId`, `limit` and `summary`; full asset details are available through `get_job`, rather than repeated in history.
 
 Each successfully published mesh includes `bounds: {min,max,center,size}` with `{x,y,z}` vectors in Roblox studs, measured from the returned `meshId`, plus an `axisConversion` description. OBJ has no declared axes: XYZ is preserved as Y-up, without guessing a Blender export convention. FBX reports its declared axes and importer policy. `sourceBounds` describes the decoded source pose when available. `normalizeCenter:true` on `publish_assets` or `publish_folder` centers vertex geometry before upload and uses a separate cache entry. Normalizing FBX/glTF/GLB converts the default pose to static geometry and reports lost material/rigging/animation information in `warnings`; unsupported compressed geometry is rejected before a normalized upload. Default passthrough uploads remain supported. If Roblox has not made mesh bounds available yet, the result retains its uploaded IDs and a `meshMetadataError`; retrying reuses the upload.
+
+#### Replacing meshes that face backwards
+
+From 3.8.1, `publish_assets` and `publish_folder` rotate positions and normals 180° around Y when converting original Roblox `.mesh` v4.00 and v4.01 files to GLB. Other versions keep their previous orientation. This applies with or without `normalizeCenter`.
+
+1. Use `download_assets` to obtain the originals if needed. Run `publish_folder` with `dry_run: true` and check `byMeshVersion`, each file's `meshVersion`, `axisConversion` and warnings. The same counts are available from `get_job` with `summary: true`.
+2. Republish the affected **original** files. Earlier v4 upload receipts are ignored automatically. Leave `pushToStudio` off until the render is verified.
+3. In Studio Edit mode, set `ORIGINAL_ID` and `PUBLISHED_ID` in [the comparison script](plugin/tests/mesh_orientation.luau) to the original geometry ID and the new `meshId` from `get_job`. Paste the script into the Command Bar. Compare the front views of an asymmetric v4 accessory and repeat with a v2 or v3 control. The preview closes after two minutes. Neither decoded Draco coordinates nor bounding boxes establish which way a mesh faces in Studio.
+4. Apply the verified geometry IDs to the original poses. Remove any manual rotation workaround before applying the corrected mesh.
 
 `apply_mesh_to_studio` applies a published mesh without a scan:
 

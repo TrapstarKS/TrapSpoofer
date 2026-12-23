@@ -4,7 +4,9 @@ use super::state::{begin_spoofer_job, cancellation, finish_spoofer_job, wait_if_
 /// Hard cap per published file (upload + moderation polling + permissions).
 const PUBLISH_FILE_TIMEOUT_SECS: u64 = 600;
 use super::types::SpooferActionRequest;
-use crate::commands::spoofer::mesh::{prepare_upload, MeshBounds, PreparedMesh};
+use crate::commands::spoofer::mesh::{
+    needs_y_rotation, prepare_upload, roblox_version, MeshBounds, PreparedMesh,
+};
 use crate::commands::spoofer::permissions::{
     permission_status, request_concurrency, sanitize_response, validate_permission_targets,
 };
@@ -58,6 +60,7 @@ pub struct PublishFileInspection {
     pub warnings: Vec<String>,
     pub bounds: Option<MeshBounds>,
     pub source_bounds: Option<MeshBounds>,
+    pub mesh_version: Option<String>,
     pub axis_conversion: Option<String>,
     pub animation: Option<AnimationInfo>,
 }
@@ -103,13 +106,15 @@ fn cache_key(
     group_id: Option<&str>,
     kind: &str,
     normalize_center: bool,
+    rotate_y: bool,
 ) -> String {
     hex::encode(Sha256::digest(
         format!(
-            "{hash}|profile:{}|group:{}|type:{kind}{}",
+            "{hash}|profile:{}|group:{}|type:{kind}{}{}",
             profile_id.unwrap_or_default(),
             group_id.unwrap_or_default(),
-            if kind == "Mesh" && normalize_center { "|normalizeCenter:true:v1" } else { "" }
+            if kind == "Mesh" && normalize_center { "|normalizeCenter:true:v1" } else { "" },
+            if kind == "Mesh" && rotate_y { "|robloxMeshY180:v1" } else { "" },
         )
         .as_bytes(),
     ))
@@ -164,7 +169,10 @@ fn numeric_id(id: &str) -> bool {
         && id.parse::<u64>().is_ok_and(|id| id > 0)
 }
 
-async fn read_local(file: &PublishFile) -> Result<(PathBuf, Vec<u8>, &'static str), String> {
+async fn read_local(
+    file: &PublishFile,
+    normalize_center: bool,
+) -> Result<(PathBuf, PreparedLocal, &'static str), String> {
     let path = tokio::fs::canonicalize(&file.path)
         .await
         .map_err(|_| "Local file could not be found or accessed")?;
@@ -173,29 +181,23 @@ async fn read_local(file: &PublishFile) -> Result<(PathBuf, Vec<u8>, &'static st
         return Err("Choose a nonempty regular file no larger than 20 MiB".into());
     }
     let kind = kind_from_path(&path, file.asset_type.as_deref())?;
-    let bytes = tokio::fs::read(&path).await.map_err(|_| "Could not read local file")?;
-    let validated_path = path.clone();
-    let (mut bytes, validation) = tokio::task::spawn_blocking(move || {
-        let validation = validate_payload(&validated_path, &bytes, kind);
-        (bytes, validation)
-    })
-    .await
-    .map_err(|_| "Could not validate local file")?;
-    validation?;
-    if path
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("gltf"))
-    {
+    let extension =
+        path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let mut bytes = tokio::fs::read(&path).await.map_err(|_| "Could not read local file")?;
+    if extension == "gltf" {
         bytes = bundle_gltf(&path, &bytes).await?;
     }
-    Ok((path, bytes, kind))
+    let prepared = tokio::task::spawn_blocking(move || {
+        validate_signature(&extension, &bytes, kind)?;
+        prepare_local(bytes, &extension, kind, normalize_center)
+    })
+    .await
+    .map_err(|_| "Could not prepare local file")??;
+    Ok((path, prepared, kind))
 }
 
-fn validate_payload(path: &Path, bytes: &[u8], kind: &str) -> Result<(), String> {
-    let ext =
-        path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let valid = match ext.as_str() {
+fn validate_signature(ext: &str, bytes: &[u8], kind: &str) -> Result<(), String> {
+    let valid = match ext {
         "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
         "bmp" => bytes.starts_with(b"BM"),
@@ -218,28 +220,13 @@ fn validate_payload(path: &Path, bytes: &[u8], kind: &str) -> Result<(), String>
                 && u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| "Invalid GLB")?) as usize
                     == bytes.len()
         }
-        "gltf" => serde_json::from_slice::<Value>(bytes).ok().is_some_and(|value| {
-            value
-                .get("asset")
-                .and_then(|asset| asset.get("version"))
-                .and_then(Value::as_str)
-                .is_some_and(|version| version.starts_with("2."))
-        }),
         "fbx" => {
             bytes.starts_with(b"Kaydara FBX Binary")
                 || String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])
                     .contains("FBXHeaderExtension")
         }
-        "obj" | "mesh" => {
-            crate::commands::spoofer::mesh::convert_to_glb(bytes, &ext)?;
-            true
-        }
-        "rbxm" | "rbxmx" => {
-            animation::prepare(bytes).map_err(|error| {
-                format!("The .{ext} file is not a publishable animation: {error}")
-            })?;
-            true
-        }
+        // These formats are validated by bundle_gltf or the required parsers in prepare_local.
+        "gltf" | "obj" | "mesh" | "rbxm" | "rbxmx" => return Ok(()),
         _ => false,
     };
     if !valid {
@@ -303,6 +290,7 @@ fn blank_inspection(file: &PublishFile) -> PublishFileInspection {
         warnings: vec![],
         bounds: None,
         source_bounds: None,
+        mesh_version: None,
         axis_conversion: None,
         animation: None,
     }
@@ -310,54 +298,37 @@ fn blank_inspection(file: &PublishFile) -> PublishFileInspection {
 
 async fn inspect_one(file: PublishFile, scope: &InspectionScope) -> PublishFileInspection {
     let mut inspection = blank_inspection(&file);
-    let (path, bytes, kind) = match read_local(&file).await {
+    let (_, prepared, kind) = match read_local(&file, scope.normalize_center).await {
         Ok(local) => local,
         Err(error) => {
             inspection.error = Some(error);
             return inspection;
         }
     };
-    let cache_path = scope.cache_path.clone();
-    let profile_id = scope.profile_id.clone();
-    let group_id = scope.group_id.clone();
-    let normalize_center = scope.normalize_center;
-    tokio::task::spawn_blocking(move || {
-        inspect_bytes(
-            &mut inspection,
-            &cache_path,
-            &path,
-            &bytes,
-            kind,
-            profile_id.as_deref(),
-            group_id.as_deref(),
-            normalize_center,
-        );
-        inspection
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let mut inspection = blank_inspection(&file);
-        inspection.error = Some("Could not inspect this file".into());
-        inspection
-    })
-}
-
-fn inspect_bytes(
-    inspection: &mut PublishFileInspection,
-    cache_path: &Path,
-    path: &Path,
-    bytes: &[u8],
-    kind: &str,
-    profile_id: Option<&str>,
-    group_id: Option<&str>,
-    normalize_center: bool,
-) {
-    let hash = hex::encode(Sha256::digest(bytes));
+    let key = cache_key(
+        &prepared.hash,
+        scope.profile_id.as_deref(),
+        scope.group_id.as_deref(),
+        kind,
+        scope.normalize_center,
+        prepared.rotate_y,
+    );
     inspection.asset_type = kind.into();
-    inspection.size = bytes.len() as u64;
-    inspection.sha256 = Some(hash.clone());
-    match cache_read(cache_path, &cache_key(&hash, profile_id, group_id, kind, normalize_center)) {
-        Ok(Some(cached)) => {
+    inspection.size = prepared.bytes.len() as u64;
+    inspection.sha256 = Some(prepared.hash);
+    inspection.mesh_version = prepared.mesh_version;
+    inspection.warnings = prepared.warnings;
+    if let Some(clip) = prepared.clip {
+        inspection.animation = Some(clip.info);
+    }
+    if let Some(mesh) = prepared.mesh {
+        inspection.bounds = Some(mesh.bounds);
+        inspection.source_bounds = Some(mesh.source_bounds);
+        inspection.axis_conversion = Some(mesh.axis_conversion);
+    }
+    let cache_path = scope.cache_path.clone();
+    match tokio::task::spawn_blocking(move || cache_read(&cache_path, &key)).await {
+        Ok(Ok(Some(cached))) => {
             inspection.cache_hit =
                 cached.asset_id.is_some() || cached.operation_path.is_some() || cached.uncertain;
             inspection.cached_asset_id = cached.asset_id;
@@ -365,44 +336,19 @@ fn inspect_bytes(
                 inspection.warnings.push("An earlier request has an uncertain outcome; verify Creator Hub before retrying".into());
             }
         }
-        Ok(None) => {}
-        Err(error) => inspection.error = Some(error),
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => inspection.error = Some(error),
+        Err(_) => inspection.error = Some("Could not inspect local publish cache".into()),
     }
-    let ext = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
-    if kind == "Animation" {
-        match animation::prepare(bytes) {
-            Ok(clip) => {
-                inspection.animation = Some(clip.info);
-                inspection.warnings.extend(clip.warnings);
-            }
-            Err(error) => inspection.error = Some(error),
-        }
-    }
-    if kind == "Mesh" {
-        match prepare_upload(bytes, ext, normalize_center) {
-            Ok(mesh) => {
-                if mesh.bytes.len() as u64 > MAX_UPLOAD_BYTES {
-                    inspection.error =
-                        Some("Converted file exceeds Roblox's 20 MiB upload limit".into());
-                }
-                inspection.bounds = Some(mesh.bounds);
-                inspection.source_bounds = Some(mesh.source_bounds);
-                inspection.axis_conversion = Some(mesh.axis_conversion);
-                inspection.warnings.extend(mesh.warnings);
-                inspection.warnings.push("Inspection bounds are local source/default-pose previews using numeric Studs scale. Published bounds are measured from the uploaded Roblox mesh after import".into());
-            }
-            Err(error) if normalize_center => inspection.error = Some(error),
-            Err(error) => inspection.warnings.push(format!(
-                "Local mesh bounds unavailable; uploaded Roblox geometry will be measured: {error}"
-            )),
-        }
-    }
+    inspection
 }
 
 /// Hash plus mesh and animation preparation for a file about to be published.
 struct PreparedLocal {
     bytes: Vec<u8>,
     hash: String,
+    mesh_version: Option<String>,
+    rotate_y: bool,
     mesh: Option<PreparedMesh>,
     clip: Option<animation::PreparedAnimation>,
     warnings: Vec<String>,
@@ -416,10 +362,14 @@ fn prepare_local(
 ) -> Result<PreparedLocal, String> {
     let hash = hex::encode(Sha256::digest(&bytes));
     let mut warnings = Vec::new();
+    let roblox_mesh = kind == "Mesh" && extension.eq_ignore_ascii_case("mesh");
+    let mesh_version = if roblox_mesh { roblox_version(&bytes).map(str::to_owned) } else { None };
+    let rotate_y = roblox_mesh && needs_y_rotation(&bytes);
     let mesh = if kind == "Mesh" {
+        let must_convert = normalize_center || roblox_mesh || extension.eq_ignore_ascii_case("obj");
         match prepare_upload(&bytes, extension, normalize_center) {
             Ok(mesh) => Some(mesh),
-            Err(error) if normalize_center => return Err(error),
+            Err(error) if must_convert => return Err(error),
             Err(error) => {
                 warnings.push(format!("Local mesh bounds unavailable: {error}"));
                 None
@@ -429,13 +379,24 @@ fn prepare_local(
         None
     };
     if let Some(mesh) = &mesh {
+        if mesh.bytes.len() as u64 > MAX_UPLOAD_BYTES {
+            return Err("Converted file exceeds Roblox's 20 MiB upload limit".into());
+        }
         warnings.extend_from_slice(&mesh.warnings);
+        if rotate_y {
+            warnings.push("Compare the original and published meshes side by side in Studio. Decoded vertex bounds cannot verify rendered orientation.".into());
+        }
     }
-    let clip = if kind == "Animation" { Some(animation::prepare(&bytes)?) } else { None };
-    if let Some(clip) = &clip {
+    let clip = if kind == "Animation" {
+        let clip = animation::prepare(&bytes).map_err(|error| {
+            format!("The .{extension} file is not a publishable animation: {error}")
+        })?;
         warnings.extend_from_slice(&clip.warnings);
-    }
-    Ok(PreparedLocal { bytes, hash, mesh, clip, warnings })
+        Some(clip)
+    } else {
+        None
+    };
+    Ok(PreparedLocal { bytes, hash, mesh_version, rotate_y, mesh, clip, warnings })
 }
 
 #[tauri::command]
@@ -526,6 +487,13 @@ async fn folder_clip(path: &Path) -> bool {
 
 async fn bundle_gltf(source: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut document: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid glTF document")?;
+    if !document
+        .pointer("/asset/version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| version.starts_with("2."))
+    {
+        return Err("The file contents are not valid Mesh data for .gltf".into());
+    }
     let parent = tokio::fs::canonicalize(source.parent().ok_or("glTF has no parent directory")?)
         .await
         .map_err(|_| "Could not access glTF source directory")?;
@@ -589,22 +557,15 @@ async fn bundle_gltf(source: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn stage_file(
-    source: &Path,
-    mut bytes: Vec<u8>,
-    directory: &Path,
-) -> Result<PathBuf, String> {
+async fn stage_file(source: &Path, bytes: Vec<u8>, directory: &Path) -> Result<PathBuf, String> {
     let extension = source
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let extension = if matches!(extension.as_str(), "mesh" | "obj") {
-        bytes = crate::commands::spoofer::mesh::convert_to_glb(&bytes, &extension)?;
-        "glb".into()
-    } else {
-        extension
-    };
+    if matches!(extension.as_str(), "mesh" | "obj") {
+        return Err("Mesh or OBJ must be converted to GLB before staging".into());
+    }
     if bytes.len() as u64 > MAX_UPLOAD_BYTES {
         return Err("Converted file exceeds Roblox's 20 MiB upload limit".into());
     }
@@ -1078,20 +1039,14 @@ async fn publish_one(
     api_key: &str,
     csrf: &str,
 ) -> Result<Value, String> {
-    let (path, bytes, kind) = read_local(file).await?;
+    let (path, prepared, kind) = read_local(file, data.normalize_center.unwrap_or(false)).await?;
     let normalize_center = data.normalize_center.unwrap_or(false) && kind == "Mesh";
-    let extension =
-        path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_owned();
-    let preparation = tokio::task::spawn_blocking(move || {
-        prepare_local(bytes, &extension, kind, normalize_center)
-    });
-    let PreparedLocal { bytes, hash, mesh, clip, warnings } =
-        preparation.await.map_err(|_| "Could not prepare local file")??;
+    let PreparedLocal { bytes, hash, mesh_version, rotate_y, mesh, clip, warnings } = prepared;
     let mut bounds = None;
     let source_bounds = mesh.as_ref().map(|mesh| mesh.source_bounds);
-    let mut axis_conversion = mesh.as_ref().map(|mesh| mesh.axis_conversion.clone());
+    let axis_conversion = mesh.as_ref().map(|mesh| mesh.axis_conversion.clone());
     let animation_info = clip.as_ref().map(|clip| clip.info.clone());
-    let key = cache_key(&hash, user_id, data.group_id.as_deref(), kind, normalize_center);
+    let key = cache_key(&hash, user_id, data.group_id.as_deref(), kind, normalize_center, rotate_y);
     let previous = cache_read(cache_path, &key)?;
     let cache_hit = previous.as_ref().is_some_and(|cached| {
         cached.asset_id.is_some() || cached.operation_path.is_some() || cached.uncertain
@@ -1222,7 +1177,6 @@ async fn publish_one(
     }
     let mut mesh_metadata_error = None;
     if kind == "Mesh" {
-        axis_conversion = Some(format!("{} Published bounds are measured from the uploaded Roblox mesh vertex coordinates in studs (+Y up); source format axes and units are handled by Roblox's importer", axis_conversion.as_deref().unwrap_or("Source axes and units could not be decoded locally.")));
         if let Some(mesh_id) = receipt.mesh_id.as_deref() {
             match uploaded_mesh_bounds(mesh_id, cookie, api_key, csrf).await {
                 Ok(value) => {
@@ -1268,7 +1222,7 @@ async fn publish_one(
         })
     });
     Ok(
-        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetType":kind,"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"moderationText":moderation_text,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":warnings,"meshMetadataError":mesh_metadata_error,"animation":animation_info}),
+        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetType":kind,"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"moderationText":moderation_text,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"meshVersion":mesh_version,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":warnings,"meshMetadataError":mesh_metadata_error,"animation":animation_info}),
     )
 }
 
@@ -1296,6 +1250,7 @@ mod tests {
         tokio::fs::write(directory.join("mesh.bin"), b"5678").await.expect("buffer");
         let second = bundle_gltf(&source, document).await.expect("bundle");
         assert_ne!(Sha256::digest(&first), Sha256::digest(&second));
+        assert!(bundle_gltf(&source, br#"{"asset":{"version":"1.0"}}"#).await.is_err());
         assert!(bundle_gltf(
             &source,
             br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"https://example.com/mesh.bin"}]}"#
@@ -1307,26 +1262,31 @@ mod tests {
     #[test]
     fn cache_is_content_creator_and_type_scoped() {
         assert_ne!(
-            cache_key("hash", Some("1"), None, "Mesh", false),
-            cache_key("hash", Some("1"), None, "Mesh", true)
+            cache_key("hash", Some("1"), None, "Mesh", false, false),
+            cache_key("hash", Some("1"), None, "Mesh", true, false)
         );
         assert_eq!(
-            cache_key("hash", Some("1"), None, "Image", false),
-            cache_key("hash", Some("1"), None, "Image", true),
+            cache_key("hash", Some("1"), None, "Image", false, false),
+            cache_key("hash", Some("1"), None, "Image", true, false),
             "mesh normalization cannot invalidate image cache entries"
         );
         assert_eq!(
-            cache_key("hash", Some("1"), None, "Mesh", false),
+            cache_key("hash", Some("1"), None, "Mesh", false, false),
             hex::encode(Sha256::digest(b"hash|profile:1|group:|type:Mesh")),
             "default cache keys remain compatible"
         );
-        assert_ne!(
-            cache_key("hash", Some("1"), None, "Image", false),
-            cache_key("hash", Some("2"), None, "Image", false)
+        assert_eq!(
+            cache_key("hash", Some("1"), None, "Mesh", true, false),
+            hex::encode(Sha256::digest(b"hash|profile:1|group:|type:Mesh|normalizeCenter:true:v1")),
+            "normalized cache keys remain compatible for unchanged formats"
         );
         assert_ne!(
-            cache_key("hash", Some("1"), None, "Image", false),
-            cache_key("hash", Some("1"), Some("2"), "Image", false)
+            cache_key("hash", Some("1"), None, "Image", false, false),
+            cache_key("hash", Some("2"), None, "Image", false, false)
+        );
+        assert_ne!(
+            cache_key("hash", Some("1"), None, "Image", false, false),
+            cache_key("hash", Some("1"), Some("2"), "Image", false, false)
         );
         let path =
             std::env::temp_dir().join(format!("trap-publish-{}.sqlite3", uuid::Uuid::new_v4()));
@@ -1353,6 +1313,64 @@ mod tests {
         assert!(warned);
         assert!(prepare_local(b"junk".to_vec(), "glb", "Mesh", true).is_err());
         assert!(prepare_local(b"not a clip".to_vec(), "rbxm", "Animation", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_v4_meshes_ignore_old_upload_receipts_in_both_centering_modes() {
+        use crate::commands::spoofer::mesh::orientation_tests::binary_mesh;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("triangle.MESH");
+        let file = PublishFile {
+            path: path.to_string_lossy().into_owned(),
+            asset_type: None,
+            name: None,
+            description: None,
+        };
+        let mut scope = InspectionScope {
+            cache_path: directory.path().join("cache.sqlite3"),
+            profile_id: Some("1".into()),
+            group_id: None,
+            normalize_center: false,
+        };
+        let receipt = CachedUpload { asset_id: Some("123".into()), ..Default::default() };
+        for version in ["2.00", "3.00", "3.01", "4.00", "4.01", "5.00", "6.00", "7.00"] {
+            let bytes = binary_mesh(version, false);
+            let hash = hex::encode(Sha256::digest(&bytes));
+            std::fs::write(&path, bytes).expect("mesh");
+            let rotated = matches!(version, "4.00" | "4.01");
+            for normalize in [false, true] {
+                scope.normalize_center = normalize;
+                let key = |rotate| cache_key(&hash, Some("1"), None, "Mesh", normalize, rotate);
+                cache_write(&scope.cache_path, &key(false), &receipt).expect("old receipt");
+                let inspection = inspect_one(file.clone(), &scope).await;
+                assert!(inspection.error.is_none(), "{version}: {:?}", inspection.error);
+                assert_eq!(inspection.sha256.as_deref(), Some(hash.as_str()));
+                assert_eq!(inspection.mesh_version.as_deref(), Some(version));
+                assert_eq!(inspection.cache_hit, !rotated, "{version}, centered={normalize}");
+                if rotated {
+                    cache_write(&scope.cache_path, &key(true), &receipt).expect("new receipt");
+                    assert!(inspect_one(file.clone(), &scope).await.cache_hit);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn required_mesh_conversions_never_fall_back_to_raw_uploads() {
+        let directory = tempfile::tempdir().expect("directory");
+        for extension in ["MESH", "obj"] {
+            let source = directory.path().join(format!("invalid.{extension}"));
+            let bytes = b"version 4.01\n";
+            for normalize in [false, true] {
+                assert!(prepare_local(bytes.to_vec(), extension, "Mesh", normalize).is_err());
+            }
+            assert!(stage_file(&source, bytes.to_vec(), directory.path()).await.is_err());
+        }
+        let obj = b"version 4.01\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let prepared = prepare_local(obj.to_vec(), "obj", "Mesh", false).expect("OBJ");
+        assert!(prepared.mesh_version.is_none() && !prepared.rotate_y);
+        assert_eq!(prepared.mesh.expect("converted OBJ").extension, "glb");
     }
     #[tokio::test]
     async fn inspection_keeps_input_order_and_reports_errors_per_file() {
@@ -1425,12 +1443,12 @@ mod tests {
     #[test]
     fn animation_cache_entries_are_separate_from_other_types() {
         assert_ne!(
-            cache_key("hash", Some("1"), Some("764544807"), "Animation", false),
-            cache_key("hash", Some("1"), Some("764544807"), "Mesh", false)
+            cache_key("hash", Some("1"), Some("764544807"), "Animation", false, false),
+            cache_key("hash", Some("1"), Some("764544807"), "Mesh", false, false)
         );
         assert_eq!(
-            cache_key("hash", Some("1"), None, "Animation", true),
-            cache_key("hash", Some("1"), None, "Animation", false),
+            cache_key("hash", Some("1"), None, "Animation", true, false),
+            cache_key("hash", Some("1"), None, "Animation", false, false),
             "mesh normalization cannot invalidate animation cache entries"
         );
     }

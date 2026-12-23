@@ -212,7 +212,7 @@ fn publish_schema() -> Value {
         "studioPathMap":{"type":"object","additionalProperties":{"type":"string"},"description":"Absolute local path -> rbxasset://relative/path. Local refs from last Studio scan are inferred automatically."},
         "pushToStudio":{"type":"boolean","description":"Apply published IDs to local references in the selected Studio. Default false."},
         "studioSessionId":{"type":"string","description":"Explicit connected Studio session id from get_status."},
-        "dry_run":{"type":"boolean","description":"Inspect files, destination, cache hits and quota estimate without uploading, granting permissions or modifying Studio."}
+        "dry_run":{"type":"boolean","description":"Preview files, destination, cache hits and quota without uploading, granting permissions or changing Studio. Roblox .mesh previews include source meshVersion (e.g. \"4.01\"), axisConversion and warnings."}
     },"required":["files"],"additionalProperties":false})
 }
 
@@ -268,7 +268,7 @@ fn access_schema() -> Value {
 
 fn apply_mesh_schema() -> Value {
     json!({"type":"object","properties":{
-        "meshId":{"type":"string","pattern":"^[1-9]\\d{0,19}$"},
+        "meshId":{"type":"string","pattern":"^[1-9]\\d{0,19}$","description":"Geometry ID from get_job. To verify orientation, apply it to a clone and compare its render with the original in Studio."},
         "instancePath":{"type":"string","minLength":1,"maxLength":4096,"description":"Path to an existing MeshPart or a Model, e.g. Workspace.MyModel.Part."},
         "meshPartName":{"type":"string","minLength":1,"maxLength":100,"description":"Required when instancePath points to a Model; creates a child with this name."},
         "studioSessionId":{"type":"string"},
@@ -306,7 +306,7 @@ fn cancel_job_schema() -> Value {
 }
 
 pub const TOOLS: &[ToolDef] = &[
-    ToolDef { name: "download_assets", description: "Download original authenticated Roblox asset bytes without uploads, acquisitions, permission grants or Studio changes. Requires explicit sessionId. Returns jobId immediately; get_job reports downloaded/error per asset, actual type/format, absolutePath, byteLength, sha256 and cacheHit. Cancelling preserves completed files.", timeout_secs: 60, schema: download_schema },
+    ToolDef { name: "download_assets", description: "Download original authenticated Roblox asset bytes without uploads, acquisitions, permission grants or Studio changes. Requires explicit sessionId. Returns jobId immediately. get_job reports downloaded/error per asset, actual type/format, meshVersion for Roblox meshes, absolutePath, byteLength, sha256 and cacheHit. Cancelling preserves completed files.", timeout_secs: 60, schema: download_schema },
     ToolDef { name: "export_scene_bundle", description: "Capture a visual scene from an explicit Studio session in paginated read-only batches, then download unique referenced assets. Returns jobId and manifestPath. Manifest preserves instance IDs, hierarchy, transforms in studs/Roblox Y-up, materials, Lighting and effects. Ambiguous paths require roots with className/ordinal or instance id. Scripts excluded; unsupported CSG/Terrain and missing assets are explicit, never silently converted.", timeout_secs: 30, schema: scene_bundle_schema },
     ToolDef { name: "lookup_ids", description: "Look up only requested original or uploaded IDs in local job results, returning new ID, type and moderation without network uploads.", timeout_secs: 20, schema: lookup_schema },
     ToolDef { name: "check_access", description: "Check Use permissions and matching asset ownership for a universe or group. permissionGranted reports explicit Use/All grants; canUse confirms effective use from permission or ownership, otherwise null. No grants or uploads.", timeout_secs: 100, schema: access_schema },
@@ -314,8 +314,8 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef { name: "apply_mesh_to_studio", description: "Create or update a MeshPart through AssetService:CreateMeshPartAsync in the selected Edit Studio. Preserves existing identity, CFrame, Size, appearance, collision, shadows and children. Model paths require meshPartName. Save the place afterward.", timeout_secs: 110, schema: apply_mesh_schema },
     ToolDef { name: "get_settings", description: "Read automatic permissions and upload behavior from the same persistent settings used by the UI. Contains no credentials.", timeout_secs: 20, schema: empty },
     ToolDef { name: "update_settings", description: "Patch automatic permissions and upload behavior in the UI's shared settings. Omitted fields stay unchanged. Example: {grantPermissions:{enabled:true,subjectType:Group,ids:[764544807]}} (IDs must be strings).", timeout_secs: 20, schema: settings_schema },
-    ToolDef { name: "publish_assets", description: "Publish local image/audio/mesh files and animation clips (.rbxm/.rbxmx with a root KeyframeSequence or CurveAnimation) as new assets through the shared job pipeline. Detects types, converts Roblox .mesh v2-7, keeps animation Loop/Priority, caches SHA256+profile/group, waits for moderation, returns imageId, model assetId plus actual meshId, or animation assetId. dry_run previews without writes. Follow with get_job(jobId).", timeout_secs: 60, schema: publish_schema },
-    ToolDef { name: "publish_folder", description: "Publish supported files from a local folder using the same cache, jobs, permissions and Studio path replacement as publish_assets. Supports recursive traversal, relative glob filtering and assetType filtering (e.g. Animation).", timeout_secs: 60, schema: folder_schema },
+    ToolDef { name: "publish_assets", description: "Publish local images, audio, meshes and animation clips (.rbxm/.rbxmx with one root KeyframeSequence or CurveAnimation). Detects types, keeps Loop/Priority and caches uploads by SHA-256 per profile/group. Converts Roblox .mesh v2-7 to static GLB, automatically rotating only v4.00 and v4.01 by 180° around Y. Use dry_run to preview or get_job(jobId) for moderation, assetId, imageId and meshId.", timeout_secs: 60, schema: publish_schema },
+    ToolDef { name: "publish_folder", description: "Publish a folder using the same cache, jobs, permissions and Studio path replacement as publish_assets. Supports recursion, relative glob and assetType filters. Use dry_run to preview the automatic 180° Y correction for .mesh v4.00 and v4.01 only.", timeout_secs: 60, schema: folder_schema },
     ToolDef { name: "grant_permissions", description: "Grant Use permission on existing assets to Universe, Group or User IDs. Batch runs through the shared job queue; get_job returns per-asset permission status and failure reasons. dry_run performs no grants.", timeout_secs: 60, schema: permission_grant_schema },
     ToolDef { name: "get_permissions", description: "Read existing recipients and Use permissions for each asset. Partial failures are returned per asset. Uses the active profile without exposing credentials.", timeout_secs: 620, schema: permission_assets_schema },
     ToolDef { name: "retry_failed", description: "Retry failed uploads or permission grants from the given historical job. Completed local uploads are recovered from cache rather than uploaded again.", timeout_secs: 60, schema: retry_schema },
@@ -345,7 +345,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "get_job",
-        description: "Progress/results of spoof, publish or permission jobs: per-asset IDs, cache hits, moderation (rejections include source file/hash and Roblox's text), permission status (granted/failed/rate_limited/not_requested), path mappings and failures. Accepts historical jobId; waitSeconds<=600 or waitUntilDone. Live jobs include health {idleSeconds, stalled}: stalled means no asset progressed for 5 minutes; then cancel_job with force:true.",
+        description: "Track current or past jobs by jobId with waitSeconds<=600 or waitUntilDone. Reports IDs, cache hits, moderation (rejections include file/hash and Roblox's text), permissions (granted/failed/rate_limited/not_requested), path mappings and failures. Published .mesh files include source meshVersion, axisConversion and warnings. Use meshId for geometry and assetId for the Model. Check health.idleSeconds on live jobs. If health.stalled (5 minutes without progress), use cancel_job with force:true.",
         timeout_secs: 110,
         schema: job_schema,
     },
@@ -499,6 +499,12 @@ mod tests {
         assert_eq!(folder_schema()["properties"]["normalizeCenter"]["type"], "boolean");
         for schema in [publish_schema(), folder_schema()] {
             assert_eq!(schema["properties"]["assetType"]["enum"], json!(PUBLISH_TYPES));
+            assert_eq!(schema["properties"]["dry_run"]["type"], "boolean");
+            let preview = schema["properties"]["dry_run"]["description"].as_str().expect("preview");
+            for field in ["meshVersion", "axisConversion", "warnings"] {
+                assert!(preview.contains(field) && job.description.contains(field), "{field}");
+                assert!(schema["properties"].get(field).is_none());
+            }
             assert!(!schema["required"]
                 .as_array()
                 .expect("required")

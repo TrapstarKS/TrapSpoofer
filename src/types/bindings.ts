@@ -573,6 +573,7 @@ export type PublishFileInspection = {
   warnings: string[];
   bounds: MeshBounds | null;
   sourceBounds: MeshBounds | null;
+  meshVersion: string | null;
   axisConversion: string | null;
   animation: AnimationInfo | null;
 };

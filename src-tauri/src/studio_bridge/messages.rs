@@ -168,7 +168,7 @@ fn asset_id_pattern() -> &'static Regex {
     RE.get_or_init(|| {
         #[allow(clippy::unwrap_used)]
         Regex::new(
-            r#"^(?i)(?:(?:https?://(?:www\.)?)?roblox\.com/(?:asset/?\?[^"'\s&]*?id=|library/)|create\.roblox\.com/(?:marketplace/)?|rbxassetid://|rbxasset://|rbxthumb://[^/]*/?)?(\d+)$"#,
+            r#"^(?i)(?:(?:https?://(?:www\.)?)?roblox\.com/asset/?\?id=(\d+)&version=\d+|(?:(?:https?://(?:www\.)?)?roblox\.com/(?:asset/?\?[^"'\s&]*?id=|library/)|create\.roblox\.com/(?:marketplace/)?|rbxassetid://|rbxasset://|rbxthumb://[^/]*/?)?(\d+))$"#,
         ).expect("Invalid asset id regex")
     })
 }
@@ -1414,7 +1414,7 @@ fn normalize_asset_id(value: &str) -> Option<&str> {
     }
 
     if let Some(captures) = asset_id_pattern().captures(trimmed) {
-        if let Some(asset_id) = captures.get(1) {
+        if let Some(asset_id) = captures.get(1).or_else(|| captures.get(2)) {
             let id = asset_id.as_str();
             if !is_blocked_asset_id(id) && !id.is_empty() {
                 return Some(id);
@@ -1614,6 +1614,11 @@ mod tests {
     #[test]
     fn extracts_supported_content_ids() {
         assert_eq!(normalize_asset_id("rbxassetid://12345"), Some("12345"));
+        assert_eq!(normalize_asset_id("roblox.com/asset/?id=54321&version=1"), Some("54321"));
+        assert_eq!(
+            normalize_asset_id("https://www.roblox.com/asset?id=1234567890123456&version=2"),
+            Some("1234567890123456")
+        );
         assert_eq!(normalize_asset_id("0"), None);
     }
 

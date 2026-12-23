@@ -32,6 +32,14 @@ local function normalizeAssetId(value: any): string?
 		return nil
 	end
 
+	if string.find(str, "&version=", 1, true) then
+		local url = str:gsub("^https?://", ""):gsub("^www%.", "")
+		local id = url:match("^roblox%.com/asset/?%?id=(%d+)&version=%d+$")
+		if id then
+			return if #id <= 20 then id else nil
+		end
+	end
+
 	local assetId = string.match(str, "^rbxassetid://(%d+)$")
 		or string.match(str, "^rbxasset://(%d+)$")
 		or string.match(str, "^id=(%d+)$")

@@ -17,6 +17,7 @@ end
 source ..= [[
 return {
 	apply = applyPatch,
+	clearMeshes = clearMeshTemplateCache,
 	register = registerObject,
 	normalize = normalizePatch,
 	contains = stringContainsAssetReference,
@@ -35,6 +36,9 @@ local api = luau.load(source, {
 	debugName = "local reference patching",
 	environment = {
 		typeof = function(value: any): string
+			if type(value) == "table" and value.ClassName then
+				return "Instance"
+			end
 			return if type(value) == "table" and value.isContent then "Content" else typeof(value)
 		end,
 		Content = {
@@ -63,6 +67,7 @@ local api = luau.load(source, {
 					changeDuringLoad()
 				end
 				local temporary = {
+					ClassName = "MeshPart",
 					uri = content.Uri,
 					IsA = function(_obj: any, className: string): boolean
 						return className == "MeshPart"
@@ -100,6 +105,9 @@ local function object(className: string): any
 		GetFullName = function(): string
 			return "Workspace.Target"
 		end,
+		GetChildren = function(): { any }
+			return {}
+		end,
 		ApplyMesh = function(self: any, mesh: any): ()
 			self.MeshId = mesh.uri
 		end,
@@ -110,7 +118,11 @@ local function apply(obj: any, raw: any): (boolean, string?)
 	raw.token = api.register(obj)
 	local patch, err = api.normalize(raw)
 	assert(patch, err)
-	return api.apply(patch)
+	local ok, reason = api.apply(patch)
+	if raw.action == "replaceMeshPart" then
+		api.clearMeshes()
+	end
+	return ok, reason
 end
 
 for _, property in ipairs({

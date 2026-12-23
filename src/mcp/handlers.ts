@@ -18,12 +18,13 @@ import { useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
 import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
+import type { PublishFileInspection } from '../types/bindings';
 import type { SpooferAssetResult } from '../types/tauriEvents';
 import { loadCachedGroups, loadCachedUsers, normalizeId } from '../utils/robloxProfiles';
 import { isTauriRuntime } from '../utils/tauriRuntime';
 import { profileUploadAuth } from '../utils/uploadAuth';
 import { classifyError, McpError } from './errors';
-import { historicalJob, historyResponse, jobResponse } from './jobs';
+import { historicalJob, historyResponse, jobResponse, meshSummary } from './jobs';
 import {
   activeSceneBundle,
   cancelSceneBundle,
@@ -364,20 +365,30 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
     ),
   };
   const destination = safeDestination(input);
-  const files = await invoke<Array<Record<string, unknown>>>('inspect_publish_files', {
-    files: input.files,
-    profileId: destination.profile,
-    groupId: destination.groupId,
-    normalizeCenter: input.normalizeCenter ?? false,
-  });
-  if (input.dry_run)
+  const hasMesh = input.files.some((file) =>
+    file.type ? file.type === 'Mesh' : /\.(mesh|fbx|obj|gltf|glb)$/i.test(file.path),
+  );
+  const guidance = hasMesh
+    ? {
+        meshGuidance:
+          'Use meshId from get_job for MeshPart.MeshId. The assetId identifies the Model. In Studio, render the original and published meshes from the front on clones with the same size and rotation. Draco vertices alone cannot verify orientation.',
+      }
+    : {};
+  if (input.dry_run) {
+    const files = await invoke<PublishFileInspection[]>('inspect_publish_files', {
+      files: input.files,
+      profileId: destination.profile,
+      groupId: destination.groupId,
+      normalizeCenter: input.normalizeCenter ?? false,
+    });
     return {
       dry_run: true,
       count: files.length,
       ...(assetType ? { assetType } : {}),
       byType: publishTypeCounts(files),
+      ...meshSummary(files),
+      ...guidance,
       errors: files.filter((file) => file.error).length,
-      files,
       destination,
       grantPermissions: input.grantPermissions ?? configuredPermissions(),
       quotaEstimate: {
@@ -388,7 +399,9 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
         ).length,
         note: 'Estimate; cache hits use no upload quota. Roblox enforces creator-specific limits.',
       },
+      files,
     };
+  }
   let studioPathMap = input.studioPathMap;
   if (input.pushToStudio) {
     await studioStatus();
@@ -414,6 +427,7 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
     started: true,
     ...(await spoofer.runAssetAction({ ...input, studioPathMap })),
     destination,
+    ...guidance,
     next: 'Call get_job with jobId and waitSeconds for moderation, assetId/meshId/imageId, permission results and pathMappings.',
   };
 }
@@ -444,7 +458,7 @@ async function checkSession(accountId: string): Promise<SessionStatus> {
   return live;
 }
 
-function publishTypeCounts(files: Array<Record<string, unknown>>) {
+function publishTypeCounts(files: PublishFileInspection[]) {
   const counts: Record<string, number> = {};
   for (const file of files) {
     const type = typeof file.type === 'string' && file.type ? file.type : 'unsupported';

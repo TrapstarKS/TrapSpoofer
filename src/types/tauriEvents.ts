@@ -48,6 +48,7 @@ export type SpooferAssetResult = {
   cacheHit?: boolean;
   bounds?: MeshBounds | null;
   sourceBounds?: MeshBounds | null;
+  meshVersion?: string | null;
   axisConversion?: string | null;
   normalizeCenter?: boolean;
   meshMetadataError?: string | null;

@@ -8,6 +8,20 @@ import {
 export type JobFilter = 'all' | 'failed' | 'uploaded';
 export type JobSort = 'newest' | 'oldest' | 'failures';
 
+/** Local publish jobs use the source file path as the row ID. */
+export function replayableRows(rows: readonly SpoofJobAssetResult[]) {
+  const all = new Map<string, SpoofJobAssetResult>();
+  const failed = new Map<string, SpoofJobAssetResult>();
+  for (const row of rows) {
+    if ('path' in row && row.path != null) continue;
+    const { id } = row;
+    if (typeof id !== 'string' || !/^[1-9]\d{0,19}$/.test(id)) continue;
+    if (!all.has(id)) all.set(id, row);
+    if (!failed.has(id) && spoofJobResultKind(row) === 'failed') failed.set(id, row);
+  }
+  return { all: [...all.values()], failed: [...failed.values()] };
+}
+
 interface IndexedRow {
   row: SpoofJobAssetResult;
   kind: SpoofJobResultKind;

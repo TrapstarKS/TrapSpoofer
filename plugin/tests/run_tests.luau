@@ -53,10 +53,15 @@ local plugin = {
 	},
 }
 
+local guid = 0
 local game = {
 	GetService = function(_self, serviceName)
 		if serviceName == "HttpService" then
 			return {
+				GenerateGUID = function(): string
+					guid += 1
+					return string.format("%08d-aaaa-bbbb-cccc-dddddddddddd", guid)
+				end,
 				RequestAsync = function()
 					return { Success = true, StatusCode = 200, Body = "{}" }
 				end,
@@ -67,6 +72,8 @@ local game = {
 					return {}
 				end,
 			}
+		elseif serviceName == "LogService" then
+			return { MessageOut = { Connect = function() end } }
 		elseif serviceName == "RunService" then
 			return {
 				IsStudio = function()
@@ -158,6 +165,11 @@ describe("patcher.luau", function()
 		expect(normalizeAssetId("rbxassetid://12345")).to_equal("12345")
 		expect(normalizeAssetId("12345")).to_equal("12345")
 		expect(normalizeAssetId("roblox.com/asset/?id=54321&version=1")).to_equal("54321")
+		expect(normalizeAssetId("https://www.roblox.com/asset?id=54321&version=2")).to_equal(
+			"54321"
+		)
+		expect(normalizeAssetId("roblox.com/asset/?id=54321&version=invalid")).to_equal(nil)
+		expect(normalizeAssetId("example.com/asset/?id=54321&version=1")).to_equal(nil)
 	end)
 
 	it("should reject invalid patch actions", function()
@@ -169,8 +181,8 @@ end)
 describe("properties.luau", function()
 	it("should correctly identify property text limits using real constants", function()
 		expect(getMaxRecordValueBytes("Source")).to_equal(MAX_SCRIPT_SOURCE_BYTES)
-		expect(getMaxRecordValueBytes("Text")).to_equal(MAX_STRING_VALUE_BYTES)
-		expect(getMaxRecordValueBytes("MeshId")).to_equal(MAX_ASSET_URL_BYTES)
+		expect(getMaxRecordValueBytes("Text")).to_equal(MAX_RECORD_TEXT_VALUE_BYTES)
+		expect(getMaxRecordValueBytes("MeshId")).to_equal(MAX_RECORD_VALUE_BYTES)
 	end)
 
 	it("should safely extract metadata without throwing", function()

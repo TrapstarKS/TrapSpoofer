@@ -174,6 +174,8 @@ pub struct OriginalDownload {
     #[serde(rename = "type")]
     pub kind: String,
     pub format: String,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub mesh_version: Option<String>,
     pub absolute_path: String,
     pub local_path: String,
     pub byte_length: u64,
@@ -185,10 +187,17 @@ pub struct OriginalDownload {
 /// Format detection (full image decode, Roblox model parse, mesh bounds) and
 /// the SHA-256 digest, run on the blocking pool so large assets do not stall
 /// the async workers that drive other downloads.
-async fn analyze_original(bytes: Vec<u8>) -> Result<(OriginalFormat, String), String> {
-    tokio::task::spawn_blocking(move || -> Result<(OriginalFormat, String), String> {
+async fn analyze_original(
+    bytes: Vec<u8>,
+) -> Result<(OriginalFormat, String, Option<String>), String> {
+    tokio::task::spawn_blocking(move || {
         let detected = classify_original(&bytes)?;
-        Ok((detected, hex::encode(Sha256::digest(&bytes))))
+        let mesh_version = if detected.kind == "mesh" {
+            crate::commands::spoofer::mesh::roblox_version(&bytes).map(str::to_owned)
+        } else {
+            None
+        };
+        Ok((detected, hex::encode(Sha256::digest(&bytes)), mesh_version))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -242,7 +251,7 @@ pub async fn cached_original(
         }
         let bytes = tokio::fs::read(&expected).await.map_err(|error| error.to_string())?;
         let byte_length = bytes.len() as u64;
-        let (kind, sha256) = analyze_original(bytes).await?;
+        let (kind, sha256, mesh_version) = analyze_original(bytes).await?;
         if kind.extension != entry.format
             || kind.kind != entry.kind
             || entry.byte_length != byte_length
@@ -250,6 +259,7 @@ pub async fn cached_original(
         {
             return Err("Existing download failed file type, size, or SHA256 validation.".into());
         }
+        entry.mesh_version = mesh_version;
         entry.cache_hit = true;
         entry.status = "downloaded".into();
         entry.success = true;
@@ -269,7 +279,7 @@ pub async fn save_original(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<OriginalDownload, String> {
-    let (detected, sha256) = analyze_original(bytes.to_vec()).await?;
+    let (detected, sha256, mesh_version) = analyze_original(bytes.to_vec()).await?;
     let parent = prepare_directory(&directory.join(detected.directory)).await?;
     if !parent.starts_with(directory) {
         return Err("Download output folder is outside the requested directory.".into());
@@ -293,6 +303,7 @@ pub async fn save_original(
         status: "downloaded".into(),
         kind: detected.kind.into(),
         format: detected.extension.into(),
+        mesh_version,
         absolute_path: destination.to_string_lossy().into_owned(),
         local_path: destination.to_string_lossy().into_owned(),
         byte_length: bytes.len() as u64,
@@ -318,6 +329,7 @@ pub async fn save_original(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::spoofer::mesh::orientation_tests::binary_mesh;
 
     fn png() -> Vec<u8> {
         let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]));
@@ -345,31 +357,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn derives_mesh_version_from_original_bytes_even_with_legacy_or_stale_metadata() {
+        let directory = tempfile::tempdir().expect("directory");
+        let root = prepare_directory(directory.path()).await.expect("root");
+        let bytes = binary_mesh("4.01", false);
+        let entry = save_original(&root, "456", &bytes, false).await.expect("save mesh");
+        let mut legacy = serde_json::to_value(&entry).expect("metadata");
+        assert_eq!(legacy["meshVersion"], "4.01");
+        assert_eq!(entry.sha256, hex::encode(Sha256::digest(&bytes)));
+        legacy.as_object_mut().expect("object").remove("meshVersion");
+        let mut stale = legacy.clone();
+        stale["meshVersion"] = "2.00".into();
+        for metadata in [legacy, stale] {
+            tokio::fs::write(metadata_path(&root, "456"), metadata.to_string())
+                .await
+                .expect("write");
+            let cached = cached_original(&root, "456", false).await.expect("cache").expect("hit");
+            assert!(cached.cache_hit);
+            assert_eq!(cached.mesh_version.as_deref(), Some("4.01"));
+            assert_eq!(cached.sha256, entry.sha256);
+        }
+        assert_eq!(tokio::fs::read(&entry.absolute_path).await.expect("bytes"), bytes);
+    }
+
+    #[tokio::test]
     async fn preserves_original_mesh_bytes_and_rejects_mismatched_cache_paths() {
-        let mut bytes = b"version 2.00\n".to_vec();
-        let mut header = vec![0u8; 12];
-        header[..2].copy_from_slice(&12u16.to_le_bytes());
-        header[2] = 40;
-        header[3] = 12;
-        header[4..8].copy_from_slice(&3u32.to_le_bytes());
-        header[8..12].copy_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&header);
-        for point in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
-            let mut vertex = [0u8; 40];
-            for (index, coordinate) in point.iter().enumerate() {
-                vertex[index * 4..index * 4 + 4].copy_from_slice(&coordinate.to_le_bytes());
-            }
-            bytes.extend_from_slice(&vertex);
-        }
-        for index in [0u32, 1, 2] {
-            bytes.extend_from_slice(&index.to_le_bytes());
-        }
+        let bytes = binary_mesh("2.00", false);
         assert_eq!(classify_original(&bytes).expect("mesh"), format("mesh", "mesh"));
         assert!(classify_original(&bytes[..30]).is_err());
         let directory =
             std::env::temp_dir().join(format!("trapspoofer-mesh-{}", uuid::Uuid::new_v4()));
         let root = prepare_directory(&directory).await.expect("directory");
         let entry = save_original(&root, "456", &bytes, false).await.expect("save mesh");
+        assert_eq!(entry.mesh_version.as_deref(), Some("2.00"));
         assert!(Path::new(&entry.absolute_path).ends_with(Path::new("meshes").join("456.mesh")));
         assert_eq!(tokio::fs::read(&entry.absolute_path).await.expect("bytes"), bytes);
         let mut changed = entry.clone();
@@ -392,6 +412,7 @@ mod tests {
         let root = prepare_directory(&directory).await.expect("directory");
         let bytes = png();
         let entry = save_original(&root, "123", &bytes, false).await.expect("save");
+        assert!(serde_json::to_value(&entry).expect("result").get("meshVersion").is_none());
         assert!(Path::new(&entry.absolute_path).ends_with(Path::new("textures").join("123.png")));
         assert_eq!(tokio::fs::read(&entry.absolute_path).await.expect("read"), bytes);
         assert!(cached_original(&root, "123", false).await.expect("cache").expect("hit").cache_hit);

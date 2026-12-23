@@ -62,6 +62,32 @@ describe('ActivityView', () => {
     expect(screen.getByText('history.retryFailed')).toBeInTheDocument();
   });
 
+  it('keeps local mesh reports available without offering ID replay', async () => {
+    const assetResults = [
+      { id: '/Update4/123456.mesh', name: 'Hair', success: true, newId: '999999' },
+      { id: '/Update4/654321.mesh', name: 'Coat', success: false },
+    ];
+    vi.mocked(invoke).mockResolvedValue([{ ...job, assetResults }]);
+    render(<ActivityView />);
+    fireEvent.click(await screen.findByText('history.to'));
+
+    expect(screen.getByText('Hair')).toBeInTheDocument();
+    expect(screen.getByText('Coat')).toBeInTheDocument();
+    expect(screen.getByText('history.exportCsv')).toBeInTheDocument();
+    expect(screen.queryByText('history.redo')).not.toBeInTheDocument();
+    expect(screen.queryByText('history.retryFailed')).not.toBeInTheDocument();
+  });
+
+  it('offers redo but no retry when only local files failed in a mixed job', async () => {
+    const assetResults = [job.assetResults[0], { id: '654321.mesh', success: false }];
+    vi.mocked(invoke).mockResolvedValue([{ ...job, assetResults }]);
+    render(<ActivityView />);
+    fireEvent.click(await screen.findByText('history.to'));
+
+    expect(screen.getByText('history.redo')).toBeInTheDocument();
+    expect(screen.queryByText('history.retryFailed')).not.toBeInTheDocument();
+  });
+
   it('shows the empty state', async () => {
     vi.mocked(invoke).mockResolvedValue([]);
     render(<ActivityView />);

@@ -8,7 +8,7 @@ import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
 import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 import * as tauriRuntime from '../utils/tauriRuntime';
-import { classifyError } from './errors';
+import { classifyError, compact } from './errors';
 import { handlers } from './handlers';
 import { sanitizeMcp } from './sanitize';
 import { getSettings } from './settings';
@@ -109,19 +109,99 @@ describe('MCP shared configuration and previews', () => {
   });
 
   it('publish dry run only inspects files and reports cache quota savings', async () => {
-    vi.mocked(invoke).mockResolvedValueOnce([
+    const files = [
       { path: '/a.png', type: 'Image', cacheHit: true },
-      { path: '/b.mesh', type: 'Mesh', cacheHit: false },
-    ]);
-    await expect(
-      handlers.publish_assets({
-        files: [{ path: '/a.png' }, { path: '/b.mesh' }],
-        pushToStudio: true,
-        dry_run: true,
-      }),
-    ).resolves.toMatchObject({ dry_run: true, quotaEstimate: { uploads: 1 } });
+      {
+        path: '/b.mesh',
+        type: 'Mesh',
+        cacheHit: false,
+        meshVersion: '4.01',
+        axisConversion: 'Converted to GLB',
+        warnings: ['Static geometry', 'Local bounds only'],
+      },
+      { path: '/bad.mesh', type: 'Mesh', cacheHit: false, error: 'Invalid mesh header' },
+    ];
+    vi.mocked(invoke).mockResolvedValueOnce(files);
+    const preview = await handlers.publish_assets({
+      files: files.map(({ path }) => ({ path })),
+      pushToStudio: true,
+      dry_run: true,
+    });
+    expect(compact(preview)).toMatchObject({
+      dry_run: true,
+      byType: { Image: 1, Mesh: 2 },
+      byMeshVersion: { '4.01': 1 },
+      meshesWithWarnings: 1,
+      errors: 1,
+      quotaEstimate: { uploads: 1 },
+      files,
+      meshGuidance: expect.stringMatching(/meshId.*assetId.*Studio.*clones/),
+    });
     expect(invoke).toHaveBeenCalledExactlyOnceWith('inspect_publish_files', expect.any(Object));
     expect(useSpooferStore.getState().isSpoofing).toBe(false);
+  });
+
+  it('counts exact mesh versions across cached and new folder entries', async () => {
+    const files = ['2.00', '3.01', '4.00', '4.01', '4.01'].map((meshVersion, i) => ({
+      path: `/models/${i}.mesh`,
+      type: 'Mesh',
+      meshVersion,
+      cacheHit: i === 4,
+    }));
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(files.map(({ path }) => ({ path })))
+      .mockResolvedValueOnce(files);
+    const preview = await handlers.publish_folder({ dir: '/models', dry_run: true });
+    expect(preview).toMatchObject({
+      count: 5,
+      byMeshVersion: { '2.00': 1, '3.01': 1, '4.00': 1, '4.01': 2 },
+      quotaEstimate: { uploads: 4 },
+      files,
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps mesh diagnostics in job history and maps only successful paths to geometry IDs', async () => {
+    const jobId = '68c62c9c-d841-4cb5-91ae-1cef9d51f507';
+    const mesh = {
+      id: '/a.mesh',
+      path: '/a.mesh',
+      type: 'mesh',
+      assetId: '11111',
+      meshId: '22222',
+      meshVersion: '4.01',
+      axisConversion: 'Converted to GLB',
+      warnings: ['Static geometry'],
+      success: true,
+    };
+    const failed = {
+      id: '/b.mesh',
+      path: '/b.mesh',
+      type: 'mesh',
+      assetId: '33333',
+      meshId: '44444',
+      meshVersion: '2.00',
+      meshMetadataError: 'Still processing',
+      success: false,
+    };
+    const files = [{ path: mesh.path }, { path: failed.path }];
+    vi.mocked(invoke).mockResolvedValue([{ id: jobId, assetResults: [mesh, failed] }]);
+    vi.spyOn(spoofer, 'runAssetAction').mockResolvedValue({ jobId, assets: files.length });
+    await expect(handlers.publish_assets({ files })).resolves.toMatchObject({
+      jobId,
+      meshGuidance: expect.stringContaining('meshId'),
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    const summary = await handlers.get_job({ jobId, summary: true });
+    expect(summary).toMatchObject({
+      byMeshVersion: { '4.01': 1, '2.00': 1 },
+      meshesWithWarnings: 1,
+    });
+    expect(summary).not.toHaveProperty('assets');
+    const job = compact(await handlers.get_job({ jobId, includeMappings: true }));
+    expect(job).toMatchObject({ assets: [mesh, failed] });
+    expect(job).toHaveProperty('pathMappings', { '/a.mesh': 'rbxassetid://22222' });
+    expect(job).toHaveProperty('mappings', { '/a.mesh': '22222' });
   });
 
   it('previews an animation folder with its type filter, counts and destination', async () => {
@@ -152,6 +232,7 @@ describe('MCP shared configuration and previews', () => {
       quotaEstimate: { uploads: 1 },
       grantPermissions: { subjectType: 'Group', ids: ['764544807'] },
     });
+    expect(preview).not.toHaveProperty('meshGuidance');
     expect(invoke).toHaveBeenNthCalledWith(1, 'list_publish_folder', {
       directory: '/idles',
       recursive: false,

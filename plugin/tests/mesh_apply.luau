@@ -106,6 +106,11 @@ local function fixture(): any
 	f.api = luau.load(source, {
 		debugName = "mesh apply under test",
 		environment = {
+			typeof = function(value: any): string
+				return if type(value) == "table" and value.ClassName
+					then "Instance"
+					else typeof(value)
+			end,
 			game = f.game,
 			SERVICES_TO_SCAN = { "Workspace", "ReplicatedStorage" },
 			Content = {
@@ -217,6 +222,30 @@ test(
 		equal(f.recorded, true)
 	end
 )
+
+test("ApplyMesh preserves the rotated part, attachment and weld transforms", function()
+	local f = fixture()
+	local partFrame = f.part.CFrame * roblox.CFrame.Angles(0.2, -0.7, 0.3)
+	local attachmentFrame = roblox.CFrame.new(1, 2, -3) * roblox.CFrame.Angles(0, 0.5, 0)
+	local c0 = roblox.CFrame.new(2, 0, 1) * roblox.CFrame.Angles(0.4, 0, 0)
+	local c1 = roblox.CFrame.new(-1, 3, 0) * roblox.CFrame.Angles(0, 0, -0.6)
+	f.part.CFrame = partFrame
+	f.attachment.CFrame = attachmentFrame
+	local root = instance("Part", "Root", f.model)
+	local weld = instance("Weld", "Weld", f.part)
+	weld.Part0, weld.Part1 = root, f.part
+	weld.C0, weld.C1 = c0, c1
+
+	local result = f.run()
+	assert(result.success, result.error)
+	equal(f.part.CFrame, partFrame)
+	equal(f.attachment.CFrame, attachmentFrame)
+	equal(weld.Parent, f.part)
+	equal(weld.Part0, root)
+	equal(weld.Part1, f.part)
+	equal(weld.C0, c0)
+	equal(weld.C1, c1)
+end)
 
 test("preserveSize false uses loaded mesh bounds", function()
 	local f = fixture()

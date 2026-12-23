@@ -2,6 +2,9 @@ use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
 
+#[cfg(test)]
+pub(crate) mod orientation_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct MeshVector {
     pub x: f64,
@@ -81,6 +84,15 @@ impl Geometry {
         )
     }
 
+    fn rotate_y_180(&mut self) {
+        for vertex in &mut self.vertices {
+            for axis in [0, 2] {
+                vertex.position[axis] = -vertex.position[axis];
+                vertex.normal[axis] = -vertex.normal[axis];
+            }
+        }
+    }
+
     fn center(&mut self, bounds: MeshBounds) {
         for vertex in &mut self.vertices {
             for (value, center) in
@@ -143,7 +155,10 @@ fn parse_binary_geometry(
     if vertex_end > data.len() || face_end > data.len() {
         return Err("Truncated mesh geometry".into());
     }
-    let mut geometry = Geometry::default();
+    let mut geometry = Geometry {
+        vertices: Vec::with_capacity(vertex_count),
+        faces: Vec::with_capacity(face_count),
+    };
     for i in 0..vertex_count {
         let offset = vertex_offset + i * stride;
         geometry.vertices.push(Vertex {
@@ -196,7 +211,10 @@ fn parse_draco(data: &[u8]) -> Result<Geometry, String> {
         mesh.attribute_by_unique_id(0).ok_or("Draco mesh has no positions")?.read_f32s(count, 3);
     let normals = mesh.attribute_by_unique_id(1).map(|attribute| attribute.read_f32s(count, 3));
     let uvs = mesh.attribute_by_unique_id(2).map(|attribute| attribute.read_f32s(count, 2));
-    let mut geometry = Geometry::default();
+    let mut geometry = Geometry {
+        vertices: Vec::with_capacity(count),
+        faces: Vec::with_capacity(mesh.num_faces()),
+    };
     for i in 0..count {
         geometry.vertices.push(Vertex {
             position: [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]],
@@ -231,17 +249,29 @@ fn apply_lod(
     if start > end || end > geometry.faces.len() {
         return Err("Mesh has invalid LOD offsets".into());
     }
-    geometry.faces = geometry.faces[start..end].to_vec();
+    geometry.faces.truncate(end);
+    geometry.faces.drain(..start);
     Ok(())
 }
 
+const VERSION_HEADER_LEN: usize = b"version 0.00\n".len();
+
+pub fn roblox_version(data: &[u8]) -> Option<&str> {
+    let header = data.get(..VERSION_HEADER_LEN)?.strip_prefix(b"version ")?.strip_suffix(b"\n")?;
+    if !matches!(header, [b'0'..=b'9', b'.', b'0'..=b'9', b'0'..=b'9']) {
+        return None;
+    }
+    std::str::from_utf8(header).ok()
+}
+
+pub fn needs_y_rotation(data: &[u8]) -> bool {
+    matches!(roblox_version(data), Some("4.00" | "4.01"))
+}
+
 fn parse_roblox_mesh(data: &[u8]) -> Result<Geometry, String> {
-    let newline =
-        data.iter().position(|byte| *byte == b'\n').ok_or("Missing Roblox mesh version header")?;
-    let version =
-        std::str::from_utf8(&data[..newline]).map_err(|_| "Invalid mesh version header")?;
-    let data = &data[newline + 1..];
-    if matches!(version, "version 6.00" | "version 7.00") {
+    let version = roblox_version(data).ok_or("Invalid Roblox mesh version header")?;
+    let data = &data[VERSION_HEADER_LEN..];
+    if matches!(version, "6.00" | "7.00") {
         let mut offset = 0;
         let mut geometry = None;
         let mut lod = None;
@@ -283,21 +313,21 @@ fn parse_roblox_mesh(data: &[u8]) -> Result<Geometry, String> {
     }
     let header_size = usize::from(u16_at(data, 0)?);
     let (count, faces, stride, skinning, lod_count) = match version {
-        "version 2.00" if header_size == 12 => (
+        "2.00" if header_size == 12 => (
             u32_at(data, 4)? as usize,
             u32_at(data, 8)? as usize,
             usize::from(*data.get(2).ok_or("Missing vertex stride")?),
             false,
             0,
         ),
-        "version 3.00" | "version 3.01" if header_size == 16 => (
+        "3.00" | "3.01" if header_size == 16 => (
             u32_at(data, 8)? as usize,
             u32_at(data, 12)? as usize,
             usize::from(*data.get(2).ok_or("Missing vertex stride")?),
             false,
             usize::from(u16_at(data, 6)?),
         ),
-        "version 4.00" | "version 4.01" | "version 5.00" if header_size >= 24 => (
+        "4.00" | "4.01" | "5.00" if header_size >= 24 => (
             u32_at(data, 4)? as usize,
             u32_at(data, 8)? as usize,
             40,
@@ -398,7 +428,9 @@ fn glb(geometry: Geometry) -> Result<Vec<u8>, String> {
     if geometry.vertices.is_empty() || geometry.faces.is_empty() {
         return Err("Mesh contains no geometry".into());
     }
-    let mut bytes = Vec::new();
+    let index_offset = geometry.vertices.len() * 36;
+    let index_length = geometry.faces.len() * 12;
+    let binary_length = index_offset + index_length;
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for vertex in &geometry.vertices {
@@ -409,49 +441,43 @@ fn glb(geometry: Geometry) -> Result<Vec<u8>, String> {
             min[i] = min[i].min(vertex.position[i]);
             max[i] = max[i].max(vertex.position[i]);
         }
-        for value in vertex.position.iter().chain(&vertex.normal).chain(&vertex.uv) {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes.extend_from_slice(&vertex.color);
-    }
-    let index_offset = bytes.len();
-    for face in &geometry.faces {
-        for index in face {
-            bytes.extend_from_slice(&index.to_le_bytes());
-        }
     }
     let mut document = serde_json::to_vec(&json!({
         "asset":{"version":"2.0","generator":"TrapSpoofer"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
         "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":3},"indices":4}]}],
-        "buffers":[{"byteLength":bytes.len()}],
-        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":index_offset,"byteStride":36,"target":34962},{"buffer":0,"byteOffset":index_offset,"byteLength":bytes.len()-index_offset,"target":34963}],
+        "buffers":[{"byteLength":binary_length}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":index_offset,"byteStride":36,"target":34962},{"buffer":0,"byteOffset":index_offset,"byteLength":index_length,"target":34963}],
         "accessors":[{"bufferView":0,"byteOffset":0,"componentType":5126,"count":geometry.vertices.len(),"type":"VEC3","min":min,"max":max},{"bufferView":0,"byteOffset":12,"componentType":5126,"count":geometry.vertices.len(),"type":"VEC3"},{"bufferView":0,"byteOffset":24,"componentType":5126,"count":geometry.vertices.len(),"type":"VEC2"},{"bufferView":0,"byteOffset":32,"componentType":5121,"normalized":true,"count":geometry.vertices.len(),"type":"VEC4"},{"bufferView":1,"componentType":5125,"count":geometry.faces.len()*3,"type":"SCALAR"}]
     })).map_err(|_| "Could not encode mesh metadata")?;
     while document.len() % 4 != 0 {
         document.push(b' ');
     }
-    while bytes.len() % 4 != 0 {
-        bytes.push(0);
-    }
-    let length = 12 + 8 + document.len() + 8 + bytes.len();
-    let mut result = b"glTF".to_vec();
+    let length = 12 + 8 + document.len() + 8 + binary_length;
+    let mut result = Vec::with_capacity(length);
+    result.extend_from_slice(b"glTF");
     result.extend_from_slice(&2u32.to_le_bytes());
     result.extend_from_slice(&(length as u32).to_le_bytes());
     result.extend_from_slice(&(document.len() as u32).to_le_bytes());
     result.extend_from_slice(b"JSON");
     result.extend_from_slice(&document);
-    result.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    result.extend_from_slice(&(binary_length as u32).to_le_bytes());
     result.extend_from_slice(b"BIN\0");
-    result.extend_from_slice(&bytes);
+    for vertex in &geometry.vertices {
+        for value in vertex.position.iter().chain(&vertex.normal).chain(&vertex.uv) {
+            result.extend_from_slice(&value.to_le_bytes());
+        }
+        result.extend_from_slice(&vertex.color);
+    }
+    for index in geometry.faces.iter().flatten() {
+        result.extend_from_slice(&index.to_le_bytes());
+    }
+    debug_assert_eq!(result.len(), length);
     Ok(result)
 }
 
 pub fn convert_to_glb(data: &[u8], extension: &str) -> Result<Vec<u8>, String> {
-    glb(if extension.eq_ignore_ascii_case("obj") {
-        parse_obj(data)?
-    } else {
-        parse_roblox_mesh(data)?
-    })
+    let format = if extension.eq_ignore_ascii_case("obj") { "obj" } else { "mesh" };
+    prepare_upload(data, format, false).map(|mesh| mesh.bytes)
 }
 
 pub fn roblox_bounds(data: &[u8]) -> Result<MeshBounds, String> {
@@ -841,7 +867,6 @@ fn parse_gltf(data: &[u8]) -> Result<Geometry, String> {
             }
         }
     }
-    geometry.bounds()?;
     Ok(geometry)
 }
 
@@ -859,28 +884,18 @@ pub fn prepare_upload(
 ) -> Result<PreparedMesh, String> {
     let extension = extension.to_ascii_lowercase();
     let mut warnings = Vec::new();
-    if matches!(extension.as_str(), "gltf" | "glb") {
-        let mut geometry = parse_gltf(data)?;
-        let source_bounds = geometry.bounds()?;
-        if normalize_center {
-            geometry.center(source_bounds);
-        }
-        let bounds = geometry.bounds()?;
-        if normalize_center {
-            warnings.push("Converted the default scene pose to static GLB geometry with centered vertex coordinates. Materials, rigging, animation, morph targets, vertex colors and smooth normals are not preserved".into());
-        }
-        return Ok(PreparedMesh {
-            bytes: if normalize_center { glb(geometry)? } else { data.to_vec() },
-            extension: if normalize_center { "glb".into() } else { extension },
-            bounds,
-            source_bounds,
-            axis_conversion: "glTF right-handed +Y up, +Z front; XYZ axes preserved. glTF declares meters; local geometry conversion retains numeric distances (1 numeric unit = 1 stud), without physical-unit rescaling. Local source bounds describe the default scene pose".into(),
-            warnings,
-        });
-    }
+    let rotate_y = extension == "mesh" && needs_y_rotation(data);
     let (mut geometry, axis_conversion) = match extension.as_str() {
         "obj" => (parse_obj(data)?, "OBJ has no declared axes or units; XYZ positions preserved as Roblox Y-up coordinates, 1 numeric unit = 1 stud".into()),
-        "mesh" => (parse_roblox_mesh(data)?, "Roblox mesh XYZ coordinates preserved, +Y up, distances in studs".into()),
+        "mesh" => {
+            let axes = if rotate_y {
+                "Rotated positions and normals 180° around Y for Studio import. Distances in studs."
+            } else {
+                "Roblox mesh XYZ coordinates preserved, +Y up, distances in studs"
+            };
+            (parse_roblox_mesh(data)?, axes.into())
+        }
+        "gltf" | "glb" => (parse_gltf(data)?, "glTF right-handed +Y up, +Z front; XYZ axes preserved. glTF declares meters; local geometry conversion retains numeric distances (1 numeric unit = 1 stud), without physical-unit rescaling. Local source bounds describe the default scene pose".into()),
         "fbx" => parse_fbx(data)?,
         _ => return Err("Unsupported mesh format".into()),
     };
@@ -888,9 +903,14 @@ pub fn prepare_upload(
     if normalize_center {
         geometry.center(source_bounds);
     }
-    let bounds = geometry.bounds()?;
-    let convert = extension != "fbx" || normalize_center;
-    if convert {
+    if rotate_y {
+        geometry.rotate_y_180();
+    }
+    let bounds = if normalize_center || rotate_y { geometry.bounds()? } else { source_bounds };
+    let convert = normalize_center || matches!(extension.as_str(), "mesh" | "obj");
+    if normalize_center && matches!(extension.as_str(), "gltf" | "glb") {
+        warnings.push("Converted the default scene pose to static GLB geometry with centered vertex coordinates. Materials, rigging, animation, morph targets, vertex colors and smooth normals are not preserved".into());
+    } else if convert {
         warnings.push("Converted to static GLB geometry. Materials, rigging and facial animation are not preserved".into());
     }
     Ok(PreparedMesh {
