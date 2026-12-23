@@ -169,6 +169,10 @@ fn settings_schema() -> Value {
         "skipOwned":{"type":"boolean"},"keepNameAndDescription":{"type":"boolean"},
         "animationMode":{"type":"string","enum":["animation","clip_replace","clip_parent","clip_parent_id"]},
         "enableArchiveRecovery":{"type":"boolean"},"autoPush":{"type":"boolean"},
+        "publishRateLimit":{"type":"object","description":"App-wide creation limits shared across jobs and accounts. Omitted fields retain the current setting.","properties":{
+            "concurrency":{"type":"integer","minimum":1,"maximum":32,"default":8},
+            "requestsPerMinute":{"type":"integer","minimum":1,"maximum":120,"default":100}
+        },"additionalProperties":false},
         "permissionRateLimit":{"type":"object","properties":{
             "maxAttempts":{"type":"integer","minimum":1,"maximum":10},
             "concurrency":{"type":"integer","minimum":1,"maximum":16},
@@ -206,6 +210,10 @@ fn publish_schema() -> Value {
         },"required":["path"],"additionalProperties":false}},
         "assetType":{"type":"string","enum":PUBLISH_TYPES,"description":"Expected type for every file without its own type. Animation uploads binary .rbxm clips byte-for-byte (Loop and Priority preserved) and converts .rbxmx to verified binary."},
         "normalizeCenter":{"type":"boolean","description":"Center mesh geometry before upload. Default false; normalized meshes have a separate cache entry."},
+        "bundleMeshes":{"type":"object","description":"Group uncached .mesh files into GLB Models. Omit to upload individually or pass {} for defaults. Only confirmed technical failures can trigger splitting. Moderation rejections are reported without resubmitting.","properties":{
+            "maxMeshes":{"type":"integer","minimum":1,"maximum":1000,"default":25},
+            "maxMB":{"type":"integer","minimum":1,"maximum":20,"default":18,"description":"Maximum bundled GLB size in MiB."}
+        },"additionalProperties":false},
         "profile":{"type":"string","description":"Saved profile id, name or @username; defaults to active profile. Does not change the app's selection."},
         "groupId":{"type":["string","null"],"description":"Target group; omit for the active group (personal when profile is another profile), null for personal uploads."},
         "grantPermissions":grant_schema(),
@@ -312,13 +320,13 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef { name: "check_access", description: "Check Use permissions and matching asset ownership for a universe or group. permissionGranted reports explicit Use/All grants; canUse confirms effective use from permission or ownership, otherwise null. No grants or uploads.", timeout_secs: 100, schema: access_schema },
     ToolDef { name: "recheck_moderation", description: "Recheck only tracked pending assets with GET requests. Approved/rejected assets are reused; nothing is re-uploaded. Results update local history.", timeout_secs: 100, schema: permission_assets_schema },
     ToolDef { name: "apply_mesh_to_studio", description: "Create or update a MeshPart through AssetService:CreateMeshPartAsync in the selected Edit Studio. Preserves existing identity, CFrame, Size, appearance, collision, shadows and children. Model paths require meshPartName. Save the place afterward.", timeout_secs: 110, schema: apply_mesh_schema },
-    ToolDef { name: "get_settings", description: "Read automatic permissions and upload behavior from the same persistent settings used by the UI. Contains no credentials.", timeout_secs: 20, schema: empty },
-    ToolDef { name: "update_settings", description: "Patch automatic permissions and upload behavior in the UI's shared settings. Omitted fields stay unchanged. Example: {grantPermissions:{enabled:true,subjectType:Group,ids:[764544807]}} (IDs must be strings).", timeout_secs: 20, schema: settings_schema },
-    ToolDef { name: "publish_assets", description: "Publish local images, audio, meshes and animation clips (.rbxm/.rbxmx with one root KeyframeSequence or CurveAnimation). Detects types, keeps Loop/Priority and caches uploads by SHA-256 per profile/group. Converts Roblox .mesh v2-7 to static GLB, automatically rotating only v4.00 and v4.01 by 180° around Y. Use dry_run to preview or get_job(jobId) for moderation, assetId, imageId and meshId.", timeout_secs: 60, schema: publish_schema },
-    ToolDef { name: "publish_folder", description: "Publish a folder using the same cache, jobs, permissions and Studio path replacement as publish_assets. Supports recursion, relative glob and assetType filters. Use dry_run to preview the automatic 180° Y correction for .mesh v4.00 and v4.01 only.", timeout_secs: 60, schema: folder_schema },
+    ToolDef { name: "get_settings", description: "Read publishRateLimit, automatic permissions and other persistent upload settings. Contains no credentials.", timeout_secs: 20, schema: empty },
+    ToolDef { name: "update_settings", description: "Patch publishRateLimit, automatic permissions and other persistent upload settings. Omitted fields stay unchanged. Example: {grantPermissions:{enabled:true,subjectType:Group,ids:[764544807]}} (IDs must be strings).", timeout_secs: 20, schema: settings_schema },
+    ToolDef { name: "publish_assets", description: "Publish local images, audio, meshes and animation clips (.rbxm/.rbxmx with one root KeyframeSequence or CurveAnimation). Detects types, keeps Loop/Priority and caches uploads by SHA-256 per profile/group. Converts Roblox .mesh v2-7 to static GLB, automatically rotating only v4.00 and v4.01 by 180° around Y. Use bundleMeshes to group .mesh files, dry_run to preview, or get_job(jobId) for moderation, assetId, imageId, meshId and meshes.", timeout_secs: 60, schema: publish_schema },
+    ToolDef { name: "publish_folder", description: "Publish a folder using the same cache, jobs, permissions and Studio path replacement as publish_assets. Supports bundleMeshes, recursion, relative glob and assetType filters. Use dry_run to preview the automatic 180° Y correction for .mesh v4.00 and v4.01 only.", timeout_secs: 60, schema: folder_schema },
     ToolDef { name: "grant_permissions", description: "Grant Use permission on existing assets to Universe, Group or User IDs. Batch runs through the shared job queue; get_job returns per-asset permission status and failure reasons. dry_run performs no grants.", timeout_secs: 60, schema: permission_grant_schema },
     ToolDef { name: "get_permissions", description: "Read existing recipients and Use permissions for each asset. Partial failures are returned per asset. Uses the active profile without exposing credentials.", timeout_secs: 620, schema: permission_assets_schema },
-    ToolDef { name: "retry_failed", description: "Retry failed uploads or permission grants from the given historical job. Completed local uploads are recovered from cache rather than uploaded again.", timeout_secs: 60, schema: retry_schema },
+    ToolDef { name: "retry_failed", description: "Retry technical failures and failed permission grants from a historical job. Moderation rejections are skipped. Completed local uploads are recovered from cache rather than uploaded again.", timeout_secs: 60, schema: retry_schema },
     ToolDef {
         name: "get_status",
         description: "Compact overview: active profile and upload target (user/group), selected Studio, running job and Studio busy lock with its age. summary:false adds every Studio session, game owner and last scan. Compare game owner to upload target before publishing.",
@@ -345,7 +353,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "get_job",
-        description: "Track current or past jobs by jobId with waitSeconds<=600 or waitUntilDone. Reports IDs, cache hits, moderation (rejections include file/hash and Roblox's text), permissions (granted/failed/rate_limited/not_requested), path mappings and failures. Published .mesh files include source meshVersion, axisConversion and warnings. Use meshId for geometry and assetId for the Model. Check health.idleSeconds on live jobs. If health.stalled (5 minutes without progress), use cancel_job with force:true.",
+        description: "Track current or past jobs by jobId with waitSeconds<=600 or waitUntilDone. Reports IDs, cache hits, moderation (rejections include file/hash and Roblox's text), permissions (granted/failed/rate_limited/not_requested), path mappings and failures. Published .mesh files include source meshVersion, axisConversion and warnings. Use meshId for geometry and assetId for the Model. Multi-mesh GLBs return meshes with name, meshId and textureId per node. Check health.idleSeconds on live jobs. If health.stalled (5 minutes without progress), use cancel_job with force:true.",
         timeout_secs: 110,
         schema: job_schema,
     },
@@ -480,6 +488,22 @@ mod tests {
         }
         assert_eq!(spoof_schema()["properties"]["grantPermissions"], grant_schema());
         assert_eq!(folder_schema()["required"], json!(["dir"]));
+    }
+
+    #[test]
+    fn publish_limits_and_bundle_options_are_distinct() {
+        let settings = settings_schema();
+        let rate = &settings["properties"]["publishRateLimit"];
+        assert_eq!(rate["additionalProperties"], false);
+        assert_eq!(rate["properties"]["concurrency"]["default"], 8);
+        assert_eq!(rate["properties"]["requestsPerMinute"]["default"], 100);
+        for schema in [publish_schema(), folder_schema()] {
+            assert!(schema["properties"].get("publishRateLimit").is_none());
+            let bundle = &schema["properties"]["bundleMeshes"];
+            assert_eq!(bundle["additionalProperties"], false);
+            assert_eq!(bundle["properties"]["maxMeshes"]["default"], 25);
+            assert_eq!(bundle["properties"]["maxMB"]["default"], 18);
+        }
     }
 
     #[test]

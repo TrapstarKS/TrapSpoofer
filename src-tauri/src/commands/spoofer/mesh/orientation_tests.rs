@@ -1,4 +1,6 @@
-use super::{convert_to_glb, prepare_upload, roblox_bounds, MeshBounds};
+use super::{
+    bundle_glbs, convert_to_glb, glb_node_names, prepare_upload, roblox_bounds, MeshBounds,
+};
 
 type Triangle = [[f32; 3]; 3];
 const POSITIONS: Triangle = [[2.0, 3.0, 4.0], [8.0, 7.0, 6.0], [4.0, 9.0, 12.0]];
@@ -93,24 +95,91 @@ fn check_upload(
         assert_eq!(prepared.bounds, bounds, "{version}");
         let glb = gltf::Gltf::from_slice(&prepared.bytes).expect("GLB");
         let mesh = glb.meshes().next().expect("mesh");
+        check_triangle(&glb, mesh, expected, normals);
+    }
+}
+
+#[track_caller]
+fn check_triangle(glb: &gltf::Gltf, mesh: gltf::Mesh<'_>, positions: Triangle, normals: Triangle) {
+    let primitive = mesh.primitives().next().expect("triangle");
+    let reader = primitive.reader(|_| glb.blob.as_deref());
+    assert_eq!(reader.read_positions().expect("positions").collect::<Vec<_>>(), positions);
+    assert_eq!(reader.read_normals().expect("normals").collect::<Vec<_>>(), normals);
+    assert_eq!(reader.read_indices().expect("indices").into_u32().collect::<Vec<_>>(), [2, 0, 1]);
+    assert_eq!(reader.read_tex_coords(0).expect("UVs").into_f32().collect::<Vec<_>>(), UVS);
+    assert_eq!(reader.read_colors(0).expect("colors").into_rgba_u8().collect::<Vec<_>>(), COLORS);
+}
+
+#[test]
+fn bundles_keep_each_mesh_orientation_and_vertex_attributes() {
+    for normalize in [false, true] {
+        let v4 = prepare_upload(&binary_mesh("4.01", true), "mesh", normalize).expect("v4");
+        let v5 = prepare_upload(&binary_mesh("5.00", false), "mesh", normalize).expect("v5");
+        let bytes = bundle_glbs(&[("Left", &v4.bytes), ("Right", &v5.bytes)]).expect("bundle");
+        assert_eq!(glb_node_names(&bytes).expect("names"), ["Left", "Right"]);
+        let glb = gltf::Gltf::from_slice(&bytes).expect("GLB");
+        let scene = glb.default_scene().expect("scene");
+        let mut nodes = scene.nodes();
+        let left = nodes.next().expect("Left").mesh().expect("left mesh");
+        let right = nodes.next().expect("Right").mesh().expect("right mesh");
+        assert!(nodes.next().is_none());
+        let positions = if normalize {
+            POSITIONS.map(|[x, y, z]| [x - 5.0, y - 6.0, z - 8.0])
+        } else {
+            POSITIONS
+        };
+        let rotate = |[x, y, z]: [f32; 3]| [-x, y, -z];
+        check_triangle(&glb, left, positions.map(rotate), NORMALS.map(rotate));
+        check_triangle(&glb, right, positions, NORMALS);
+    }
+}
+
+#[test]
+fn bundles_reject_ambiguous_names_and_malformed_parts() {
+    let mut bytes = convert_to_glb(&binary_mesh("2.00", false), "mesh").expect("fixture");
+    assert!(bundle_glbs(&[]).is_err());
+    assert!(bundle_glbs(&[(" ", &bytes)]).is_err());
+    assert!(bundle_glbs(&[("A", &bytes), ("A", &bytes)]).is_err());
+    bytes[8..12].fill(0);
+    assert!(bundle_glbs(&[("A", &bytes)]).is_err());
+    assert!(glb_node_names(&bytes).is_err());
+}
+
+#[test]
+fn glb_scene_order_and_named_instances_survive_normalization() {
+    use serde_json::json;
+
+    let single = convert_to_glb(&binary_mesh("5.00", false), "mesh").expect("fixture");
+    let mut container = gltf::binary::Glb::from_slice(&single).expect("GLB");
+    let mut document: serde_json::Value = serde_json::from_slice(&container.json).expect("JSON");
+    document["scene"] = json!(1);
+    document["scenes"] = json!([{"nodes":[0]}, {"nodes":[3, 1]}]);
+    document["nodes"] = json!([
+        {"name":"Unused", "mesh":0},
+        {"name":"Right", "mesh":0, "translation":[10, 0, 0]},
+        {"mesh":0},
+        {"name":"Parent", "children":[4, 2]},
+        {"name":"Left", "mesh":0, "translation":[-10, 0, 0]}
+    ]);
+    container.json = serde_json::to_vec(&document).expect("JSON").into();
+    let bytes = container.to_vec().expect("GLB");
+    let names = ["Left", "", "Right"];
+    assert_eq!(glb_node_names(&bytes).expect("source names"), names);
+    let raw = prepare_upload(&bytes, "glb", false).expect("raw");
+    assert_eq!(raw.bytes, bytes);
+    let centered = prepare_upload(&bytes, "glb", true).expect("normalized");
+    assert_eq!(glb_node_names(&centered.bytes).expect("normalized names"), names);
+    assert_eq!(centered.bounds.center, [0.0; 3].into());
+    assert_eq!(centered.bounds.size, [26.0, 6.0, 8.0].into());
+    assert_eq!(super::gltf_bounds(&centered.bytes).expect("encoded bounds"), centered.bounds);
+    let glb = gltf::Gltf::from_slice(&centered.bytes).expect("normalized GLB");
+    for (node, expected_min_x) in glb.default_scene().expect("scene").nodes().zip([-13., -3., 7.]) {
+        let mesh = node.mesh().expect("mesh");
         let primitive = mesh.primitives().next().expect("triangle");
-        let reader = primitive.reader(|_| glb.blob.as_deref());
-        let actual = reader.read_positions().expect("positions").collect::<Vec<_>>();
-        assert_eq!(actual, expected, "{version}, centered={normalize}, skinned={skinned}");
-        assert_eq!(
-            reader.read_normals().expect("normals").collect::<Vec<_>>(),
-            normals,
-            "{version}"
-        );
-        assert_eq!(
-            reader.read_indices().expect("indices").into_u32().collect::<Vec<_>>(),
-            [2, 0, 1]
-        );
-        assert_eq!(reader.read_tex_coords(0).expect("UVs").into_f32().collect::<Vec<_>>(), UVS);
-        assert_eq!(
-            reader.read_colors(0).expect("colors").into_rgba_u8().collect::<Vec<_>>(),
-            COLORS
-        );
+        let positions =
+            primitive.reader(|_| glb.blob.as_deref()).read_positions().expect("positions");
+        let min_x = positions.map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        assert!((min_x - expected_min_x).abs() < 0.00001);
     }
 }
 

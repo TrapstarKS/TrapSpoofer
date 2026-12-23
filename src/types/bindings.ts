@@ -100,6 +100,8 @@ export const commands = {
     typedError<PublishFile[], AppError>(
       __TAURI_INVOKE('list_publish_folder', { directory, recursive, glob, assetType }),
     ),
+  setPublishRateLimit: (limit: PublishRateLimit) =>
+    __TAURI_INVOKE<void>('set_publish_rate_limit', { limit }),
   getAssetPermissions: (assetIds: string[], cookie: string | null, apiKey: string | null) =>
     typedError<AssetPermissionsResult[], AppError>(
       __TAURI_INVOKE('get_asset_permissions', { assetIds, cookie, apiKey }),
@@ -108,6 +110,11 @@ export const commands = {
   spooferResume: (jobId: string) => __TAURI_INVOKE<boolean>('spoofer_resume', { jobId }),
   spooferCancel: (jobId: string) => __TAURI_INVOKE<boolean>('spoofer_cancel', { jobId }),
   forceResetSpooferJob: () => __TAURI_INVOKE<void>('force_reset_spoofer_job'),
+  /**
+   *  Backend view of the job slot, independent of the UI store, so callers can
+   *  detect a stalled job or a slot that is still held after the UI gave up.
+   */
+  spooferJobStatus: () => __TAURI_INVOKE<SpooferJobStatus>('spoofer_job_status'),
   appendDebugLog: (level: string, source: string | null, message: string) =>
     typedError<boolean, AppError>(__TAURI_INVOKE('append_debug_log', { level, source, message })),
   openLogsFolder: () => typedError<boolean, AppError>(__TAURI_INVOKE('open_logs_folder')),
@@ -389,15 +396,25 @@ export const commands = {
 };
 
 /* Types */
+/**  Clip metadata reported by dry runs and publish results. */
 export type AnimationInfo = {
+  /**  `KeyframeSequence` or `CurveAnimation`. */
   className: string;
+  /**  Name of the clip instance inside the file. */
   clipName: string;
+  /**  `Loop` as Roblox will import it (the class default when not stored). */
   loop: boolean | null;
+  /**  `Priority` enum item name, for example `Idle` or `Action`. */
   priority: string | null;
+  /**  Keyframe count of a `KeyframeSequence`. */
   keyframes: number | null;
+  /**  Curve count of a `CurveAnimation`. */
   curves: number | null;
+  /**  Time of the last keyframe, in seconds. */
   durationSeconds: number | null;
+  /**  `binary` or `xml`. */
   sourceFormat: string;
+  /**  Whether an XML clip was re-encoded as binary before upload. */
   convertedToBinary: boolean;
 };
 
@@ -448,6 +465,11 @@ export type BatchGrantPermissionsResponse = {
   failed_asset_ids: (number | null)[];
   errors: string[];
   results: PermissionAssetResult[];
+};
+
+export type BundleMeshes = {
+  maxMeshes?: number;
+  maxMB?: number;
 };
 
 export type FetchAssetsRequest = {
@@ -578,6 +600,11 @@ export type PublishFileInspection = {
   animation: AnimationInfo | null;
 };
 
+export type PublishRateLimit = {
+  concurrency?: number;
+  requestsPerMinute?: number;
+};
+
 export type RbxInstance = {
   referent: string;
   className: string;
@@ -642,6 +669,8 @@ export type SpooferActionRequest =
 export type SpooferActionRequest_Deserialize = {
   publishFiles: PublishFile[] | null;
   normalizeCenter: boolean | null;
+  publishRateLimit: PublishRateLimit | null;
+  bundleMeshes: BundleMeshes | null;
   grantPermissions: GrantPermissions_Deserialize | null;
   permissionAssetIds: string[] | null;
   jobId: string | null;
@@ -678,6 +707,8 @@ export type SpooferActionRequest_Deserialize = {
 export type SpooferActionRequest_Serialize = {
   publishFiles: PublishFile[] | null;
   normalizeCenter: boolean | null;
+  publishRateLimit: PublishRateLimit | null;
+  bundleMeshes: BundleMeshes | null;
   grantPermissions: GrantPermissions_Serialize | null;
   permissionAssetIds: string[] | null;
   jobId: string | null;
@@ -709,6 +740,14 @@ export type SpooferActionRequest_Serialize = {
   preserveMetadata: boolean | null;
   enableArchiveRecovery: boolean | null;
   proxyUrl: string | null;
+};
+
+export type SpooferJobStatus = {
+  jobId: string | null;
+  paused: boolean;
+  cancelled: boolean;
+  /**  Seconds since the running job last reported progress. */
+  idleSeconds: number | null;
 };
 
 export type StudioAccount = {

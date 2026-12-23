@@ -43,7 +43,8 @@ vi.mock('../../contexts/ConfigContext', () => ({
   })),
 }));
 
-vi.mock('../../stores/configStore', () => ({
+vi.mock('../../stores/configStore', async (original) => ({
+  ...(await original<typeof import('../../stores/configStore')>()),
   useConfigStore: Object.assign(
     vi.fn(() => ({})),
     {

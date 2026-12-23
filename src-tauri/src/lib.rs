@@ -51,6 +51,7 @@ macro_rules! specta_commands {
             crate::commands::ipc::job::run_spoofer_action,
             crate::commands::ipc::job::publish::inspect_publish_files,
             crate::commands::ipc::job::publish::list_publish_folder,
+            crate::commands::ipc::job::publish::set_publish_rate_limit,
             crate::commands::spoofer::permissions::get_asset_permissions,
             crate::commands::ipc::job::spoofer_pause,
             crate::commands::ipc::job::spoofer_resume,

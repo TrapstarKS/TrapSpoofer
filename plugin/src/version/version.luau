@@ -1,1 +1,1 @@
-local PLUGIN_VERSION: string = "3.8.1"
+local PLUGIN_VERSION: string = "3.9.0"

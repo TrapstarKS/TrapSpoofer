@@ -154,6 +154,8 @@ async fn acquire_slot() -> Slot {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Own the slot before sleeping so cancellation also releases it.
+    let guard = Slot;
     let interval =
         Duration::from_micros(1_000_000_000 / u64::from(MILLI_RPS.load(Ordering::Relaxed).max(1)));
     let wait_until = {
@@ -164,7 +166,7 @@ async fn acquire_slot() -> Slot {
         slot
     };
     tokio::time::sleep_until(wait_until).await;
-    Slot
+    guard
 }
 
 fn backoff_ms(attempt: u32, retry_after: Option<u64>) -> u64 {
@@ -719,8 +721,23 @@ mod tests {
             .contains("never echo me"));
         assert!(parse_permissions_page(&json!({"results":[]})).expect("empty list").0.is_empty());
     }
+    // These tests exercise the same process-wide permission budget.
+    static TEST_BUDGET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn cancelling_an_awaited_permission_releases_its_slot() {
+        use futures::FutureExt;
+        let _lock = TEST_BUDGET.lock().await;
+        let next = tokio::time::Instant::now() + Duration::from_secs(10);
+        let previous = NEXT_SLOT.lock().expect("budget").replace(next);
+        assert!(acquire_slot().now_or_never().is_none());
+        *NEXT_SLOT.lock().expect("budget") = previous;
+        assert_eq!(IN_FLIGHT.load(Ordering::Acquire), 0);
+    }
+
     #[tokio::test]
     async fn follows_permission_pages_and_rejects_repeated_tokens() {
+        let _lock = TEST_BUDGET.lock().await;
         use axum::{extract::Query, routing::get, Json, Router};
         use std::collections::HashMap;
         let application=Router::new().route("/permissions",get(|Query(query):Query<HashMap<String,String>>| async move {

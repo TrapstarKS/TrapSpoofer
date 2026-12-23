@@ -22,6 +22,7 @@ import {
 } from '../stores/spooferStore';
 import { requireStudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 import { assertAppIsNotUpdating } from '../stores/updaterStore';
+import type { BundleMeshes } from '../types/bindings';
 import type { SpooferAssetResult } from '../types/tauriEvents';
 import { getStudioPlaceIdFallback } from '../utils/apiClient';
 import { addDebugLog } from '../utils/debugLogger';
@@ -1189,6 +1190,7 @@ export interface AssetActionOptions {
   studioPathMap?: Record<string, string>;
   studioSessionId?: string;
   normalizeCenter?: boolean;
+  bundleMeshes?: BundleMeshes;
 }
 
 export async function runAssetAction(
@@ -1259,6 +1261,8 @@ export async function runAssetAction(
         jobId,
         publishFiles: files ?? null,
         normalizeCenter: options.normalizeCenter ?? false,
+        bundleMeshes: options.bundleMeshes ?? null,
+        publishRateLimit: config.advanced.publishRateLimit,
         permissionAssetIds: permissionIds.length ? permissionIds : null,
         grantPermissions,
         cookie: target.cookie,

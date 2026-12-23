@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { type AppConfig, useConfigStore } from '../stores/configStore';
+import { type AppConfig, publishRateLimitSchema, useConfigStore } from '../stores/configStore';
 
 export const idSchema = z.string().regex(/^[1-9]\d{0,19}$/, 'Expected a positive Roblox ID');
 export const grantPermissionsSchema = z
@@ -47,6 +47,7 @@ export function getSettings() {
     animationMode: config.spoofing.animationMode,
     enableArchiveRecovery: config.advanced.enableArchiveRecovery,
     autoPush: config.general.autoApplyResults,
+    publishRateLimit: config.advanced.publishRateLimit,
     permissionRateLimit: {
       maxAttempts: config.advanced.permissionMaxAttempts,
       concurrency: config.advanced.permissionConcurrency,
@@ -76,6 +77,7 @@ const settingsPatchSchema = z
       .optional(),
     enableArchiveRecovery: z.boolean().optional(),
     autoPush: z.boolean().optional(),
+    publishRateLimit: publishRateLimitSchema.partial().optional(),
     permissionRateLimit: z
       .object({
         maxAttempts: z.number().int().min(1).max(10).optional(),
@@ -110,6 +112,11 @@ export function updateSettings(args: unknown) {
     store.updateConfig('advanced', 'enableArchiveRecovery', patch.enableArchiveRecovery);
   if (patch.autoPush !== undefined)
     store.updateConfig('general', 'autoApplyResults', patch.autoPush);
+  if (patch.publishRateLimit)
+    store.updateConfig('advanced', 'publishRateLimit', {
+      ...store.config.advanced.publishRateLimit,
+      ...patch.publishRateLimit,
+    });
   const limit = patch.permissionRateLimit;
   if (limit?.maxAttempts !== undefined)
     store.updateConfig('advanced', 'permissionMaxAttempts', limit.maxAttempts);

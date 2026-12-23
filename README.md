@@ -215,7 +215,8 @@ Based on **ISpooferMotion V2** by IncredibroXP. TrapSpoofer is licensed under th
   "grantPermissions": { "enabled": true, "subjectType": "Group", "ids": ["764544807"] },
   "skipOwned": true,
   "keepNameAndDescription": true,
-  "animationMode": "animation"
+  "animationMode": "animation",
+  "publishRateLimit": { "concurrency": 8, "requestsPerMinute": 100 }
 }
 ```
 
@@ -223,7 +224,11 @@ Pass that object to `update_settings`. `spoof_assets` accepts `grantPermissions`
 
 Use `get_status` to compare the active upload destination with each connected Studio's place and owner. `scan_studio` returns `localReferences`, including `rbxasset://` property values and quoted URIs in scripts, their disk paths when found, and instance/property usages. Select a window with `studioSessionId` when needed.
 
-`publish_assets` publishes files through the existing uploader and job lifecycle:
+`publishRateLimit` applies to the entire app, including retries, jobs and profiles. It allows 1–32 simultaneous creation requests and 1–120 attempts per rolling minute. The defaults are 8 and 100. A settings change preserves recent requests and cooldowns. Publishing uses the selected creator throughout the job. Processing and moderation run independently of creation, each with up to eight simultaneous requests. The [Roblox OpenAPI specification](https://create.roblox.com/docs/cloud/openapi.json) lists per-IP limits of 120 creates, 300 operation checks and 600 asset metadata reads per minute. Session uploads share the same creation budget. Lower limits in [Roblox response headers](https://create.roblox.com/docs/cloud/reference/rate-limits) also apply.
+
+HTTP 429 reduces concurrency for the affected endpoint and pauses requests for `Retry-After`, or uses exponential backoff with jitter when the header is missing. A timeout with an operation receipt resumes polling. If a POST times out without a receipt, check Creator Hub. The app keeps that hash marked uncertain to prevent an accidental duplicate.
+
+Here is a `publish_assets` request for an image and a mesh.
 
 ```json
 {
@@ -239,9 +244,26 @@ Use `get_status` to compare the active upload destination with each connected St
 }
 ```
 
-Types are inferred from extensions: PNG/JPG/BMP/TGA, OGG/MP3/WAV/FLAC, FBX/OBJ/glTF/GLB, Roblox `.mesh` v2–7 and animation `.rbxm`/`.rbxmx`. A top-level `assetType` (`Image`, `Audio`, `Mesh` or `Animation`) applies to every file without its own `type`; a mismatched file fails individually instead of being uploaded as another type. Roblox mesh and OBJ files are converted to static GLB geometry; materials, rigging and facial animation are not preserved by this conversion. Mesh uploads create a **Model**: `assetId` identifies the model, while `meshId` identifies the MeshPart geometry used by the game. A model containing several different MeshParts reports an ambiguity instead of selecting one silently. Local files are limited to 20 MiB; a folder job accepts up to 1,000 supported files.
+Types are inferred from extensions: PNG/JPG/BMP/TGA, OGG/MP3/WAV/FLAC, FBX/OBJ/glTF/GLB, Roblox `.mesh` v2–7 and animation `.rbxm`/`.rbxmx`. A top-level `assetType` (`Image`, `Audio`, `Mesh` or `Animation`) applies to every file without its own `type`; a mismatched file fails individually instead of being uploaded as another type. Roblox mesh and OBJ files are converted to static GLB geometry; materials, rigging and facial animation are not preserved by this conversion. Mesh uploads create a **Model**. The `assetId` identifies the Model and a single `meshId` identifies geometry used by the game. Local files are limited to 20 MiB; a folder job accepts up to 1,000 supported files.
 
 `publish_folder` accepts the same options with `dir`, `recursive` (default `false`) and optional relative `glob` (for example `**/*.png`) in place of `files`. With `assetType`, only files of that type are listed. Symlinks are skipped. glTF's local buffers and images are bundled with path traversal checks.
+
+A multi-node GLB creates one Model. Its `get_job` result includes `meshes` in source scene order, for example `[{"name":"Body","meshId":"101","textureId":"201"},{"name":"Roof","meshId":"102","textureId":null}]`. Give each mesh node a unique name so that the importer can reorder parts without losing their identities. An ambiguous match returns an error with the accepted Model ID. Multi-node files have no single geometry ID or automatic path replacement. Permissions apply to each distinct mesh ID.
+
+To publish several Roblox `.mesh` files per Model, pass `bundleMeshes` to either publish tool. An empty object uses the defaults shown in this `publish_folder` example.
+
+```json
+{
+  "dir": "/absolute/meshes",
+  "recursive": true,
+  "glob": "**/*.mesh",
+  "bundleMeshes": { "maxMeshes": 25, "maxMB": 18 }
+}
+```
+
+Only uncached `.mesh` files are grouped. The limits are 1–1,000 meshes and 1–20 MiB per bundle. A single file that exceeds the bundle target can still publish individually within the 20 MiB upload limit. Each file retains its SHA-256 cache entry, axis correction, geometry ID and path mapping. Identical inputs share an upload. The dry run counts uncached files before grouping. Only confirmed technical import failures trigger halving a bundle. Moderation rejection stops that bundle, reports its files and excludes it from `retry_failed`. A failure resolving IDs or granting permissions keeps the Model receipt for recovery.
+
+Run `cargo test --manifest-path src-tauri/Cargo.toml --lib benchmark_sustained_publish_files_per_minute -- --ignored --nocapture` to compare serial and parallel scheduling over 60 seconds. The loopback servers simulate one account with empty caches and delays of 100 ms for upload, 700 ms for processing and 300 ms for moderation.
 
 Animations are published from local clip files, without Studio placement or `studioPathMap`:
 
@@ -263,7 +285,7 @@ Dry runs and results include `animation: {className, clipName, loop, priority, k
 
 Job responses contain only that job's assets. `status` is `queued`, `running`, `finished` or `failed`; `done` describes job completion, independently of pending Roblox moderation. The effective `waitSeconds` is capped at 600 seconds; `waitUntilDone:true` waits up to one hour. On timeout the response contains partial results and `done:false`; call again with the same `jobId`. `includeMappings:true` adds only the job's ID mappings. `summary:true` returns job state, counts and failures without asset payloads. `get_history` accepts `jobId`, `limit` and `summary`; full asset details are available through `get_job`, rather than repeated in history.
 
-Each successfully published mesh includes `bounds: {min,max,center,size}` with `{x,y,z}` vectors in Roblox studs, measured from the returned `meshId`, plus an `axisConversion` description. OBJ has no declared axes: XYZ is preserved as Y-up, without guessing a Blender export convention. FBX reports its declared axes and importer policy. `sourceBounds` describes the decoded source pose when available. `normalizeCenter:true` on `publish_assets` or `publish_folder` centers vertex geometry before upload and uses a separate cache entry. Normalizing FBX/glTF/GLB converts the default pose to static geometry and reports lost material/rigging/animation information in `warnings`; unsupported compressed geometry is rejected before a normalized upload. Default passthrough uploads remain supported. If Roblox has not made mesh bounds available yet, the result retains its uploaded IDs and a `meshMetadataError`; retrying reuses the upload.
+Each successfully published single mesh includes `bounds: {min,max,center,size}` with `{x,y,z}` vectors in Roblox studs, measured from the returned `meshId`, plus an `axisConversion` description. OBJ has no declared axes: XYZ is preserved as Y-up, without guessing a Blender export convention. FBX reports its declared axes and importer policy. `sourceBounds` describes the decoded source pose when available. `normalizeCenter:true` on `publish_assets` or `publish_folder` centers vertex geometry before upload and uses a separate cache entry. Normalizing FBX/glTF/GLB converts the default pose to static geometry and reports lost material/rigging/animation information in `warnings`; unsupported compressed geometry is rejected before a normalized upload. Default passthrough uploads remain supported. If Roblox has not made mesh bounds available yet, the result retains its uploaded IDs and a `meshMetadataError`; retrying reuses the upload.
 
 #### Replacing meshes that face backwards
 

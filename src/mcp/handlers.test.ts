@@ -91,6 +91,55 @@ describe('MCP shared configuration and previews', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it('persists partial updates to the shared upload budget and rejects invalid limits', async () => {
+    await expect(handlers.get_settings({})).resolves.toMatchObject({
+      publishRateLimit: { concurrency: 8, requestsPerMinute: 100 },
+    });
+    await handlers.update_settings({ publishRateLimit: { concurrency: 4 } });
+    const publishRateLimit = { concurrency: 4, requestsPerMinute: 80 };
+    await expect(
+      handlers.update_settings({ publishRateLimit: { requestsPerMinute: 80 } }),
+    ).resolves.toMatchObject({ publishRateLimit });
+    expect(
+      JSON.parse(localStorage.getItem('TrapSpoofer_Config')!).advanced.publishRateLimit,
+    ).toEqual(publishRateLimit);
+    for (const invalid of [
+      { concurrency: 0 },
+      { concurrency: 33 },
+      { requestsPerMinute: 121 },
+      { requestsPerMinute: 1.5 },
+      { rate: 8 },
+    ]) {
+      await expect(
+        handlers.update_settings({ skipOwned: true, publishRateLimit: invalid }),
+      ).rejects.toThrow();
+    }
+    expect(getSettings()).toMatchObject({ publishRateLimit, skipOwned: false });
+  });
+
+  it('enables mesh bundling only when requested and validates it before listing a folder', async () => {
+    const files = [{ path: '/a.mesh' }, { path: '/b.mesh' }];
+    const run = vi.spyOn(spoofer, 'runAssetAction').mockResolvedValue({ jobId: 'job', assets: 2 });
+    for (const bundleMeshes of [{ maxMB: 21 }, { maxMeshes: 0 }, { maxMb: 2 }, true]) {
+      await expect(handlers.publish_folder({ dir: '/', bundleMeshes })).rejects.toThrow();
+    }
+    await expect(
+      handlers.publish_assets({ files, publishRateLimit: { concurrency: 1 } }),
+    ).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    await handlers.publish_assets({ files });
+    expect(run.mock.calls[0][0]).not.toHaveProperty('bundleMeshes');
+    await handlers.publish_assets({ files, bundleMeshes: {} });
+    expect(run.mock.calls[1][0]).toMatchObject({ bundleMeshes: { maxMeshes: 25, maxMB: 18 } });
+    vi.mocked(invoke).mockResolvedValueOnce(files);
+    await handlers.publish_folder({ dir: '/', bundleMeshes: { maxMB: 12 } });
+    expect(run.mock.calls[2][0]).toMatchObject({
+      files,
+      bundleMeshes: { maxMeshes: 25, maxMB: 12 },
+    });
+  });
+
   it('spoof and permission dry runs never invoke the backend or mutate job state', async () => {
     await expect(
       handlers.spoof_assets({ assetIds: ['12345678'], autoPush: true, dry_run: true }),

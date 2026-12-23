@@ -98,4 +98,16 @@ describe('useAppInitialization', () => {
     });
     expect(importStudioAccounts).toHaveBeenCalledTimes(1);
   });
+
+  it('updates the backend upload budget on startup and when the settings change', async () => {
+    renderHook(() => useAppInitialization());
+    expect(tauriCore.invoke).toHaveBeenCalledWith('set_publish_rate_limit', {
+      limit: { concurrency: 8, requestsPerMinute: 100 },
+    });
+    const limit = { concurrency: 3, requestsPerMinute: 67 };
+    await act(async () => {
+      useConfigStore.getState().updateConfig('advanced', 'publishRateLimit', limit);
+    });
+    expect(tauriCore.invoke).toHaveBeenCalledWith('set_publish_rate_limit', { limit });
+  });
 });

@@ -112,6 +112,7 @@ export function classifyError(error: unknown) {
 /** `false` values that carry meaning and must survive `compact`. */
 const KEEP_FALSE = new Set([
   'done',
+  'started',
   'owned',
   'checkable',
   'connected',
@@ -132,7 +133,7 @@ const KEEP_FALSE = new Set([
   'partial',
 ]);
 
-const KEEP_NULL = new Set(['absolutePath', 'localPath', 'sha256', 'format']);
+const KEEP_NULL = new Set(['absolutePath', 'localPath', 'sha256', 'format', 'textureId']);
 
 /** Drop null/undefined, empty arrays/objects and irrelevant `false` flags. */
 export function compact<T>(value: T): T {

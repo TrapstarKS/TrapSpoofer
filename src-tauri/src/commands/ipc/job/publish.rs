@@ -1,21 +1,30 @@
+mod cache;
+mod http;
+mod model;
+mod pipeline;
+#[cfg(test)]
+mod server_tests;
+
 use super::animation::{self, AnimationInfo};
 use super::state::{begin_spoofer_job, cancellation, finish_spoofer_job, wait_if_paused};
 
-/// Hard cap per published file (upload + moderation polling + permissions).
-const PUBLISH_FILE_TIMEOUT_SECS: u64 = 600;
-use super::types::SpooferActionRequest;
+use self::http::Api;
+use super::types::{PublishRateLimit, SpooferActionRequest};
 use crate::commands::spoofer::mesh::{
     needs_y_rotation, prepare_upload, roblox_version, MeshBounds, PreparedMesh,
 };
 use crate::commands::spoofer::permissions::{
     permission_status, request_concurrency, sanitize_response, validate_permission_targets,
 };
+use crate::commands::spoofer::publish_limit::{DELIVERY, METADATA, POLL, PUBLISH};
 use crate::commands::spoofer::upload_auth::UploadAuth;
-use crate::commands::spoofer::{publish_asset_with_hooks, PublishHooks};
 use crate::commands::AnyValue;
 use base64::Engine;
+#[cfg(test)]
+use cache::cache_write;
+use cache::{cache_read, CachedUpload};
 use futures::stream::{self, StreamExt};
-use rusqlite::{params, Connection, OptionalExtension};
+use model::{model_meshes, ModelMesh};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,7 +33,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
+// Bound each processing stage separately. Time queuing for a creation
+// permit depends on the user's rate setting and cannot use this deadline.
+const PUBLISH_STAGE_TIMEOUT_SECS: u64 = 600;
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_publish_rate_limit(limit: PublishRateLimit) {
+    PUBLISH.configure(limit.concurrency.clamp(1, 32), limit.requests_per_minute.clamp(1, 120));
+}
 
 #[derive(Clone, Deserialize, Serialize, specta::Type)]
 pub struct PublishFile {
@@ -63,41 +81,6 @@ pub struct PublishFileInspection {
     pub mesh_version: Option<String>,
     pub axis_conversion: Option<String>,
     pub animation: Option<AnimationInfo>,
-}
-
-#[derive(Clone, Default)]
-struct CachedUpload {
-    asset_id: Option<String>,
-    operation_path: Option<String>,
-    mesh_id: Option<String>,
-    image_id: Option<String>,
-    uncertain: bool,
-}
-
-fn cache_connection(path: &Path) -> Result<Connection, String> {
-    let connection = Connection::open(path).map_err(|_| "Could not open local publish cache")?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|_| "Could not configure publish cache")?;
-    connection.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS publish_cache (cache_key TEXT PRIMARY KEY, asset_id TEXT, operation_path TEXT, mesh_id TEXT, image_id TEXT, uncertain INTEGER NOT NULL DEFAULT 0)").map_err(|_| "Could not initialize local publish cache")?;
-    Ok(connection)
-}
-
-fn cache_read(path: &Path, key: &str) -> Result<Option<CachedUpload>, String> {
-    if !path.try_exists().map_err(|_| "Could not inspect local publish cache")? {
-        return Ok(None);
-    }
-    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| "Could not open local publish cache")?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|_| "Could not configure publish cache")?;
-    connection.query_row("SELECT asset_id,operation_path,mesh_id,image_id,uncertain FROM publish_cache WHERE cache_key=?1", [key], |row| Ok(CachedUpload {asset_id:row.get(0)?,operation_path:row.get(1)?,mesh_id:row.get(2)?,image_id:row.get(3)?,uncertain:row.get(4)?})).optional().map_err(|_| "Could not read local publish cache".into())
-}
-
-fn cache_write(path: &Path, key: &str, value: &CachedUpload) -> Result<(), String> {
-    cache_connection(path)?.execute("INSERT INTO publish_cache(cache_key,asset_id,operation_path,mesh_id,image_id,uncertain) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(cache_key) DO UPDATE SET asset_id=excluded.asset_id,operation_path=excluded.operation_path,mesh_id=excluded.mesh_id,image_id=excluded.image_id,uncertain=excluded.uncertain", params![key,value.asset_id,value.operation_path,value.mesh_id,value.image_id,value.uncertain]).map_err(|_| "Could not save upload receipt; do not retry this upload before checking Creator Hub")?;
-    Ok(())
 }
 
 fn cache_key(
@@ -305,13 +288,12 @@ async fn inspect_one(file: PublishFile, scope: &InspectionScope) -> PublishFileI
             return inspection;
         }
     };
-    let key = cache_key(
-        &prepared.hash,
+    let key = local_key(
+        &prepared,
         scope.profile_id.as_deref(),
         scope.group_id.as_deref(),
         kind,
         scope.normalize_center,
-        prepared.rotate_y,
     );
     inspection.asset_type = kind.into();
     inspection.size = prepared.bytes.len() as u64;
@@ -329,9 +311,11 @@ async fn inspect_one(file: PublishFile, scope: &InspectionScope) -> PublishFileI
     let cache_path = scope.cache_path.clone();
     match tokio::task::spawn_blocking(move || cache_read(&cache_path, &key)).await {
         Ok(Ok(Some(cached))) => {
-            inspection.cache_hit =
-                cached.asset_id.is_some() || cached.operation_path.is_some() || cached.uncertain;
+            inspection.cache_hit = cached.occupied();
             inspection.cached_asset_id = cached.asset_id;
+            if let Some(reason) = cached.rejected {
+                inspection.warnings.push(reason);
+            }
             if cached.uncertain {
                 inspection.warnings.push("An earlier request has an uncertain outcome; verify Creator Hub before retrying".into());
             }
@@ -350,6 +334,7 @@ struct PreparedLocal {
     mesh_version: Option<String>,
     rotate_y: bool,
     mesh: Option<PreparedMesh>,
+    nodes: Vec<String>,
     clip: Option<animation::PreparedAnimation>,
     warnings: Vec<String>,
 }
@@ -396,7 +381,34 @@ fn prepare_local(
     } else {
         None
     };
-    Ok(PreparedLocal { bytes, hash, mesh_version, rotate_y, mesh, clip, warnings })
+    let nodes = if extension.eq_ignore_ascii_case("glb") {
+        match crate::commands::spoofer::mesh::glb_node_names(&bytes) {
+            Ok(names) => names,
+            Err(error) => {
+                warnings.push(format!("GLB node names unavailable: {error}"));
+                vec![]
+            }
+        }
+    } else {
+        vec![]
+    };
+    Ok(PreparedLocal { bytes, hash, mesh_version, rotate_y, mesh, nodes, clip, warnings })
+}
+
+// Previous normalized multi-node GLBs were flattened to a single mesh.
+fn local_key(
+    prepared: &PreparedLocal,
+    profile: Option<&str>,
+    group: Option<&str>,
+    kind: &str,
+    normalize: bool,
+) -> String {
+    let hash = if normalize && prepared.nodes.len() > 1 {
+        format!("{}|preserveNodes:v1", prepared.hash)
+    } else {
+        prepared.hash.clone()
+    };
+    cache_key(&hash, profile, group, kind, normalize, prepared.rotate_y)
 }
 
 #[tauri::command]
@@ -557,7 +569,11 @@ async fn bundle_gltf(source: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn stage_file(source: &Path, bytes: Vec<u8>, directory: &Path) -> Result<PathBuf, String> {
+async fn stage_file(
+    source: &Path,
+    bytes: Vec<u8>,
+    directory: &Path,
+) -> Result<tempfile::TempPath, String> {
     let extension = source
         .extension()
         .and_then(|value| value.to_str())
@@ -574,7 +590,7 @@ async fn stage_file(source: &Path, bytes: Vec<u8>, directory: &Path) -> Result<P
         .map_err(|_| "Could not create publish staging directory")?;
     let path = directory.join(format!("{}.{}", uuid::Uuid::new_v4(), extension));
     tokio::fs::write(&path, bytes).await.map_err(|_| "Could not stage local file")?;
-    Ok(path)
+    tempfile::TempPath::try_from_path(path).map_err(|_| "Invalid staging path".into())
 }
 
 fn asset_id_from_content(value: &str) -> Option<String> {
@@ -592,67 +608,42 @@ fn asset_id_from_content(value: &str) -> Option<String> {
         .filter(|id| numeric_id(id))
 }
 
-fn model_mesh_ids(bytes: &[u8]) -> Result<Vec<String>, String> {
-    use rbx_dom_weak::types::{ContentType, Variant};
-    let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).map_err(|_| "Could not parse uploaded binary model")?
+async fn download_asset_bytes(api: &Api<'_>, asset_id: &str) -> Result<Vec<u8>, String> {
+    let use_key = api.cookie.trim().is_empty() && !api.api_key.trim().is_empty();
+    let auth =
+        UploadAuth::new(if use_key { Some(api.api_key) } else { None }, api.cookie, api.csrf)?;
+    let client = &api.client;
+    let url = api.url(if use_key {
+        format!("https://apis.roblox.com/asset-delivery-api/v1/assetId/{asset_id}")
     } else {
-        rbx_xml::from_reader(bytes, rbx_xml::DecodeOptions::new())
-            .map_err(|_| "Could not parse uploaded XML model")?
-    };
-    let mut ids = Vec::new();
-    for instance in dom.descendants() {
-        if instance.class.as_str() != "MeshPart" {
-            continue;
+        format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}")
+    });
+    let mut attempt = 0;
+    let (response, _permit) = loop {
+        let permit = api.acquire(&DELIVERY).await?;
+        let response = auth
+            .apply(client.get(&url))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|_| "Network error while downloading uploaded asset")?;
+        permit.observe(response.headers());
+        if response.status().is_success() {
+            permit.succeeded();
+            break (response, permit);
         }
-        for (name, value) in &instance.properties {
-            if !matches!(name.as_str(), "MeshId" | "MeshContent") {
+        if response.status().as_u16() == 429 {
+            permit.throttled(response.headers(), attempt);
+            attempt += 1;
+            if attempt < 4 {
                 continue;
             }
-            let content = match value {
-                Variant::ContentId(value) => Some(value.as_str()),
-                Variant::Content(value) => match value.value() {
-                    ContentType::Uri(uri) => Some(uri.as_str()),
-                    _ => None,
-                },
-                Variant::String(value) => Some(value.as_str()),
-                _ => None,
-            };
-            if let Some(id) = content.and_then(asset_id_from_content) {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
         }
-    }
-    if ids.is_empty() {
-        return Err("Uploaded Model has no MeshPart mesh ID yet".into());
-    }
-    Ok(ids)
-}
-
-async fn download_asset_bytes(
-    client: &reqwest::Client,
-    auth: &UploadAuth,
-    asset_id: &str,
-    use_key: bool,
-) -> Result<Vec<u8>, String> {
-    let response = auth
-        .apply(client.get(if use_key {
-            format!("https://apis.roblox.com/asset-delivery-api/v1/assetId/{asset_id}")
-        } else {
-            format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}")
-        }))
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|_| "Network error while downloading uploaded asset")?;
-    if !response.status().is_success() {
         return Err(format!(
             "Could not download uploaded asset (HTTP {})",
             response.status().as_u16()
         ));
-    }
+    };
     if response.content_length().is_some_and(|size| size > 100 * 1024 * 1024) {
         return Err("Uploaded asset exceeds the download size limit".into());
     }
@@ -694,47 +685,44 @@ async fn download_asset_bytes(
     Ok(bytes)
 }
 
-async fn resolve_model_mesh_id(
+async fn resolve_model(
+    api: &Api<'_>,
     asset_id: &str,
-    cookie: &str,
-    api_key: &str,
-    csrf: &str,
-) -> Result<String, String> {
-    let client = crate::utils::get_http_client();
-    let use_key = cookie.trim().is_empty() && !api_key.trim().is_empty();
-    let auth = UploadAuth::new(if use_key { Some(api_key) } else { None }, cookie, csrf)?;
+    expected_names: &[String],
+) -> Result<Vec<ModelMesh>, String> {
     let mut last_error = "Model is still processing".to_owned();
     for attempt in 0..6 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        match download_asset_bytes(&client, &auth, asset_id, use_key).await {
-            Ok(bytes) => match model_mesh_ids(&bytes) {
-                Ok(ids) if ids.len() == 1 => return Ok(ids[0].clone()),
-                Ok(ids) => return Err(format!("Model contains {} MeshParts; choose a single-mesh file to get an unambiguous game mesh ID", ids.len())),
-                Err(error) => last_error = error,
-            },
+        match download_asset_bytes(api, asset_id).await {
+            Ok(bytes) => {
+                let names = expected_names.to_vec();
+                match tokio::task::spawn_blocking(move || model_meshes(&bytes, &names))
+                    .await
+                    .map_err(|_| "Could not decode uploaded Model")?
+                {
+                    Ok(meshes) => return Ok(meshes),
+                    Err(error) => last_error = error,
+                }
+            }
             Err(error) => {
                 let unauthorized = error.contains("HTTP 401") || error.contains("HTTP 403");
                 last_error = error;
-                if unauthorized { break; }
+                if unauthorized {
+                    break;
+                }
             }
         }
     }
     Err(last_error)
 }
 
-async fn uploaded_mesh_bounds(
-    mesh_id: &str,
-    cookie: &str,
-    api_key: &str,
-    csrf: &str,
-) -> Result<MeshBounds, String> {
-    let client = crate::utils::get_http_client();
-    let use_key = cookie.trim().is_empty() && !api_key.trim().is_empty();
-    let auth = UploadAuth::new(if use_key { Some(api_key) } else { None }, cookie, csrf)?;
-    let bytes = download_asset_bytes(&client, &auth, mesh_id, use_key).await?;
-    crate::commands::spoofer::mesh::roblox_bounds(&bytes)
+async fn uploaded_mesh_bounds(api: &Api<'_>, mesh_id: &str) -> Result<MeshBounds, String> {
+    let bytes = download_asset_bytes(api, mesh_id).await?;
+    tokio::task::spawn_blocking(move || crate::commands::spoofer::mesh::roblox_bounds(&bytes))
+        .await
+        .map_err(|_| "Could not decode uploaded mesh")?
 }
 
 fn moderation_from_value(value: &Value) -> &'static str {
@@ -744,31 +732,25 @@ fn moderation_from_value(value: &Value) -> &'static str {
         .unwrap_or_default()
     {
         "MODERATION_STATE_APPROVED" | "Approved" => "approved",
-        "MODERATION_STATE_REJECTED" | "MODERATION_STATE_DENIED" | "Rejected" => "rejected",
+        "MODERATION_STATE_REJECTED" | "MODERATION_STATE_DENIED" | "Rejected" | "Denied" => {
+            "rejected"
+        }
         _ => "pending",
     }
 }
 
 /// Moderation state plus Roblox's raw moderation result when the asset was rejected.
-async fn wait_for_moderation(
-    asset_id: &str,
-    cookie: &str,
-    api_key: &str,
-    csrf: &str,
-) -> (String, Option<String>) {
-    let Ok(auth) = UploadAuth::new(Some(api_key), cookie, csrf) else {
+async fn wait_for_moderation(api: &Api<'_>, asset_id: &str) -> (String, Option<String>) {
+    let Ok(auth) = UploadAuth::new(Some(api.api_key), api.cookie, api.csrf) else {
         return ("pending".into(), None);
     };
-    let client = crate::utils::get_http_client();
-    let prefix = if api_key.trim().is_empty() {
-        "https://apis.roblox.com/assets/user-auth/v1/assets"
-    } else {
-        "https://apis.roblox.com/assets/v1/assets"
-    };
+    let client = &api.client;
+    let prefix = api.url(auth.upload_url());
     for attempt in 0..5 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        let Ok(permit) = api.acquire(&METADATA).await else { break };
         let response = auth
             .apply(client.get(format!("{prefix}/{asset_id}")))
             .timeout(Duration::from_secs(8))
@@ -777,12 +759,17 @@ async fn wait_for_moderation(
         let Ok(response) = response else {
             continue;
         };
+        permit.observe(response.headers());
         if !response.status().is_success() {
+            if response.status().as_u16() == 429 {
+                permit.throttled(response.headers(), attempt);
+            }
             if matches!(response.status().as_u16(), 401 | 403 | 404) {
                 break;
             }
             continue;
         }
+        permit.succeeded();
         if let Ok(value) = response.json::<Value>().await {
             let state = moderation_from_value(&value);
             if state != "pending" {
@@ -833,6 +820,9 @@ pub async fn process_publish_action(
     let app_data = app.path().app_data_dir()?;
     std::fs::create_dir_all(&app_data)?;
     begin_spoofer_job(&job_id)?;
+    if let Some(limit) = data.publish_rate_limit {
+        set_publish_rate_limit(limit);
+    }
     let guard = JobGuard(job_id.clone());
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
@@ -842,8 +832,25 @@ pub async fn process_publish_action(
                 data.cookie.as_deref(),
                 data.api_key.as_deref(),
             );
-            let _=app.emit("spoofer-result",json!({"jobId":job_id,"success":false,"partial":false,"output":error,"replacements":{},"assetResults":[]}));
-            let _=crate::commands::jobs::persist_job(&app,json!({"id":job_id,"status":"errored","assetResults":[],"config":{"kind":"publish","publishFiles":data.publish_files,"grantPermissions":data.grant_permissions},"error":error})).await;
+            let _ = app.emit(
+                "spoofer-result",
+                json!({
+                    "jobId":job_id, "success":false, "partial":false,
+                    "output":error,"replacements":{}, "assetResults":[]
+                }),
+            );
+            let _ = crate::commands::jobs::persist_job(
+                &app,
+                json!({
+                    "id":job_id, "status":"errored", "assetResults":[], "error":error,
+                    "config":{
+                        "kind":"publish", "publishFiles":data.publish_files,
+                        "normalizeCenter":data.normalize_center, "bundleMeshes":data.bundle_meshes,
+                        "grantPermissions":data.grant_permissions
+                    }
+                }),
+            )
+            .await;
         }
     });
     Ok(())
@@ -882,54 +889,44 @@ async fn run_publish_job(
     };
     let cache_path = app_data.join("publish-cache.sqlite3");
     let staging = app_data.join("downloads").join("local-publish").join(job_id);
-    let mut results = Vec::with_capacity(total);
-    let mut cancelled = false;
-    let mut replacements = serde_json::Map::new();
-    for file in &files {
-        if wait_if_paused(job_id).await.is_err() {
-            cancelled = true;
-            break;
-        }
-        let _ = app
-            .emit("spoofer-status", json!({"jobId":job_id,"id":file.path,"status":"processing"}));
-        let publish = publish_one(
-            app,
-            data,
-            file,
-            job_id,
-            &cache_path,
-            &staging,
-            user_id.as_deref(),
+    let publisher = pipeline::Publisher {
+        api: Api {
+            app: Some(app),
+            client: crate::utils::get_http_client_with_proxy(data.proxy_url.as_deref()),
             cookie,
             api_key,
-            &csrf,
-        );
-        let outcome = tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(PUBLISH_FILE_TIMEOUT_SECS), publish) => {
-                result.unwrap_or_else(|_| Err(format!("Timed out after {PUBLISH_FILE_TIMEOUT_SECS}s; giving up so the job can finish")))
+            csrf: &csrf,
+            user_id: user_id.as_deref(),
+            group_id: data.group_id.as_deref(),
+            poll_interval_ms: data.operation_poll_interval_ms,
+            job_id,
+            create_limit: &PUBLISH,
+            poll_limit: &POLL,
+            #[cfg(test)]
+            base_url: None,
+            #[cfg(test)]
+            timeout: None,
+        },
+        data,
+        cache_path: &cache_path,
+        staging: &staging,
+    };
+    let mut completed = 0;
+    let mut replacements = serde_json::Map::new();
+    let (mut results, mut cancelled) = publisher
+        .run(&files, |result| {
+            if result["success"] == true {
+                if let (Some(path), Some(new_id)) =
+                    (result["path"].as_str(), result["newId"].as_str())
+                {
+                    replacements.insert(path.into(), Value::String(new_id.into()));
+                }
             }
-            () = cancellation(job_id) => {
-                cancelled = true;
-                break;
-            }
-        };
-        let mut result = match outcome {
-            Ok(value) => value,
-            Err(error) => {
-                let kind = kind_from_path(Path::new(&file.path), file.asset_type.as_deref()).ok();
-                json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||Path::new(&file.path).file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.unwrap_or("unknown"),"assetType":kind,"success":false,"stage":"publish","errorReason":sanitize_response(&error,Some(cookie),Some(api_key)),"permission":{"status":"not_requested"}})
-            }
-        };
-        if result["success"] == true {
-            if let Some(new_id) = result.get("newId").and_then(Value::as_str) {
-                replacements.insert(file.path.clone(), Value::String(new_id.into()));
-            }
-        }
-        result["jobId"] = Value::String(job_id.into());
-        log_result(app, &log_path, &result);
-        results.push(result);
-        emit_progress(app, job_id, results.len(), total);
-    }
+            log_result(app, &log_path, result);
+            completed += 1;
+            emit_progress(app, job_id, completed, total);
+        })
+        .await;
     if !cancelled && !permission_ids.is_empty() {
         // Owned ids keep the spawned job future `Send`: a closure over `&String`
         // is not general enough once it sits inside `async_runtime::spawn`.
@@ -963,10 +960,6 @@ async fn run_publish_job(
         }
     }
     if cancelled {
-        for file in files.iter().skip(results.len().min(files.len())) {
-            let kind = kind_from_path(Path::new(&file.path), None).ok();
-            results.push(json!({"id":file.path,"path":file.path,"type":kind.unwrap_or("unknown"),"assetType":kind,"success":false,"cancelled":true,"errorReason":"Job cancelled before processing this file"}));
-        }
         let processed_permissions =
             results.iter().filter(|result| result["type"] == "permission").count();
         for id in permission_ids.iter().skip(processed_permissions) {
@@ -977,15 +970,42 @@ async fn run_publish_job(
     let succeeded = results.iter().filter(|result| result["success"] == true).count();
     let success = !cancelled && succeeded == total;
     let end = chrono::Utc::now();
-    let status = if success {
+    let status = if cancelled {
+        "cancelled"
+    } else if success {
         "successful"
     } else if succeeded > 0 {
         "partially_finished"
     } else {
         "errored"
     };
-    if let Err(error)=crate::commands::jobs::persist_job(app,json!({"id":job_id,"status":status,"startTime":start.to_rfc3339(),"endTime":end.to_rfc3339(),"durationMs":(end-start).num_milliseconds(),"account":creator_metadata(data.account.as_ref()),"group":creator_metadata(data.group.as_ref()),"assetResults":results,"config":{"kind":if files.is_empty(){"permissions"}else{"publish"},"publishFiles":files,"normalizeCenter":data.normalize_center.unwrap_or(false),"permissionAssetIds":permission_ids,"grantPermissions":data.grant_permissions,"groupId":data.group_id},"logFilePath":log_path.to_string_lossy()})).await {let _=crate::commands::ipc::append_log_entry(app,"error","publish",&format!("Could not save publishing history: {error}"));}
-    let _=app.emit("spoofer-result",json!({"jobId":job_id,"success":success,"partial":!success&&succeeded>0,"cancelled":cancelled,"assetResults":results,"replacements":replacements,"localPathReplacements":replacements,"output":format!("Processed {succeeded}/{total} assets"),"logFilePath":log_path.to_string_lossy()}));
+    let history = json!({
+        "id":job_id, "status":status, "startTime":start.to_rfc3339(), "endTime":end.to_rfc3339(),
+        "durationMs":(end-start).num_milliseconds(), "logFilePath":log_path.to_string_lossy(),
+        "account":creator_metadata(data.account.as_ref()), "group":creator_metadata(data.group.as_ref()),
+        "assetResults":results,
+        "config":{
+            "kind":if files.is_empty() { "permissions" } else { "publish" },
+            "publishFiles":files, "bundleMeshes":data.bundle_meshes,
+            "normalizeCenter":data.normalize_center.unwrap_or(false),
+            "permissionAssetIds":permission_ids, "grantPermissions":data.grant_permissions,
+            "groupId":data.group_id
+        }
+    });
+    if let Err(error) = crate::commands::jobs::persist_job(app, history).await {
+        let _ = crate::commands::ipc::append_log_entry(
+            app,
+            "error",
+            "publish",
+            &format!("Could not save publishing history: {error}"),
+        );
+    }
+    let _ = app.emit("spoofer-result",json!({
+        "jobId":job_id, "success":success, "partial":!success && succeeded>0,
+        "cancelled":cancelled, "assetResults":results, "replacements":replacements,
+        "localPathReplacements":replacements, "output":format!("Processed {succeeded}/{total} assets"),
+        "logFilePath":log_path.to_string_lossy()
+    }));
     Ok(())
 }
 
@@ -1025,205 +1045,6 @@ fn log_result(app: &AppHandle, path: &Path, result: &Value) {
 fn emit_progress(app: &AppHandle, job_id: &str, current: usize, total: usize) {
     super::state::mark_progress(job_id);
     let _=app.emit("spoofer-progress",json!({"jobId":job_id,"current":current,"total":total,"progress":(current*100).checked_div(total).unwrap_or(100)}));
-}
-
-async fn publish_one(
-    app: &AppHandle,
-    data: &SpooferActionRequest,
-    file: &PublishFile,
-    job_id: &str,
-    cache_path: &Path,
-    staging: &Path,
-    user_id: Option<&str>,
-    cookie: &str,
-    api_key: &str,
-    csrf: &str,
-) -> Result<Value, String> {
-    let (path, prepared, kind) = read_local(file, data.normalize_center.unwrap_or(false)).await?;
-    let normalize_center = data.normalize_center.unwrap_or(false) && kind == "Mesh";
-    let PreparedLocal { bytes, hash, mesh_version, rotate_y, mesh, clip, warnings } = prepared;
-    let mut bounds = None;
-    let source_bounds = mesh.as_ref().map(|mesh| mesh.source_bounds);
-    let axis_conversion = mesh.as_ref().map(|mesh| mesh.axis_conversion.clone());
-    let animation_info = clip.as_ref().map(|clip| clip.info.clone());
-    let key = cache_key(&hash, user_id, data.group_id.as_deref(), kind, normalize_center, rotate_y);
-    let previous = cache_read(cache_path, &key)?;
-    let cache_hit = previous.as_ref().is_some_and(|cached| {
-        cached.asset_id.is_some() || cached.operation_path.is_some() || cached.uncertain
-    });
-    let mut receipt = previous.unwrap_or_default();
-    if receipt.asset_id.is_none() {
-        if let Some(operation_path) = receipt.operation_path.as_deref() {
-            let auth = UploadAuth::new(Some(api_key), cookie, csrf)?;
-            let client = crate::utils::get_http_client_with_proxy(data.proxy_url.as_deref());
-            let id = crate::commands::spoofer::upload::poll_roblox_operation(
-                app,
-                &client,
-                operation_path,
-                &auth,
-                &format!("{job_id}:local:{}", file.path),
-                file.name.as_deref().unwrap_or("Local asset"),
-                None,
-                data.operation_poll_interval_ms,
-            )
-            .await?;
-            receipt.asset_id = Some(id);
-            receipt.uncertain = false;
-            cache_write(cache_path, &key, &receipt)?;
-        } else {
-            if receipt.uncertain {
-                return Err("A previous upload request has an uncertain outcome. Check Creator Hub before uploading again; retrying automatically could create a duplicate".into());
-            }
-            let staged = if let Some(mesh) = mesh {
-                stage_file(&path.with_extension(mesh.extension), mesh.bytes, staging).await?
-            } else if let Some(clip) = clip {
-                stage_file(&path.with_extension("rbxm"), clip.bytes, staging).await?
-            } else {
-                stage_file(&path, bytes, staging).await?
-            };
-            wait_if_paused(job_id).await.map_err(|error| error.to_string())?;
-            receipt.uncertain = true;
-            cache_write(cache_path, &key, &receipt)?;
-            let sink_path = cache_path.to_path_buf();
-            let sink_key = key.clone();
-            let sink = std::sync::Arc::new(
-                move |asset_id: Option<String>, operation_path: Option<String>| {
-                    let mut receipt = cache_read(&sink_path, &sink_key)?.unwrap_or_default();
-                    if asset_id.is_some() {
-                        receipt.asset_id = asset_id;
-                    }
-                    if operation_path.is_some() {
-                        receipt.operation_path = operation_path;
-                    }
-                    receipt.uncertain = false;
-                    cache_write(&sink_path, &sink_key, &receipt)
-                },
-            );
-            let name =
-                file.name.clone().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| {
-                    path.file_stem().and_then(|value| value.to_str()).unwrap_or("Asset").into()
-                });
-            let result = publish_asset_with_hooks(
-                app.clone(),
-                staged.to_string_lossy().into_owned(),
-                name,
-                file.description.clone().unwrap_or_default(),
-                cookie.into(),
-                csrf.into(),
-                data.group_id.clone(),
-                format!("{job_id}:local:{}", file.path),
-                Some(if kind == "Mesh" { "Model" } else { kind }.into()),
-                Some(api_key.into()),
-                user_id.map(str::to_owned),
-                None,
-                None,
-                None,
-                data.proxy_url.clone(),
-                data.operation_poll_interval_ms,
-                PublishHooks { receipt_sink: Some(sink), ..Default::default() },
-            )
-            .await;
-            let _ = tokio::fs::remove_file(staged).await;
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    let message = error.to_string();
-                    if message.contains("authorization")
-                        || message.contains("denied this upload")
-                        || message.contains("session expired")
-                    {
-                        receipt.uncertain = false;
-                        cache_write(cache_path, &key, &receipt)?;
-                    }
-                    return Err(message);
-                }
-            };
-            if !result.success {
-                let error = result.error.unwrap_or_else(|| "Upload failed".into());
-                if (error.starts_with("Upload failed:") && !error.contains("409"))
-                    || error.contains("continued limiting upload requests")
-                {
-                    receipt.uncertain = false;
-                    cache_write(cache_path, &key, &receipt)?;
-                }
-                return Err(error);
-            }
-            receipt = cache_read(cache_path, &key)?.unwrap_or_default();
-            if receipt.asset_id.is_none() {
-                receipt.asset_id = result.asset_id;
-                receipt.uncertain = false;
-                cache_write(cache_path, &key, &receipt)?;
-            }
-        }
-    }
-    let asset_id = receipt
-        .asset_id
-        .clone()
-        .ok_or("Roblox accepted the upload but did not provide an asset ID")?;
-    wait_if_paused(job_id).await.map_err(|error| error.to_string())?;
-    let mut resolution_error = None;
-    if kind == "Mesh" && receipt.mesh_id.is_none() {
-        match resolve_model_mesh_id(&asset_id, cookie, api_key, csrf).await {
-            Ok(id) => {
-                receipt.mesh_id = Some(id);
-                cache_write(cache_path, &key, &receipt)?;
-            }
-            Err(error) => resolution_error = Some(error),
-        }
-    }
-    if kind == "Image" {
-        receipt.image_id = Some(asset_id.clone());
-        cache_write(cache_path, &key, &receipt)?;
-    }
-    let mut mesh_metadata_error = None;
-    if kind == "Mesh" {
-        if let Some(mesh_id) = receipt.mesh_id.as_deref() {
-            match uploaded_mesh_bounds(mesh_id, cookie, api_key, csrf).await {
-                Ok(value) => {
-                    let tolerance =
-                        value.size.x.max(value.size.y).max(value.size.z).max(1.0) * 0.00001;
-                    if normalize_center
-                        && [value.center.x, value.center.y, value.center.z]
-                            .iter()
-                            .any(|coordinate| coordinate.abs() > tolerance)
-                    {
-                        mesh_metadata_error = Some("Roblox's imported mesh vertex bounds are not centered; the uploaded ID is retained for inspection".into());
-                    }
-                    bounds = Some(value);
-                }
-                Err(error) => mesh_metadata_error = Some(error),
-            }
-        } else {
-            mesh_metadata_error =
-                Some("Uploaded mesh ID is not available for bounds measurement".into());
-        }
-    }
-    let actual_id = if kind == "Mesh" { receipt.mesh_id.clone() } else { Some(asset_id.clone()) };
-    let (moderation, moderation_text) = wait_for_moderation(&asset_id, cookie, api_key, csrf).await;
-    let permission = match (&data.grant_permissions, actual_id.as_deref()) {
-        (Some(grant), Some(id)) => permission_status(app, id, grant, cookie, api_key).await,
-        (Some(grant), None) if grant.enabled => {
-            json!({"status":"failed","reason":"Game asset ID is not available yet"})
-        }
-        _ => json!({"status":"not_requested"}),
-    };
-    let success = actual_id.is_some()
-        && moderation != "rejected"
-        && permission["status"] != "failed"
-        && mesh_metadata_error.is_none();
-    let error = resolution_error
-        .or_else(|| {
-            (moderation == "rejected").then(|| "Roblox moderation rejected this asset".into())
-        })
-        .or_else(|| permission.get("reason").and_then(Value::as_str).map(str::to_owned));
-    let error = error.or_else(|| {
-        mesh_metadata_error.as_ref().map(|error| {
-            format!("Upload completed, but mesh bounds are not available yet: {error}")
-        })
-    });
-    Ok(
-        json!({"id":file.path,"path":file.path,"name":file.name.clone().unwrap_or_else(||path.file_stem().and_then(|value|value.to_str()).unwrap_or("Asset").into()),"type":kind.to_ascii_lowercase(),"assetType":kind,"assetId":asset_id,"meshId":receipt.mesh_id,"imageId":receipt.image_id,"newId":actual_id,"moderation":moderation,"moderationText":moderation_text,"cacheHit":cache_hit,"sha256":hash,"permission":permission,"success":success,"errorReason":error,"bounds":bounds,"sourceBounds":source_bounds,"meshVersion":mesh_version,"axisConversion":axis_conversion,"normalizeCenter":normalize_center,"warnings":warnings,"meshMetadataError":mesh_metadata_error,"animation":animation_info}),
-    )
 }
 
 #[cfg(test)]

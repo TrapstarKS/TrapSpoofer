@@ -3,6 +3,14 @@ import { create } from 'zustand';
 
 import { isTauriRuntime } from '../utils/tauriRuntime';
 
+export const publishRateLimitSchema = z
+  .object({
+    concurrency: z.number().int().min(1).max(32),
+    requestsPerMinute: z.number().int().min(1).max(120),
+  })
+  .strict();
+const defaultPublishRateLimit = { concurrency: 8, requestsPerMinute: 100 };
+
 export const AppConfigSchema = z.object({
   general: z.object({
     desktopNotifications: z.boolean().default(true),
@@ -30,6 +38,9 @@ export const AppConfigSchema = z.object({
     maxDownloadConcurrency: z.number().min(1).max(100).catch(10).default(10),
     discoveryConcurrency: z.number().min(1).max(50).catch(30).default(30),
     operationPollIntervalMs: z.number().min(100).max(2000).catch(250).default(250),
+    publishRateLimit: publishRateLimitSchema
+      .catch(defaultPublishRateLimit)
+      .default(defaultPublishRateLimit),
     batchSize: z.number().min(10).max(500).catch(250).default(250),
     enableArchiveRecovery: z.boolean().default(false),
     proxyUrl: z.string().default(''),
@@ -131,6 +142,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     maxDownloadConcurrency: 10,
     discoveryConcurrency: 30,
     operationPollIntervalMs: 250,
+    publishRateLimit: defaultPublishRateLimit,
     batchSize: 250,
     enableArchiveRecovery: false,
     proxyUrl: '',

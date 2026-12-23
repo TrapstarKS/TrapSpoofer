@@ -2,6 +2,7 @@ use super::jobs::{
     get_jobs, published_asset_id, reconcile_asset_moderation, update_asset_moderation,
 };
 use super::spoofer::permissions::{get_asset_permissions, AssetPermissionsResult};
+use super::spoofer::publish_limit::METADATA;
 use super::spoofer::upload_auth::UploadAuth;
 use super::AnyValue;
 use futures::{stream, StreamExt};
@@ -48,13 +49,21 @@ async fn fetch_moderation(
 ) -> Result<String, String> {
     let mut auth = UploadAuth::new(api_key, cookie.unwrap_or_default(), "")
         .map_err(|_| "Sign in to Roblox or provide an API key to check moderation")?;
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        let permit = METADATA.acquire().await;
         let response = auth
             .apply(client.get(format!("{endpoint}/{asset_id}")))
             .timeout(Duration::from_secs(15))
             .send()
             .await
             .map_err(|_| "Moderation check failed: network error")?;
+        permit.observe(response.headers());
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            permit.throttled(response.headers(), attempt);
+            if attempt == 0 {
+                continue;
+            }
+        }
         if auth.refresh_csrf(&response) {
             continue;
         }
@@ -62,6 +71,7 @@ async fn fetch_moderation(
             return Err(format!("Moderation check returned HTTP {}", response.status().as_u16()));
         }
         let value = response.json::<Value>().await.map_err(|_| "Invalid moderation response")?;
+        permit.succeeded();
         return moderation_state(&value)
             .map(str::to_owned)
             .ok_or_else(|| "Roblox returned no recognized moderation state".into());
@@ -81,8 +91,16 @@ async fn recheck_results(
     let wanted: HashSet<_> = asset_ids.iter().map(String::as_str).collect();
     let mut by_id = HashMap::new();
     for asset in tracked {
-        for key in ["id", "newId", "meshId", "imageId", "assetId"] {
-            let Some(value) = asset.get(key) else { continue };
+        let direct = ["id", "newId", "meshId", "imageId", "assetId"]
+            .into_iter()
+            .filter_map(|key| asset.get(key));
+        let meshes = asset
+            .get("meshes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|mesh| mesh.get("meshId"));
+        for value in direct.chain(meshes) {
             let id = value
                 .as_str()
                 .map(str::to_owned)
@@ -437,12 +455,13 @@ mod tests {
         let server =
             tokio::spawn(async move { axum::serve(listener, router).await.expect("server") });
         let tracked = vec![
-            json!({"id":"1","assetId":"100","meshId":"101","newId":"101","moderation":"pending"}),
+            json!({"id":"1","assetId":"100","meshId":"101","newId":"101","moderation":"pending",
+                "meshes":[{"meshId":"102","textureId":"999"},{"meshId":103}]}),
             json!({"id":"2","newId":"200","moderation":"approved"}),
             json!({"id":"3","newId":"300","moderation":"rejected"}),
             json!({"id":"4","newId":"400","moderation":"pending"}),
         ];
-        let ids = ["1", "101", "100", "2", "3", "999"].map(str::to_owned);
+        let ids = ["1", "101", "100", "2", "3", "999", "102", "103"].map(str::to_owned);
         let (results, updates) = recheck_results(
             &reqwest::Client::new(),
             &endpoint,
@@ -460,7 +479,7 @@ mod tests {
                 .iter()
                 .map(|result| result["checked"].as_bool().expect("checked"))
                 .collect::<Vec<_>>(),
-            vec![true, true, true, false, false, false]
+            vec![true, true, true, false, false, false, true, true]
         );
         assert_eq!(results[5]["moderation"], Value::Null);
         assert!(results.iter().all(|result| result.get("queryId").is_none()));

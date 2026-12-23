@@ -1,8 +1,9 @@
+use super::publish_limit::{POLL, PUBLISH};
 use super::upload_auth::UploadAuth;
 use super::{
     emit_transfer_update, is_valid_numeric_id, patch_asset_permissions, sanitize_filename,
-    set_rate_limit, wait_rate_limit, AppHandle, Manager, PublishResult, RateLimitBucket,
-    RobloxOperationResponse, TransferUpdate, Value,
+    wait_rate_limit, AppHandle, Manager, PublishResult, RateLimitBucket, RobloxOperationResponse,
+    TransferUpdate, Value,
 };
 use serde::Serialize;
 use tauri::Emitter;
@@ -15,8 +16,8 @@ fn extract_asset_id_from_value(resp_obj: &serde_json::Value) -> Option<String> {
     })
 }
 
-fn format_wait_seconds(milliseconds: u64) -> String {
-    format!("{:.1}s", milliseconds as f64 / 1000.0)
+fn format_wait_seconds(delay: std::time::Duration) -> String {
+    format!("{:.1}s", delay.as_secs_f64())
 }
 
 fn emit_spoofer_log(app: &AppHandle, level: &str, message: &str) {
@@ -93,6 +94,7 @@ pub(crate) async fn poll_roblox_operation(
 ) -> Result<String, String> {
     let url = auth.operation_url(operation_path)?;
     let target_interval = u64::from(poll_interval_ms.unwrap_or(250).clamp(100, 2000));
+    let mut throttles = 0;
     for attempt in 0..150 {
         if attempt > 0 {
             let delay_ms = if attempt == 1 {
@@ -105,10 +107,39 @@ pub(crate) async fn poll_roblox_operation(
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         }
         wait_rate_limit(RateLimitBucket::OperationPoll).await;
+        let permit = POLL.acquire().await;
         let resp = match auth.apply(client.get(&url)).send().await {
             Ok(r) => r,
             Err(e) => return Err(format!("Operation poll request failed: {e}")),
         };
+        permit.observe(resp.headers());
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let delay = permit.throttled(resp.headers(), throttles);
+            throttles += 1;
+            if attempt % 5 == 0 {
+                let message = format!(
+                    "Roblox rate limited operation polling for {name}; checking again in {}.",
+                    format_wait_seconds(delay)
+                );
+                emit_spoofer_log(app, "warn", &message);
+                emit_transfer_update(
+                    app,
+                    TransferUpdate {
+                        id: transfer_id.to_string(),
+                        name: Some(name.to_string()),
+                        status: Some("rate_limited".into()),
+                        direction: Some("upload".into()),
+                        progress: None,
+                        error: Some(message),
+                        original_asset_id: original_asset_id.map(str::to_string),
+                        size: None,
+                        new_asset_id: None,
+                    },
+                );
+            }
+            continue;
+        }
+        throttles = 0;
         if let Some(wait_ms) = crate::utils::extract_retry_after(&resp, None) {
             crate::commands::spoofer::record_explicit_rate_limit(wait_ms);
         }
@@ -116,42 +147,11 @@ pub(crate) async fn poll_roblox_operation(
             if resp.status() == 401 || resp.status() == 403 {
                 return Err(auth.authorization_error(resp.status().as_u16()));
             }
-            if resp.status() == 429 {
-                let retry_after_ms = crate::utils::extract_retry_after(&resp, None).unwrap_or(2000);
-                if resp.status() == 429 {
-                    crate::commands::spoofer::record_adaptive_rate_limit(Some(retry_after_ms));
-                    set_rate_limit(
-                        RateLimitBucket::OperationPoll,
-                        std::time::Duration::from_millis(retry_after_ms),
-                    );
-                    if attempt % 5 == 0 {
-                        let message = format!(
-                            "Roblox rate limited operation polling for {name}; checking again in {}.",
-                            format_wait_seconds(retry_after_ms)
-                        );
-                        emit_spoofer_log(app, "warn", &message);
-                        emit_transfer_update(
-                            app,
-                            TransferUpdate {
-                                id: transfer_id.to_string(),
-                                name: Some(name.to_string()),
-                                status: Some("rate_limited".into()),
-                                direction: Some("upload".into()),
-                                progress: None,
-                                error: Some(message),
-                                original_asset_id: original_asset_id.map(str::to_string),
-                                size: None,
-                                new_asset_id: None,
-                            },
-                        );
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms)).await;
-                continue;
-            }
             return Err(format!("Operation poll returned error: {}", resp.status()));
         }
         let text = resp.text().await.unwrap_or_default();
+        permit.succeeded();
+        drop(permit);
         if let Ok(parsed) = serde_json::from_str::<RobloxOperationResponse>(&text) {
             if parsed.done == Some(true) {
                 if let Some(error) = parsed.error {
@@ -555,6 +555,7 @@ pub async fn publish_asset_with_hooks(
         let mut tried_type_fallback = false;
         let mut tried_name_fallback = false;
         let mut csrf_retries = 0;
+        let mut throttles = 0;
         let max_upload_attempts: u32 = if hooks.receipt_sink.is_some() { 4 } else { 300 };
 
         for attempt in 0..max_upload_attempts {
@@ -575,6 +576,7 @@ pub async fn publish_asset_with_hooks(
                 .text("request", meta_json.clone())
                 .part("fileContent", file_part);
 
+            let permit = PUBLISH.acquire().await;
             let resp = match upload_auth.apply(client.post(&url)).multipart(form).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -583,12 +585,15 @@ pub async fn publish_asset_with_hooks(
                 }
             };
 
-            if let Some(wait_ms) = crate::utils::extract_retry_after(&resp, None) {
-                crate::commands::spoofer::record_explicit_rate_limit(wait_ms);
-            }
-
+            permit.observe(resp.headers());
             let status = resp.status();
             let status_code = status.as_u16();
+            if status_code != 429 {
+                throttles = 0;
+                if let Some(wait_ms) = crate::utils::extract_retry_after(&resp, None) {
+                    crate::commands::spoofer::record_explicit_rate_limit(wait_ms);
+                }
+            }
 
             if matches!(&upload_auth, UploadAuth::Cookie { .. }) {
                 crate::utils::check_for_roblosecurity_update(&app, &resp, &cookie);
@@ -634,6 +639,7 @@ pub async fn publish_asset_with_hooks(
                 break;
             }
             if status_code == 409 {
+                drop(permit);
                 tried_type_fallback = false;
                 tried_name_fallback = false;
 
@@ -740,26 +746,16 @@ pub async fn publish_asset_with_hooks(
             }
 
             if status_code == 429 {
+                let delay = permit.throttled(resp.headers(), throttles);
+                throttles += 1;
                 if attempt + 1 == max_upload_attempts {
                     upload_error = Some("Roblox continued limiting upload requests after all retry attempts. Try again later.".into());
                     break;
                 }
-                let retry_after_ms =
-                    crate::utils::extract_retry_after(&resp, Some(attempt)).unwrap_or(30_000);
-                let jitter_ms: u64 = {
-                    use rand::Rng;
-                    rand::rng().random_range(0..800)
-                };
-                let sleep_duration = retry_after_ms + jitter_ms;
-                crate::commands::spoofer::record_adaptive_rate_limit(Some(sleep_duration));
-                set_rate_limit(
-                    RateLimitBucket::Upload,
-                    std::time::Duration::from_millis(sleep_duration),
-                );
                 let message = format!(
                     "Roblox upload rate limit hit for {name} using {}; backing off for {} before attempt {} of {max_upload_attempts}.",
                     upload_auth.label(),
-                    format_wait_seconds(sleep_duration),
+                    format_wait_seconds(delay),
                     attempt + 2
                 );
                 if crate::commands::spoofer::should_log_rate_limit_warning("upload") {
@@ -783,6 +779,10 @@ pub async fn publish_asset_with_hooks(
             }
 
             let resp_text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                permit.succeeded();
+            }
+            drop(permit);
 
             if !status.is_success() {
                 let parsed_err =

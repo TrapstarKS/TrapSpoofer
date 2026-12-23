@@ -52,6 +52,12 @@ export function useAppInitialization() {
     void invoke('set_proxy_url', { url: proxyUrl || null }).catch(console.warn);
   }, [proxyUrl]);
 
+  const publishRateLimit = useConfigStore((s) => s.config.advanced.publishRateLimit);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void invoke('set_publish_rate_limit', { limit: publishRateLimit }).catch(console.warn);
+  }, [publishRateLimit]);
+
   const { permissionMaxAttempts, permissionConcurrency, permissionRequestsPerSecond } =
     useConfigStore((s) => s.config.advanced);
   useEffect(() => {

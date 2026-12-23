@@ -18,7 +18,7 @@ import { useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
 import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
-import type { PublishFileInspection } from '../types/bindings';
+import type { PublishFileInspection, SpooferJobStatus } from '../types/bindings';
 import type { SpooferAssetResult } from '../types/tauriEvents';
 import { loadCachedGroups, loadCachedUsers, normalizeId } from '../utils/robloxProfiles';
 import { isTauriRuntime } from '../utils/tauriRuntime';
@@ -59,18 +59,11 @@ const outputDirectory = z
     'outputDir must be an absolute path without parent traversal',
   );
 
-interface BackendJobStatus {
-  jobId: string | null;
-  paused: boolean;
-  cancelled: boolean;
-  idleSeconds: number | null;
-}
-
 /** No asset changed stage for this long: treat the job as stuck. */
 const STALL_SECONDS = 300;
 
 async function jobHealth(running: boolean) {
-  const backend = await invoke<BackendJobStatus>('spoofer_job_status').catch(() => null);
+  const backend = await invoke<SpooferJobStatus>('spoofer_job_status').catch(() => null);
   if (!backend?.jobId) return undefined;
   const stalled = !backend.paused && (backend.idleSeconds ?? 0) >= STALL_SECONDS;
   return {
@@ -318,6 +311,12 @@ function selectStudioSession(sessionId: unknown) {
 }
 
 const publishTypeSchema = z.enum(['Image', 'Audio', 'Mesh', 'Animation']);
+const bundleMeshesSchema = z
+  .object({
+    maxMeshes: z.number().int().min(1).max(1000).default(25),
+    maxMB: z.number().int().min(1).max(20).default(18),
+  })
+  .strict();
 const publishOptionsSchema = z.object({
   assetType: publishTypeSchema.optional(),
   profile: z.string().min(1).optional(),
@@ -328,6 +327,7 @@ const publishOptionsSchema = z.object({
   studioSessionId: z.string().optional(),
   dry_run: z.boolean().optional(),
   normalizeCenter: z.boolean().optional(),
+  bundleMeshes: bundleMeshesSchema.optional(),
 });
 const publishSchema = publishOptionsSchema
   .extend({
@@ -371,7 +371,7 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
   const guidance = hasMesh
     ? {
         meshGuidance:
-          'Use meshId from get_job for MeshPart.MeshId. The assetId identifies the Model. In Studio, render the original and published meshes from the front on clones with the same size and rotation. Draco vertices alone cannot verify orientation.',
+          'Use meshId from get_job for MeshPart.MeshId. Multi-mesh GLBs return meshes with name, meshId and textureId per node. The assetId identifies the Model. In Studio, render the original and published meshes from the front on clones with the same size and rotation. Draco vertices alone cannot verify orientation.',
       }
     : {};
   if (input.dry_run) {
@@ -385,6 +385,7 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
       dry_run: true,
       count: files.length,
       ...(assetType ? { assetType } : {}),
+      ...(input.bundleMeshes ? { bundleMeshes: input.bundleMeshes } : {}),
       byType: publishTypeCounts(files),
       ...meshSummary(files),
       ...guidance,
@@ -397,7 +398,9 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
           (file) =>
             !file.cacheHit && !file.error && (file.type === 'Audio' || file.type === 'audio'),
         ).length,
-        note: 'Estimate; cache hits use no upload quota. Roblox enforces creator-specific limits.',
+        note: input.bundleMeshes
+          ? 'Estimate counts uncached files before grouping .mesh files. Each successful bundle creates one Model.'
+          : 'Estimate; cache hits use no upload quota. Roblox enforces creator-specific limits.',
       },
       files,
     };
@@ -428,7 +431,7 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
     ...(await spoofer.runAssetAction({ ...input, studioPathMap })),
     destination,
     ...guidance,
-    next: 'Call get_job with jobId and waitSeconds for moderation, assetId/meshId/imageId, permission results and pathMappings.',
+    next: 'Call get_job with jobId and waitSeconds for moderation, assetId, meshes, meshId, imageId, permission results and pathMappings.',
   };
 }
 
@@ -814,6 +817,9 @@ export const handlers: Record<string, ToolHandler> = {
       ]) {
         if (alias && wanted.has(alias) && !byId.has(alias)) byId.set(alias, asset);
       }
+      for (const { meshId } of asset.meshes ?? []) {
+        if (wanted.has(meshId) && !byId.has(meshId)) byId.set(meshId, { ...asset, meshId });
+      }
     }
     return ids.map((id) => {
       const result = byId.get(id);
@@ -857,17 +863,26 @@ export const handlers: Record<string, ToolHandler> = {
       .strict()
       .parse(args);
     const target = spoofer.getActiveTarget();
+    const pendingAssets = spoofer.jobSnapshot().assets;
     const updates = await invoke<
       Array<{ assetId: string; moderation: SpooferAssetResult['moderation']; checked: boolean }>
     >('recheck_asset_moderation', {
       assetIds: [...new Set(assetIds)],
-      pendingAssets: spoofer.jobSnapshot().assets,
+      pendingAssets,
       cookie: target.cookie || null,
       apiKey: target.apiKey || null,
     });
     const checked = new Map(
       updates.filter((item) => item.checked).map((item) => [item.assetId, item]),
     );
+    // One Model can own several file results. A recheck by geometry ID applies to all of them.
+    for (const asset of pendingAssets) {
+      if (!asset.assetId) continue;
+      const update =
+        (asset.meshId && checked.get(asset.meshId)) ||
+        asset.meshes?.map(({ meshId }) => checked.get(meshId)).find(Boolean);
+      if (update) checked.set(asset.assetId, update);
+    }
     useSpooferStore.setState((state) => ({
       lastAssetResults: state.lastAssetResults.map((result) => {
         const update = [result.id, result.newId, result.assetId, result.meshId, result.imageId]
@@ -908,14 +923,21 @@ export const handlers: Record<string, ToolHandler> = {
     const history = await invoke<Array<Record<string, unknown>>>('get_jobs');
     const job = history.find((item) => item.id === jobId);
     if (!job) throw new Error('Job not found in local history');
-    const results = (job.assetResults ?? []) as import('../types/tauriEvents').SpooferAssetResult[];
+    const results = (job.assetResults ?? []) as SpooferAssetResult[];
     const failed = results.filter(
       (result) =>
-        (!result.success && !result.skipped && !result.cancelled) ||
-        result.permission?.status === 'failed',
+        result.moderation !== 'rejected' &&
+        !result.cancelled &&
+        ((!result.success && !result.skipped) || result.permission?.status === 'failed'),
     );
     if (!failed.length)
-      return { started: false, assets: 0, message: 'No failed assets or permissions' };
+      return {
+        started: false,
+        assets: 0,
+        message: results.some((result) => result.moderation === 'rejected')
+          ? 'No retryable failures. Roblox moderation rejected the affected assets.'
+          : 'No failed assets or permissions',
+      };
     const config = (job.config ?? {}) as Record<string, unknown>;
     if (
       config.kind === 'download' ||
@@ -932,20 +954,34 @@ export const handlers: Record<string, ToolHandler> = {
     const grant = config.grantPermissions
       ? grantPermissionsSchema.parse(config.grantPermissions)
       : undefined;
-    const permissionFailures = failed.filter(
-      (r) => r.permission?.status === 'failed' && (r.meshId ?? r.imageId ?? r.newId),
-    );
-    const permissionIds = permissionFailures
-      .map((r) => r.meshId ?? r.imageId ?? r.newId!)
-      .filter(Boolean);
-    const uploadFailures = failed.filter((r) => !permissionFailures.includes(r));
+    const failedGrants = new Set<string>();
+    const uploadFailures: SpooferAssetResult[] = [];
+    for (const result of failed) {
+      const id =
+        result.meshId ??
+        result.imageId ??
+        result.newId ??
+        (config.kind === 'permissions' ? result.id : undefined);
+      if (result.permission?.status === 'failed' && result.permission.failedAssetIds?.length) {
+        for (const meshId of result.permission.failedAssetIds) failedGrants.add(meshId);
+      } else if (id && (result.permission?.status === 'failed' || config.kind === 'permissions')) {
+        failedGrants.add(id);
+      } else {
+        uploadFailures.push(result);
+      }
+    }
+    const permissionIds = [...failedGrants];
     if (config.kind === 'publish') {
       const files = (config.publishFiles ?? []) as NonNullable<spoofer.AssetActionOptions['files']>;
+      const paths = new Set(uploadFailures.map((result) => result.id));
       return {
         started: true,
         ...(await spoofer.runAssetAction({
-          files: files.filter((file) => uploadFailures.some((result) => result.id === file.path)),
+          files: files.filter((file) => paths.has(file.path)),
           ...(config.normalizeCenter === true ? { normalizeCenter: true } : {}),
+          ...(config.bundleMeshes
+            ? { bundleMeshes: bundleMeshesSchema.parse(config.bundleMeshes) }
+            : {}),
           assetIds: permissionIds,
           profile: account?.id,
           groupId,
@@ -953,12 +989,12 @@ export const handlers: Record<string, ToolHandler> = {
         })),
       };
     }
-    if (config.kind === 'permissions' || permissionFailures.length === failed.length) {
+    if (config.kind === 'permissions' || !uploadFailures.length) {
       if (!grant) throw new Error('This historical job does not contain its permission recipients');
       return {
         started: true,
         ...(await spoofer.runAssetAction({
-          assetIds: failed.map((r) => r.meshId ?? r.imageId ?? r.newId ?? r.id!).filter(Boolean),
+          assetIds: permissionIds,
           profile: account?.id,
           groupId,
           grantPermissions: grant,
@@ -1025,7 +1061,7 @@ export const handlers: Record<string, ToolHandler> = {
       .parse(args);
     const bundle = await cancelSceneBundle(input.jobId);
     if (bundle) return bundle;
-    const backend = await invoke<BackendJobStatus>('spoofer_job_status').catch(() => ({
+    const backend = await invoke<SpooferJobStatus>('spoofer_job_status').catch(() => ({
       jobId: null,
     }));
     const uiJobId = spoofer.jobSnapshot().jobId;

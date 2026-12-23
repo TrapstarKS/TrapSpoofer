@@ -1,12 +1,49 @@
 use crate::commands::AnyValue;
 use validator::Validate;
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, specta::Type, Validate)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublishRateLimit {
+    #[validate(range(min = 1, max = 32))]
+    pub concurrency: u32,
+    #[validate(range(min = 1, max = 120))]
+    pub requests_per_minute: u32,
+}
+
+impl Default for PublishRateLimit {
+    fn default() -> Self {
+        Self { concurrency: 8, requests_per_minute: 100 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, specta::Type, Validate)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BundleMeshes {
+    #[validate(range(min = 1, max = 1000))]
+    pub max_meshes: u32,
+    #[serde(rename = "maxMB")]
+    #[validate(range(min = 1, max = 20))]
+    pub max_mb: u32,
+}
+
+impl Default for BundleMeshes {
+    fn default() -> Self {
+        Self { max_meshes: 25, max_mb: 18 }
+    }
+}
+
 #[derive(serde::Deserialize, specta::Type, Validate)]
 pub struct SpooferActionRequest {
     #[serde(rename = "publishFiles")]
     pub publish_files: Option<Vec<super::publish::PublishFile>>,
     #[serde(rename = "normalizeCenter")]
     pub normalize_center: Option<bool>,
+    #[serde(rename = "publishRateLimit")]
+    #[validate(nested)]
+    pub publish_rate_limit: Option<PublishRateLimit>,
+    #[serde(rename = "bundleMeshes")]
+    #[validate(nested)]
+    pub bundle_meshes: Option<BundleMeshes>,
     #[serde(rename = "grantPermissions")]
     pub grant_permissions: Option<super::publish::GrantPermissions>,
     #[serde(rename = "permissionAssetIds")]
@@ -81,5 +118,34 @@ pub struct AssetDetails {
 impl SpooferActionRequest {
     pub fn is_download_only(&self) -> bool {
         self.upload_types.as_deref().is_some_and(|types| types == ["download"])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validates_publish_limits_and_preserves_defaults_for_partial_options() {
+        let request: SpooferActionRequest = serde_json::from_value(json!({
+            "publishRateLimit":{"requestsPerMinute":73}, "bundleMeshes":{"maxMB":14}
+        }))
+        .expect("publish request");
+        request.validate().expect("valid limits");
+        assert_eq!(
+            json!(request.publish_rate_limit),
+            json!({"concurrency":8,"requestsPerMinute":73})
+        );
+        assert_eq!(json!(request.bundle_meshes), json!({"maxMeshes":25,"maxMB":14}));
+        for invalid in [
+            json!({"publishRateLimit":{"concurrency":0}}),
+            json!({"publishRateLimit":{"requestsPerMinute":121}}),
+            json!({"bundleMeshes":{"maxMeshes":0}}),
+            json!({"bundleMeshes":{"maxMB":21}}),
+        ] {
+            let request: SpooferActionRequest = serde_json::from_value(invalid).expect("request");
+            assert!(request.validate().is_err());
+        }
     }
 }

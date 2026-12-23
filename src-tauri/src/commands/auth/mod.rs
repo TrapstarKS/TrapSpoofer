@@ -4,6 +4,7 @@ pub mod studio_accounts;
 mod studio_cookies;
 pub mod validation;
 
+use crate::commands::spoofer::publish_limit::PUBLISH;
 use crate::utils::check_for_roblosecurity_update;
 pub use cookies::{
     get_cookie_from_browser_profiles, get_cookie_from_roblox_studio_inner, profile_cookie_entry,
@@ -334,6 +335,7 @@ pub async fn detect_opencloud_api_key_owner(
         .text("request", serde_json::to_string(&payload).unwrap_or_default())
         .part("fileContent", part);
 
+    let permit = PUBLISH.acquire().await;
     let res = client
         .post("https://apis.roblox.com/assets/v1/assets")
         .header("x-api-key", key)
@@ -345,7 +347,23 @@ pub async fn detect_opencloud_api_key_owner(
         })?;
 
     let status = res.status();
+    permit.observe(res.headers());
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let delay = permit.throttled(res.headers(), 0);
+        return Ok(ApiKeyOwnerDetectResult {
+            ok: false,
+            owner_user_id: None,
+            message: format!(
+                "Roblox rate limited the owner check. Try again in {:.1}s.",
+                delay.as_secs_f64()
+            ),
+        });
+    }
     let text = res.text().await.unwrap_or_default();
+    if status.is_success() {
+        permit.succeeded();
+    }
+    drop(permit);
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Ok(ApiKeyOwnerDetectResult {

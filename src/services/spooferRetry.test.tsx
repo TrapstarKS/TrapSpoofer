@@ -433,6 +433,38 @@ describe('retry Studio target isolation', () => {
 });
 
 describe('job lifecycle and partial results', () => {
+  it('uses the shared publish limit and retains per-node results even with out-of-order completion', async () => {
+    const publishRateLimit = { concurrency: 7, requestsPerMinute: 90 };
+    const bundleMeshes = { maxMeshes: 20, maxMB: 16 };
+    const files = [{ path: '/one.mesh' }, { path: '/model.glb' }];
+    await act(async () => {
+      useConfigStore.getState().updateConfig('advanced', 'publishRateLimit', publishRateLimit);
+      await runAssetAction({ files, bundleMeshes });
+    });
+    expect(lastJobInput()).toMatchObject({ publishRateLimit, bundleMeshes });
+    const model = {
+      id: files[1].path,
+      path: files[1].path,
+      assetId: '901',
+      success: true,
+      meshes: [
+        { name: 'base', meshId: '17', textureId: null },
+        { name: 'top', meshId: '19', textureId: '22' },
+      ],
+    };
+    await act(async () => {
+      await emit('spoofer-asset-result', { jobId: lastJobInput().jobId, result: model });
+    });
+    expect(jobSnapshot().assets[1]).toMatchObject(model);
+    const single = { id: files[0].path, path: files[0].path, meshId: '33', success: true };
+    await finishJob([model, single]);
+    expect(jobSnapshot()).toMatchObject({
+      assets: [single, model],
+      pathMappings: { '/one.mesh': 'rbxassetid://33' },
+    });
+    expect(jobSnapshot().pathMappings).not.toHaveProperty('/model.glb');
+  });
+
   it('exposes completed assets while running and rejects unrelated partial events', async () => {
     useSessionStore.getState().setSource({ kind: 'manual', label: 'IDs', scannedAt: 1 }, assets);
     await act(async () => {

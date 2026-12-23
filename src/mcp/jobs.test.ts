@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import * as spoofer from '../services/spoofer';
 import { useSpooferStore } from '../stores/spooferStore';
+import { compact } from './errors';
 import { handlers } from './handlers';
 
 const jobId = '68c62c9c-d841-4cb5-91ae-1cef9d51f507';
@@ -47,6 +48,48 @@ it('returns job assets and usable mesh IDs without leaking global mappings', asy
   expect(await handlers.get_job({ includeMappings: true })).toMatchObject({
     mappings: { '12345': '22222' },
   });
+});
+
+it('returns every GLB node for a historical Model without inventing a single path mapping', async () => {
+  const meshes = [
+    { name: 'Body', meshId: '301', textureId: '101' },
+    { name: 'Roof', meshId: '302', textureId: null },
+  ];
+  const model = {
+    id: '/house.glb',
+    path: '/house.glb',
+    type: 'mesh',
+    assetId: '300',
+    meshes,
+    success: true,
+  };
+  vi.mocked(invoke).mockResolvedValue([{ id: olderId, assetResults: [model] }]);
+  const job = compact(await handlers.get_job({ jobId: olderId, includeMappings: true }));
+  expect(job).toMatchObject({ status: 'finished', assets: [model] });
+  expect(job).not.toHaveProperty('mappings');
+  expect(job).not.toHaveProperty('pathMappings');
+  await expect(handlers.lookup_ids({ ids: ['302'] })).resolves.toMatchObject([
+    { id: '302', found: true, newId: '302' },
+  ]);
+});
+
+it('rechecks all siblings of a bundled Model when a single geometry is rejected', async () => {
+  useSpooferStore.setState({
+    assetMetadataMap: {
+      '11': { name: 'Body', type: 'mesh' },
+      '12': { name: 'Roof', type: 'mesh' },
+    },
+    lastAssetResults: [
+      { id: '11', assetId: '300', meshId: '301', moderation: 'pending', success: true },
+      { id: '12', assetId: '300', meshId: '302', moderation: 'pending', success: true },
+    ],
+  });
+  vi.mocked(invoke).mockResolvedValue([{ assetId: '301', moderation: 'rejected', checked: true }]);
+  await handlers.recheck_moderation({ assetIds: ['301'] });
+  expect(useSpooferStore.getState().lastAssetResults.map((r) => r.moderation)).toEqual([
+    'rejected',
+    'rejected',
+  ]);
 });
 
 it('scopes retry results and maps failures even when the UI text is stale', async () => {
@@ -255,6 +298,57 @@ it('retains normalization when retrying a historical mesh so it reuses its cache
   );
 });
 
+it('retries only technical failures and failed mesh permissions using the original destination and bundle options', async () => {
+  const bundleMeshes = { maxMeshes: 4, maxMB: 12 };
+  const grantPermissions = { enabled: true, subjectType: 'Group', ids: ['123'] };
+  const publishFiles = ['/invalid.mesh', '/fixed.mesh', '/partial.glb', '/done.mesh'].map(
+    (path) => ({ path }),
+  );
+  const rejected = { id: '/invalid.mesh', success: false, moderation: 'rejected' };
+  const history = {
+    id: olderId,
+    account: { id: '555' },
+    config: {
+      kind: 'publish',
+      normalizeCenter: true,
+      groupId: '777',
+      publishFiles,
+      bundleMeshes,
+      grantPermissions,
+    },
+    assetResults: [
+      rejected,
+      { id: '/fixed.mesh', success: false },
+      {
+        id: '/partial.glb',
+        success: false,
+        assetId: '300',
+        permission: { status: 'failed', failedAssetIds: ['301', '303'] },
+      },
+      { id: '/done.mesh', success: true },
+    ],
+  };
+  vi.mocked(invoke)
+    .mockResolvedValueOnce([history])
+    .mockResolvedValueOnce([{ ...history, assetResults: [rejected] }]);
+  const run = vi.spyOn(spoofer, 'runAssetAction').mockResolvedValue({ jobId, assets: 3 });
+  await handlers.retry_failed({ jobId: olderId });
+  expect(run).toHaveBeenCalledExactlyOnceWith({
+    profile: '555',
+    groupId: '777',
+    normalizeCenter: true,
+    bundleMeshes,
+    grantPermissions,
+    files: [{ path: '/fixed.mesh' }],
+    assetIds: ['301', '303'],
+  });
+  expect(compact(await handlers.retry_failed({ jobId: olderId }))).toMatchObject({
+    started: false,
+    message: expect.stringContaining('moderation'),
+  });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
 it('lists moderation rejections with source file, hash and Roblox text', async () => {
   const { jobRejections } = await import('./jobs');
   expect(
@@ -290,7 +384,7 @@ it('lists moderation rejections with source file, hash and Roblox text', async (
 });
 
 it('classifies errors into the standard shape and compacts responses', async () => {
-  const { classifyError, compact } = await import('./errors');
+  const { classifyError } = await import('./errors');
   expect(
     classifyError(
       new Error('RATE_LIMITED: Roblox rate-limited permission requests; retryAfterSeconds=12'),

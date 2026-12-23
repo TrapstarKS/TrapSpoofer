@@ -41,6 +41,7 @@ export type SpooferAssetResult = {
   path?: string;
   assetId?: string;
   meshId?: string;
+  meshes?: { name: string; meshId: string; textureId: string | null }[];
   imageId?: string;
   moderation?: 'approved' | 'pending' | 'rejected';
   moderationText?: string | null;
@@ -58,6 +59,7 @@ export type SpooferAssetResult = {
     reason?: string;
     code?: string;
     retryAfterSeconds?: number;
+    failedAssetIds?: string[];
   };
   reason?: string;
 };

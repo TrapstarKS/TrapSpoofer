@@ -1,6 +1,7 @@
 #![allow(clippy::wildcard_imports, clippy::too_many_lines, clippy::missing_errors_doc)]
 
 pub mod inspector;
+pub(crate) mod publish_limit;
 pub(crate) mod upload_auth;
 
 use crate::utils::{build_roblox_cookie_header, sanitize_filename};
