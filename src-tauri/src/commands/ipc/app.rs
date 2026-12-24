@@ -119,6 +119,11 @@ pub async fn select_folder(app: AppHandle) -> crate::error::Result<Option<String
 #[specta::specta]
 pub async fn uninstall_app(app: AppHandle) -> crate::error::Result<bool> {
     clear_profile_secrets(app.clone(), None).await?;
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        // Fails when it was never enabled, which is fine here.
+        let _ = app.autolaunch().disable();
+    }
     let data_dir = app.path().app_data_dir()?;
     match tokio::fs::remove_dir_all(&data_dir).await {
         Ok(()) => {}

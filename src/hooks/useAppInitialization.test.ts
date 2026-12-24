@@ -90,8 +90,23 @@ describe('useAppInitialization', () => {
     });
   });
 
-  it('imports Studio accounts once after secrets load even under StrictMode', async () => {
+  it('leaves Studio accounts alone on startup by default', async () => {
     useConfigStore.setState({ secretsLoaded: true });
+    renderHook(() => useAppInitialization());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(importStudioAccounts).not.toHaveBeenCalled();
+  });
+
+  it('imports Studio accounts once when turned on, even under StrictMode', async () => {
+    useConfigStore.setState((state) => ({
+      secretsLoaded: true,
+      config: {
+        ...state.config,
+        general: { ...state.config.general, importStudioOnStartup: true },
+      },
+    }));
     renderHook(() => useAppInitialization(), { wrapper: StrictMode });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);

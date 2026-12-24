@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 
@@ -92,11 +93,18 @@ export function checkAppUpdate(manual = false): Promise<void> {
   return checking;
 }
 
+// The restart reuses the launch arguments, so an app that began hidden at login
+// would come back hidden; this tells it to reopen the window if it is visible now.
+const keepWindowOnRelaunch = (keep = true) =>
+  invoke('keep_window_on_relaunch', { keep }).catch(() => undefined);
+
 export async function installAppUpdate(): Promise<void> {
   if (useUpdaterStore.getState().status === 'installed') {
     try {
+      await keepWindowOnRelaunch();
       await relaunch();
     } catch (error) {
+      await keepWindowOnRelaunch(false);
       useUpdaterStore.setState({ error: String(error) });
     }
     return;
@@ -112,10 +120,13 @@ export async function installAppUpdate(): Promise<void> {
       useUpdaterStore.setState({ status: 'ready', error: 'busy' });
       return;
     }
+    // On Windows the installer takes over inside install(), so mark it first.
+    await keepWindowOnRelaunch();
     await update.install();
     useUpdaterStore.setState({ status: 'installed' });
     await relaunch();
   } catch (error) {
+    await keepWindowOnRelaunch(false);
     const status = useUpdaterStore.getState().status;
     useUpdaterStore.setState({
       status: status === 'installed' ? 'installed' : 'ready',

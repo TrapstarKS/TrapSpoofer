@@ -5,8 +5,157 @@ use std::sync::OnceLock;
 use tokio::sync::Mutex;
 
 static SECRETS_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+#[cfg(not(target_os = "macos"))]
 const SECRETS_CHUNK_BYTES: usize = 1_000;
 const MAX_SECRET_CHUNKS: usize = 512;
+
+#[cfg(not(target_os = "macos"))]
+use self::{
+    clear_chunked as clear_store, load_keyring_blob as load_store,
+    save_secrets_chunked as save_store,
+};
+#[cfg(target_os = "macos")]
+use vault::{clear as clear_store, load as load_store, save as save_store};
+
+/// macOS asks for permission per Keychain item, and only trusts the program that
+/// created it; overwriting someone else's item does not change that. Releases are
+/// ad-hoc signed, so every build counts as a new program. The secrets therefore
+/// live in one item per build: a new build asks once to read the previous item,
+/// creates its own copy and removes the old one.
+///
+/// Writes use `security_framework` because `keyring` reads an item before it
+/// updates it, and reading is what triggers the prompt.
+#[cfg(target_os = "macos")]
+mod vault {
+    use crate::error::{AppError, Result};
+    use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+    use security_framework::passwords;
+    use serde_json::Value;
+    use std::sync::OnceLock;
+
+    const SERVICE: &str = "TrapSpoofer.Vault";
+    const LEGACY_ACCOUNT: &str = "default";
+    const LEGACY_SECRETS: &str = "TrapSpoofer.ProfileSecrets";
+    const LEGACY_API_KEY: &str = "TrapSpoofer.OpenCloudApiKey";
+    /// `errSecItemNotFound`, and the exit code `security` uses for it.
+    const ITEM_NOT_FOUND: i32 = -25300;
+    const TOOL_ITEM_NOT_FOUND: i32 = 44;
+
+    /// Identifies this build by the executable's timestamp. Cached because an
+    /// update replaces the file while the old program is still running.
+    fn current_build() -> Result<&'static str> {
+        static BUILD: OnceLock<String> = OnceLock::new();
+        if let Some(build) = BUILD.get() {
+            return Ok(build);
+        }
+        let modified = std::env::current_exe()?.metadata()?.modified()?;
+        let seconds =
+            modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+        Ok(BUILD.get_or_init(|| format!("{seconds:011}")))
+    }
+
+    /// Reads one attribute of the matching items. Never touches their contents,
+    /// so it never prompts.
+    fn list(options: &mut ItemSearchOptions, attribute: &str) -> Result<Vec<String>> {
+        let found = options
+            .class(ItemClass::generic_password())
+            .load_attributes(true)
+            .limit(Limit::All)
+            .search();
+        match found {
+            Ok(items) => Ok(items
+                .iter()
+                .filter_map(|item| item.simplify_dict()?.remove(attribute))
+                .collect()),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(Vec::new()),
+            Err(error) => Err(AppError::Custom(format!("Failed to search the Keychain: {error}"))),
+        }
+    }
+
+    fn builds() -> Result<Vec<String>> {
+        list(ItemSearchOptions::new().service(SERVICE), "acct")
+    }
+
+    fn read(build: &str) -> Result<Value> {
+        let bytes = passwords::get_generic_password(SERVICE, build).map_err(|error| {
+            AppError::Custom(format!("Failed to read the saved accounts: {error}"))
+        })?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// macOS refuses to let an ad-hoc signed build delete an item that another
+    /// build created, but the system tool may.
+    fn delete(service: &str, account: &str) -> Result<()> {
+        let output = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", service, "-a", account])
+            .output()?;
+        if output.status.success() || output.status.code() == Some(TOOL_ITEM_NOT_FOUND) {
+            return Ok(());
+        }
+        Err(AppError::Custom(format!("Failed to remove the Keychain item {service}")))
+    }
+
+    fn delete_copies(keep: Option<&str>) -> Result<()> {
+        for build in builds()? {
+            if Some(build.as_str()) != keep {
+                delete(SERVICE, &build)?;
+            }
+        }
+        for service in list(ItemSearchOptions::new().account(LEGACY_ACCOUNT), "svce")? {
+            if service.starts_with(LEGACY_SECRETS) {
+                delete(&service, LEGACY_ACCOUNT)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load() -> Result<Option<Value>> {
+        let current = current_build()?;
+        let builds = builds()?;
+        if builds.iter().any(|build| build == current) {
+            return read(current).map(Some);
+        }
+        let value = match builds.iter().max() {
+            Some(previous) => Some(read(previous)?),
+            None => super::load_keyring_blob()?,
+        };
+        if let Some(value) = &value {
+            // The secrets are already in memory; failing here only means that the
+            // next launch asks again.
+            if let Err(error) = save(&value.to_string()) {
+                log::warn!("Could not move the saved accounts to a new Keychain item: {error}");
+            }
+        }
+        Ok(value)
+    }
+
+    pub fn save(json: &str) -> Result<()> {
+        let current = current_build()?;
+        passwords::set_generic_password(SERVICE, current, json.as_bytes()).map_err(|error| {
+            AppError::Custom(format!("Failed to save the accounts to the Keychain: {error}"))
+        })?;
+        // The new copy is stored by now, so a leftover must not fail the save.
+        if let Err(error) = delete_copies(Some(current)) {
+            log::warn!("{error}");
+        }
+        Ok(())
+    }
+
+    /// Stores secrets that now include the API key and drops its separate item.
+    pub fn absorb_api_key(json: &str) -> Result<()> {
+        save(json)?;
+        // The key is in the vault by now, so a leftover must not block the saved logins.
+        if let Err(error) = delete(LEGACY_API_KEY, LEGACY_ACCOUNT) {
+            log::warn!("{error}");
+        }
+        Ok(())
+    }
+
+    pub fn clear() -> Result<()> {
+        delete_copies(None)?;
+        delete(LEGACY_API_KEY, LEGACY_ACCOUNT)
+    }
+}
 
 fn secrets_mutex() -> &'static Mutex<()> {
     SECRETS_MUTEX.get_or_init(|| Mutex::new(()))
@@ -35,6 +184,7 @@ fn chunk_entry(index: usize) -> crate::error::Result<Entry> {
     })
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn split_chunks_by_bytes(value: &str, max_bytes: usize) -> Vec<String> {
     assert!(max_bytes > 0, "chunk size must be non-zero");
     if value.is_empty() {
@@ -61,6 +211,7 @@ fn split_chunks_by_bytes(value: &str, max_bytes: usize) -> Vec<String> {
     chunks
 }
 
+#[cfg(not(target_os = "macos"))]
 fn read_manifest_chunk_count() -> crate::error::Result<Option<usize>> {
     let entry = get_secrets_keyring_entry()?;
     let content = match entry.get_password() {
@@ -87,6 +238,7 @@ fn read_manifest_chunk_count() -> crate::error::Result<Option<usize>> {
     Ok(Some(count))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn save_secrets_chunked(json_str: &str) -> crate::error::Result<()> {
     let previous_count = read_manifest_chunk_count()?.unwrap_or(0);
     let chunks = split_chunks_by_bytes(json_str, SECRETS_CHUNK_BYTES);
@@ -178,6 +330,7 @@ fn load_opencloud_api_key() -> crate::error::Result<Option<String>> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn save_opencloud_api_key(api_key: Option<&str>) -> crate::error::Result<()> {
     let entry = get_opencloud_api_key_entry()?;
     match api_key.map(str::trim).filter(|value| !value.is_empty()) {
@@ -193,8 +346,54 @@ fn save_opencloud_api_key(api_key: Option<&str>) -> crate::error::Result<()> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn clear_chunked() -> crate::error::Result<()> {
+    let count = read_manifest_chunk_count()?;
+
+    let manifest = get_secrets_keyring_entry()?;
+    match manifest.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(e) => {
+            return Err(crate::error::AppError::Custom(format!(
+                "Failed to clear secrets manifest: {e}"
+            )))
+        }
+    }
+
+    match count {
+        Some(count) => {
+            for index in 0..count {
+                let entry = chunk_entry(index)?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(e) => {
+                        return Err(crate::error::AppError::Custom(format!(
+                            "Failed to clear secrets chunk {index}: {e}"
+                        )))
+                    }
+                }
+            }
+        }
+        None => {
+            for index in 0..MAX_SECRET_CHUNKS {
+                let entry = chunk_entry(index)?;
+                match entry.delete_credential() {
+                    Ok(()) => {}
+                    Err(keyring::Error::NoEntry) => break,
+                    Err(e) => {
+                        return Err(crate::error::AppError::Custom(format!(
+                            "Failed to clear orphaned secrets chunk {index}: {e}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+    save_opencloud_api_key(None)
+}
+
 async fn load_profile_secrets_inner(app: &AppHandle) -> crate::error::Result<Value> {
-    let keyring_value = tokio::task::spawn_blocking(load_keyring_blob)
+    let keyring_value = tokio::task::spawn_blocking(load_store)
         .await
         .map_err(|e| crate::error::AppError::Custom(format!("Credential task failed: {e}")))??;
 
@@ -218,9 +417,9 @@ async fn load_profile_secrets_inner(app: &AppHandle) -> crate::error::Result<Val
             ));
         }
         let json_str = serde_json::to_string(&legacy_secrets)?;
-        tokio::task::spawn_blocking(move || save_secrets_chunked(&json_str)).await.map_err(
-            |e| crate::error::AppError::Custom(format!("Credential task failed: {e}")),
-        )??;
+        tokio::task::spawn_blocking(move || save_store(&json_str)).await.map_err(|e| {
+            crate::error::AppError::Custom(format!("Credential task failed: {e}"))
+        })??;
         tokio::fs::remove_file(&legacy_path).await.map_err(|e| {
             crate::error::AppError::Custom(format!(
                 "Secrets were migrated, but the legacy plaintext file could not be removed: {e}"
@@ -239,6 +438,14 @@ async fn load_profile_secrets_inner(app: &AppHandle) -> crate::error::Result<Val
             crate::error::AppError::Custom("Profile secrets have an invalid root type".to_string())
         })?;
         object.insert("apiKey".to_string(), Value::String(api_key));
+
+        #[cfg(target_os = "macos")]
+        {
+            let json_str = value.to_string();
+            tokio::task::spawn_blocking(move || vault::absorb_api_key(&json_str)).await.map_err(
+                |e| crate::error::AppError::Custom(format!("Credential task failed: {e}")),
+            )??;
+        }
     }
 
     Ok(value)
@@ -296,11 +503,14 @@ pub async fn save_profile_secrets(
         ));
     }
 
+    #[cfg(not(target_os = "macos"))]
     let api_key = all_secrets.get("apiKey").and_then(Value::as_str).map(str::to_string);
     let json_str = serde_json::to_string(&all_secrets)?;
     tokio::task::spawn_blocking(move || {
-        save_secrets_chunked(&json_str)?;
-        save_opencloud_api_key(api_key.as_deref())
+        save_store(&json_str)?;
+        #[cfg(not(target_os = "macos"))]
+        save_opencloud_api_key(api_key.as_deref())?;
+        Ok::<(), crate::error::AppError>(())
     })
     .await
     .map_err(|e| crate::error::AppError::Custom(format!("Credential task failed: {e}")))??;
@@ -326,53 +536,9 @@ pub async fn clear_profile_secrets(
     _profile_id: Option<String>,
 ) -> crate::error::Result<bool> {
     let _guard = secrets_mutex().lock().await;
-    tokio::task::spawn_blocking(|| -> crate::error::Result<()> {
-        let count = read_manifest_chunk_count()?;
-
-        let manifest = get_secrets_keyring_entry()?;
-        match manifest.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => {
-                return Err(crate::error::AppError::Custom(format!(
-                    "Failed to clear secrets manifest: {e}"
-                )))
-            }
-        }
-
-        match count {
-            Some(count) => {
-                for index in 0..count {
-                    let entry = chunk_entry(index)?;
-                    match entry.delete_credential() {
-                        Ok(()) | Err(keyring::Error::NoEntry) => {}
-                        Err(e) => {
-                            return Err(crate::error::AppError::Custom(format!(
-                                "Failed to clear secrets chunk {index}: {e}"
-                            )))
-                        }
-                    }
-                }
-            }
-            None => {
-                for index in 0..MAX_SECRET_CHUNKS {
-                    let entry = chunk_entry(index)?;
-                    match entry.delete_credential() {
-                        Ok(()) => {}
-                        Err(keyring::Error::NoEntry) => break,
-                        Err(e) => {
-                            return Err(crate::error::AppError::Custom(format!(
-                                "Failed to clear orphaned secrets chunk {index}: {e}"
-                            )))
-                        }
-                    }
-                }
-            }
-        }
-        save_opencloud_api_key(None)?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| crate::error::AppError::Custom(format!("Credential task failed: {e}")))??;
+    tokio::task::spawn_blocking(clear_store)
+        .await
+        .map_err(|e| crate::error::AppError::Custom(format!("Credential task failed: {e}")))??;
 
     let legacy_path = get_profile_secrets_path(&app)?;
     match tokio::fs::remove_file(legacy_path).await {

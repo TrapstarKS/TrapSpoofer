@@ -1,6 +1,6 @@
 [package]
 name         = "app"
-version      = "3.9.0"
+version      = "3.10.0"
 authors      = ["Trapstar", "IncredibroXP <incredibroxpdev@gmail.com>"]
 description  = "TrapSpoofer - Roblox asset spoofer"
 edition      = "2021"
@@ -89,9 +89,17 @@ full_moon = { version = "2.2.0", features = ["luau", "roblox"] }
 tauri-plugin-updater = "2.10.1"
 rfd = "0.17.2"
 tauri-plugin-process = "2"
+# Pinned: newer releases need tauri 2.12.
+# ponytail: the plugin writes the Windows Run value unquoted. Windows still resolves a path
+# with spaces; write the value ourselves if a user folder ever breaks it.
+tauri-plugin-autostart = "=2.5.1"
+tauri-plugin-single-instance = { version = "=2.4.3", features = ["deep-link"] }
 tauri-plugin-playwright = "0.4.1"
 ufbx = "0.11.3"
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

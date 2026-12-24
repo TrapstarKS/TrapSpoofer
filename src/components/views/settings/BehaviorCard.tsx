@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { GraduationCap, Laptop } from 'lucide-react';
+import { useEffect, useState } from 'react';
 
 import { useConfig } from '../../../contexts/ConfigContext';
 import { useLanguage } from '../../../contexts/LanguageContext';
+import { isAutostartEnabled, setAutostart } from '../../../utils/autostart';
 import { logIsm } from '../../../utils/robloxProfiles';
 import { Button } from '../../ui/button';
 import { SettingCard, SettingRow, SettingSwitchRow } from './SettingComponents';
@@ -13,6 +15,30 @@ const START_TUTORIAL_EVENT = 'ism-start-tutorial';
 export default function BehaviorCard() {
   const { t } = useLanguage();
   const { config, updateConfig } = useConfig();
+  const [autostart, setAutostartChecked] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    isAutostartEnabled()
+      .then((enabled) => {
+        if (active) setAutostartChecked(enabled);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleAutostart = async (enabled: boolean) => {
+    const previous = autostart;
+    setAutostartChecked(enabled);
+    try {
+      setAutostartChecked(await setAutostart(enabled));
+    } catch (error) {
+      setAutostartChecked(previous);
+      logIsm('warn', `${t('prefs.behavior.autostartFailed')} ${String(error)}`);
+    }
+  };
 
   const handleNotifications = async (enabled: boolean) => {
     updateConfig('general', 'desktopNotifications', enabled);
@@ -53,8 +79,14 @@ export default function BehaviorCard() {
       <SettingSwitchRow
         label={t('prefs.behavior.autoConnectStudio')}
         description={t('prefs.behavior.autoConnectStudioDesc')}
-        checked={config.general.autoConnectStudio}
-        onCheckedChange={(v) => updateConfig('general', 'autoConnectStudio', v)}
+        checked={config.general.importStudioOnStartup}
+        onCheckedChange={(v) => updateConfig('general', 'importStudioOnStartup', v)}
+      />
+      <SettingSwitchRow
+        label={t('prefs.behavior.autostart')}
+        description={t('prefs.behavior.autostartDesc')}
+        checked={autostart}
+        onCheckedChange={(v) => void handleAutostart(v)}
       />
       <SettingSwitchRow
         label={t('prefs.behavior.tray')}

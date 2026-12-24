@@ -59,6 +59,9 @@ export const en = {
       autoConnectStudio: 'Import Roblox Studio accounts automatically',
       autoConnectStudioDesc:
         'On startup, import every valid Roblox Studio login found on this computer.',
+      autostart: 'Open with the computer',
+      autostartDesc: 'Starts when you log in, straight in the tray, without opening the window.',
+      autostartFailed: 'Could not change the startup setting.',
       tray: 'Keep running in the tray',
       trayDesc: 'Closing the window hides the app instead of quitting.',
       telemetry: 'Send anonymous error reports',
@@ -230,6 +233,10 @@ export const pt = {
       autoConnectStudio: 'Importar contas do Roblox Studio automaticamente',
       autoConnectStudioDesc:
         'Ao iniciar, importa todos os logins válidos do Roblox Studio encontrados neste computador.',
+      autostart: 'Abrir com o computador',
+      autostartDesc:
+        'Inicia quando você entra no computador, direto na bandeja, sem abrir a janela.',
+      autostartFailed: 'Não foi possível mudar a inicialização com o sistema.',
       tray: 'Continuar rodando na bandeja',
       trayDesc: 'Fechar a janela esconde o app em vez de encerrá-lo.',
       telemetry: 'Enviar relatórios de erro anônimos',

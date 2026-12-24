@@ -57,6 +57,15 @@ export const commands = {
   getAuthMetadata: () => typedError<unknown, AppError>(__TAURI_INVOKE('get_auth_metadata')),
   closeSplashscreen: () => __TAURI_INVOKE<void>('close_splashscreen'),
   syncRobloxPlugin: () => typedError<boolean, AppError>(__TAURI_INVOKE('sync_roblox_plugin')),
+  /**
+   *  Called before an update restarts the app, so a visible window comes back visible.
+   *  `keep: false` clears the marker again when the update fails and the app keeps running.
+   */
+  keepWindowOnRelaunch: (keep: boolean) =>
+    __TAURI_INVOKE<void>('keep_window_on_relaunch', { keep }),
+  /**  Turns "open with the computer" on or off and returns what the system reports afterwards. */
+  setAutostart: (enabled: boolean) =>
+    typedError<boolean, AppError>(__TAURI_INVOKE('set_autostart', { enabled })),
   clearAppCache: () => typedError<boolean, AppError>(__TAURI_INVOKE('clear_app_cache')),
   playRobloxAudio: (assetId: string, cookie: string | null, enableCache: boolean | null) =>
     typedError<string, AppError>(

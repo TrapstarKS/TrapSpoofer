@@ -219,6 +219,41 @@ describe('importStudioAccounts', () => {
     expect(activateProfile).not.toHaveBeenCalled();
   });
 
+  it('writes the vault once for all new accounts and not at all when nothing changed', async () => {
+    const saves = () =>
+      vi
+        .mocked(tauriCore.invoke)
+        .mock.calls.filter(([command]) => command === 'save_profile_secrets').length;
+    useConfigStore.setState((state) => ({
+      config: {
+        ...state.config,
+        accounts: [
+          {
+            id: '10',
+            name: 'Selected',
+            isDownloader: true,
+            isUploader: false,
+            cookieValidated: true,
+          },
+        ],
+        spoofing: { ...state.config.spoofing, selectedUser: '10' },
+      },
+      accountSecrets: { '10': { cookie: sessionValue } },
+    }));
+    vi.mocked(tauriCore.invoke).mockImplementation(async (command: string) =>
+      command === 'detect_studio_accounts'
+        ? response([{ id: 20 }, { id: 30 }, { id: 40 }])
+        : undefined,
+    );
+    const before = saves();
+
+    await importStudioAccounts();
+    expect(saves() - before).toBe(1);
+
+    await importStudioAccounts();
+    expect(saves() - before).toBe(1);
+  });
+
   it('does not report success when the final vault persistence fails', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     vi.mocked(tauriCore.invoke).mockImplementation(async (command: string) => {
@@ -230,6 +265,15 @@ describe('importStudioAccounts', () => {
     await expect(importStudioAccounts()).rejects.toThrow(/vault unavailable/);
     expect(activateProfile).not.toHaveBeenCalled();
     errorSpy.mockRestore();
+
+    // Retrying must save again, although the cookies in memory no longer differ.
+    vi.mocked(tauriCore.invoke).mockClear();
+    vi.mocked(tauriCore.invoke).mockImplementation(async (command: string) =>
+      command === 'detect_studio_accounts' ? response([{ id: 20 }]) : undefined,
+    );
+    vi.mocked(activateProfile).mockRejectedValueOnce(new Error('stop before the second save'));
+    await importStudioAccounts().catch(() => undefined);
+    expect(tauriCore.invoke).toHaveBeenCalledWith('save_profile_secrets', expect.anything());
   });
 
   it('does not import after an initial vault load failure', async () => {

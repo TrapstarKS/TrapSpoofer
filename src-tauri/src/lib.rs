@@ -32,6 +32,8 @@ macro_rules! specta_commands {
             crate::commands::auth::get_auth_metadata,
             crate::commands::startup::close_splashscreen,
             crate::commands::startup::sync_roblox_plugin,
+            crate::commands::startup::keep_window_on_relaunch,
+            crate::commands::startup::set_autostart,
             crate::commands::fs::clear_app_cache,
             crate::commands::fs::play_roblox_audio,
             crate::commands::fs::show_notification,
@@ -159,6 +161,15 @@ pub fn run() {
 
     #[allow(unused_mut)]
     let mut app_builder = tauri::Builder::default()
+        // First, so a second launch only brings the running window back instead of
+        // starting another copy that fights over the bridge and MCP ports.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            crate::commands::startup::show_main_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![crate::commands::startup::AUTOSTART_ARG]),
+        ))
         .plugin(tauri_plugin_process::init())
         .invoke_handler(builder.invoke_handler())
         .plugin(tauri_plugin_os::init())
@@ -196,10 +207,18 @@ pub fn run() {
                     log::warn!("Could not initialize asset owner cache: {error}");
                 }
             }
+            crate::commands::startup::begin_startup(app.handle());
             tauri::async_runtime::spawn(crate::studio_bridge::start_server(app.handle().clone()));
             tauri::async_runtime::spawn(crate::mcp::start_server(app.handle().clone()));
 
+            use tauri::menu::{Menu, MenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            let portuguese = tauri_plugin_os::locale().is_some_and(|l| l.starts_with("pt"));
+            let (open_label, quit_label) =
+                if portuguese { ("Abrir", "Sair") } else { ("Open", "Quit") };
+            let open = MenuItem::with_id(app, "open", open_label, true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&open, &quit])?;
             let _tray = TrayIconBuilder::new()
                 .icon(
                     app.default_window_icon()
@@ -207,6 +226,13 @@ pub fn run() {
                         .expect("default window icon should be bundled for tray setup"),
                 )
                 .tooltip("TrapSpoofer")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => crate::commands::startup::show_main_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -214,17 +240,21 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        crate::commands::startup::show_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, _event| {
+            // Dock or Finder click while the window is hidden.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                crate::commands::startup::show_main_window(_app);
+            }
+        });
     log::info!("TrapSpoofer: Exiting run()");
 }

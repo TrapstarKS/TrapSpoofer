@@ -15,20 +15,20 @@ export function useAppInitialization() {
   const [isRobloxApiDown, setIsRobloxApiDown] = useState(false);
   const secretsLoaded = useConfigStore((s) => s.secretsLoaded);
   const secretsLoadFailed = useConfigStore((s) => s.secretsLoadFailed);
-  const autoConnectStudio = useConfigStore((s) => s.config.general.autoConnectStudio);
+  const importStudioOnStartup = useConfigStore((s) => s.config.general.importStudioOnStartup);
 
   useEffect(() => {
     if (
       !secretsLoaded ||
       secretsLoadFailed ||
-      !autoConnectStudio ||
+      !importStudioOnStartup ||
       !isTauriRuntime() ||
       studioAutoConnectStarted
     )
       return;
     studioAutoConnectStarted = true;
     void importStudioAccounts().catch(() => undefined);
-  }, [secretsLoaded, secretsLoadFailed, autoConnectStudio]);
+  }, [secretsLoaded, secretsLoadFailed, importStudioOnStartup]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;

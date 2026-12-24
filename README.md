@@ -98,7 +98,7 @@ The Roblox Studio plugin (`TrapSpoofer.rbxmx`) ships with every release. The app
 4. **Upload** — hit _Start spoof_. Each asset is downloaded and re-uploaded.
 5. **Apply** — the new IDs are pushed into Studio (or into a new file, in file mode). Save your place.
 
-**Studio accounts:** Automatic connection is enabled in Settings → General. The app checks Studio's saved sessions on startup, imports valid accounts without duplicates, and signs in with the current Studio account when no valid profile is already selected. An existing profile and its upload group stay selected. Accounts → Import Studio accounts repeats detection after adding or reconnecting an account in Studio. Expired or rejected sessions are skipped, and cookies are saved in the system credential store rather than displayed in the interface. Manual cookie entry remains available.
+**Studio accounts:** Accounts → Import Studio accounts checks Studio's saved sessions, imports valid accounts without duplicates, and signs in with the current Studio account when no valid profile is already selected. To repeat this every time the app opens, turn on the automatic import in Settings → App behavior; it is off by default. An existing profile and its upload group stay selected. Import again after adding or reconnecting an account in Studio. Expired or rejected sessions are skipped, and cookies are saved in the system credential store rather than displayed in the interface. On macOS they share one Keychain item, so the system asks for permission at most once after an update. Manual cookie entry remains available.
 
 Asset owners are cached on disk for seven days, up to 50,000 entries. Successful uploads immediately add the new asset's creator to the cache. Repeated runs reuse that information, while failed owner lookups remain eligible for retry. Clear it through the existing cache controls in Settings.
 
@@ -109,6 +109,8 @@ API keys do not guarantee shorter upload times. Both paths are subject to Roblox
 **Native animation clips:** Settings → Upload behavior lets you update the Animation ID normally, replace the Animation with its editable KeyframeSequence/CurveAnimation, or add that native clip as its parent while retaining the Animation. The Studio plugin downloads the original clip through AnimationClipProvider, preserves its keyframes/curves and playback metadata, and leaves the original instance intact if loading fails. The clip format is preserved, not converted. Normal ID replacement is the default. Game code that expects an Animation at the original path must be adapted when using either native clip mode. File mode continues to update IDs only.
 
 **Updates:** Settings → General → Updates controls automatic checking and downloading. The app checks on startup and every six hours, with retries after failures. A downloaded update waits for you to choose **Install and restart**; installation is blocked while scans, uploads or replacements are active. Update the bundled plugin and reopen Studio when moving to a release with the new window-selection protocol.
+
+**Open with the computer:** Settings → App behavior starts TrapSpoofer when you log in on Windows or macOS, straight in the tray with no window, so the Studio bridge and MCP server are ready. Click the tray icon (or the Dock icon on macOS) to open the window; the tray menu also has Open and Quit. Launching the app again brings the running window back instead of starting a second copy. The switch reads the system setting, so turning it off in Windows Task Manager shows here too.
 
 ---
 

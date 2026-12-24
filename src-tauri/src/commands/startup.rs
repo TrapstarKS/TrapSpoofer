@@ -6,6 +6,102 @@ use tauri::{AppHandle, Manager};
 
 const PLUGIN_SYNC_DEADLINE: Duration = Duration::from_secs(6);
 
+/// Argument the login item passes so the app starts straight into the tray.
+pub const AUTOSTART_ARG: &str = "--autostart";
+/// Marker left in the data folder when an update relaunch must bring the window back.
+const SHOW_ON_NEXT_START: &str = "show-window-on-next-start";
+static START_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Called from setup: a login start stays in the tray, any other start shows the splash.
+pub fn begin_startup(app: &AppHandle) {
+    // Updates relaunch with the same arguments, so `--autostart` alone is not enough.
+    let relaunch_visible = app
+        .path()
+        .app_data_dir()
+        .is_ok_and(|dir| std::fs::remove_file(dir.join(SHOW_ON_NEXT_START)).is_ok());
+    if std::env::args_os().any(|arg| arg == AUTOSTART_ARG) && !relaunch_visible {
+        START_HIDDEN.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        let _ = app.set_dock_visibility(false);
+    } else if let Some(splash) = app.get_webview_window("splashscreen") {
+        let _ = splash.show();
+    }
+}
+
+/// Ends a hidden start: the next main window opens visible and the Dock icon returns.
+pub fn leave_hidden_start(app: &AppHandle) {
+    let was_hidden = START_HIDDEN.swap(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if was_hidden {
+        let _ = app.set_dock_visibility(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, was_hidden);
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    leave_hidden_start(app);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    } else if let Some(splash) = app.get_webview_window("splashscreen") {
+        // Still syncing the plugin; close_splashscreen opens main visible.
+        let _ = splash.show();
+    }
+}
+
+/// Turns "open with the computer" on or off and returns what the system reports afterwards.
+#[tauri::command]
+#[specta::specta]
+pub fn set_autostart(app: AppHandle, enabled: bool) -> crate::error::Result<bool> {
+    use tauri_plugin_autostart::ManagerExt;
+    let failed = |e: tauri_plugin_autostart::Error| crate::error::AppError::Custom(e.to_string());
+
+    let autostart = app.autolaunch();
+    if enabled {
+        autostart.enable().map_err(failed)?;
+        #[cfg(target_os = "macos")]
+        if let Err(error) = keep_relaunched_copy_alive(&app) {
+            log::warn!("Could not adjust the login item: {error}");
+        }
+    } else {
+        autostart.disable().map_err(failed)?;
+    }
+    autostart.is_enabled().map_err(failed)
+}
+
+/// When a login item exits, launchd kills everything it started, including the copy an
+/// update has just relaunched, unless the agent opts out. The plugin cannot set that.
+#[cfg(target_os = "macos")]
+fn keep_relaunched_copy_alive(app: &AppHandle) -> crate::error::Result<()> {
+    let agent = format!("Library/LaunchAgents/{}.plist", app.package_info().name);
+    let path = app.path().home_dir()?.join(agent);
+    let plist = std::fs::read_to_string(&path)?.replacen(
+        "<key>RunAtLoad</key>",
+        "<key>AbandonProcessGroup</key>\n    <true/>\n    <key>RunAtLoad</key>",
+        1,
+    );
+    Ok(std::fs::write(path, plist)?)
+}
+
+/// Called before an update restarts the app, so a visible window comes back visible.
+/// `keep: false` clears the marker again when the update fails and the app keeps running.
+#[tauri::command]
+#[specta::specta]
+pub fn keep_window_on_relaunch(app: AppHandle, keep: bool) {
+    let Ok(path) = app.path().app_data_dir().map(|dir| dir.join(SHOW_ON_NEXT_START)) else {
+        return;
+    };
+    let visible =
+        app.get_webview_window("main").is_some_and(|win| win.is_visible().unwrap_or(false));
+    if keep && visible {
+        let _ = std::fs::write(path, b"");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn close_splashscreen(app: AppHandle) {
@@ -22,10 +118,23 @@ pub async fn close_splashscreen(app: AppHandle) {
         .decorations(false)
         .transparent(true)
         .center()
+        .visible(!START_HIDDEN.load(Ordering::SeqCst))
+        // The MCP server answers through this webview, so it must keep running while hidden.
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .build()
         {
             Ok(win) => {
-                let _ = win.show();
+                // Alt+I shows the window from JS; focus is the one place every path meets.
+                let handle = app.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Focused(true) = event {
+                        leave_hidden_start(&handle);
+                    }
+                });
+                // Read again: a tray click during the build clears the flag.
+                if !START_HIDDEN.load(Ordering::SeqCst) {
+                    let _ = win.show();
+                }
             }
             Err(e) => {
                 log::error!("Failed to create main window: {e}");
@@ -38,6 +147,10 @@ pub async fn close_splashscreen(app: AppHandle) {
     }
 
     if let Some(splashscreen) = app.get_webview_window("splashscreen") {
+        // Destroying the splash while it is still drawing its animation crashes WebKit on
+        // macOS (null layer tree host). Hidden windows stop drawing, so hide it first.
+        let _ = splashscreen.hide();
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let _ = splashscreen.close();
     }
 }

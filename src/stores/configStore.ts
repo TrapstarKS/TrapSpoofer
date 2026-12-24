@@ -19,7 +19,7 @@ export const AppConfigSchema = z.object({
     autoApplyResults: z.boolean().default(true),
     mcpEnabled: z.boolean().default(true),
     autoUpdate: z.boolean().default(true),
-    autoConnectStudio: z.boolean().default(true),
+    importStudioOnStartup: z.boolean().default(false),
   }),
   advanced: z.object({
     autoCookieStudio: z.boolean().default(false),
@@ -124,7 +124,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     autoApplyResults: true,
     mcpEnabled: true,
     autoUpdate: true,
-    autoConnectStudio: true,
+    importStudioOnStartup: false,
   },
   advanced: {
     autoCookieStudio: false,

@@ -30,6 +30,8 @@ export interface StudioAccountImportResult {
 }
 
 let importFlight: Promise<StudioAccountImportResult> | null = null;
+// Outlives a failed save, so importing again retries it.
+let unsavedCookies = false;
 
 function importBlocked() {
   const work = useSpooferStore.getState();
@@ -115,14 +117,26 @@ async function runImport(): Promise<StudioAccountImportResult> {
       });
     }
     store.updateAccountsList(accounts);
-    await store.updateAccountSecret(id, account.cookie);
+    // Only memory here: updateAccountSecret would rewrite the whole vault per account.
+    if (store.accountSecrets[id]?.cookie !== account.cookie) {
+      unsavedCookies = true;
+      useConfigStore.setState((state) => ({
+        accountSecrets: {
+          ...state.accountSecrets,
+          [id]: { ...state.accountSecrets[id], cookie: account.cookie },
+        },
+      }));
+    }
     mergeCachedUser({ ...account.user, authType: 'cookie' });
     importedIds.push(id);
     users.push(account.user);
     if (account.isCurrent) currentAccountId = id;
   }
 
-  if (importedIds.length > 0) await useConfigStore.getState().persistSecrets();
+  if (unsavedCookies) {
+    await useConfigStore.getState().persistSecrets();
+    unsavedCookies = false;
+  }
 
   let activatedId: string | null = null;
   let refreshedSelection = false;
