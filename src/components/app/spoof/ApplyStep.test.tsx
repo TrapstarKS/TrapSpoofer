@@ -1,7 +1,9 @@
+import { emit, listen } from '@tauri-apps/api/event';
 import { save } from '@tauri-apps/plugin-dialog';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ConfigProvider } from '../../../contexts/ConfigContext';
 import { useLanguage } from '../../../contexts/LanguageContext';
 import {
   recoverFailed,
@@ -19,6 +21,7 @@ import { useFlowStore } from './flowStore';
 import SpoofPage from './SpoofPage';
 
 vi.mock('../../../services/spoofer', () => ({
+  lastJobTarget: () => null,
   recoverFailed: vi.fn(),
   retryFailed: vi.fn(),
   runSpoof: vi.fn(),
@@ -62,7 +65,7 @@ const skipped: SpooferAssetResult = {
 };
 const started: RunResult = { ok: true, count: 1, warnings: [] };
 
-describe('final-result failed asset recovery', () => {
+describe('final job results', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.mocked(isTauriRuntime).mockReturnValue(false);
@@ -81,6 +84,97 @@ describe('final-result failed asset recovery', () => {
       lastAssetResults: [completed, failed, cancelled, skipped],
       lastReplacements: { '10001': '20001' },
     });
+  });
+
+  it('reports only the completed session job and separates measured speeds from POST limits', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    useConfigStore.setState({ loadSecrets: vi.fn() });
+    useSpooferStore.setState({
+      isSpoofing: true,
+      jobStatus: 'running',
+      activeSpooferJobId: 'session',
+      lastAssetResults: [],
+      assetMetadataMap: { '10001': { name: 'Walk', type: 'animation' } },
+      showToast: vi.fn(),
+    });
+    render(
+      <ConfigProvider>
+        <ApplyStep />
+      </ConfigProvider>,
+    );
+    await waitFor(() =>
+      expect(listen).toHaveBeenCalledWith('spoofer-result', expect.any(Function)),
+    );
+    const sessionUploadStats = {
+      attempts: 200,
+      accepted: 198,
+      confirmed: 195,
+      observedSeconds: 65,
+      throttled: 2,
+      peakConfirmedPerSecond: 8,
+      bestConfirmedPerSecond60s: 3.25,
+      limits: [
+        { requests: 10, windowSeconds: 1 },
+        { requests: 500, windowSeconds: 60 },
+      ],
+    };
+    await act(async () => {
+      await emit('spoofer-result', {
+        jobId: 'session',
+        sessionUploadStats,
+        assetResults: [completed],
+      });
+      await emit('spoofer-result', { jobId: 'old', sessionUploadStats: null });
+    });
+    const summary = screen.getByRole('region', { name: 'Roblox session · no API key' });
+    expect(screen.getByText('Every asset finished without errors.')).toBeVisible();
+    expect(summary).toHaveTextContent('195 confirmed in 65 s (3/s)');
+    expect(summary).toHaveTextContent('198 of 200 POSTs accepted');
+    expect(summary).toHaveTextContent('Measured peak of 8 confirmed uploads/s');
+    expect(summary).toHaveTextContent('Best 60 s average of 3.25 uploads/s');
+    expect(summary).toHaveTextContent('HTTP 429 responses · 2');
+    expect(summary).toHaveTextContent(
+      'POST limits reported by Roblox · 10 req/s · 500 / 60 s (avg. 8.33 req/s)',
+    );
+    act(() => useLanguage.getState().setLang('pt'));
+    expect(summary).toHaveTextContent('Melhor média em 60 s de 3,25 envios/s');
+    expect(summary).toHaveTextContent('500 / 60 s (média de 8,33 req/s)');
+    act(() => useSpooferStore.setState({ lastJobId: 'failed-launch' }));
+    expect(summary).not.toBeInTheDocument();
+    await act(async () => {
+      useSpooferStore.setState({
+        isSpoofing: true,
+        jobStatus: 'running',
+        activeSpooferJobId: 'key',
+      });
+      await emit('spoofer-result', { jobId: 'key', assetResults: [completed] });
+    });
+    expect(useSpooferStore.getState().lastSessionUploadStats).toBeNull();
+  });
+
+  it('omits the minute average for short jobs and reports missing limits without inferring one', () => {
+    const stats = {
+      jobId: 'short',
+      attempts: 1,
+      accepted: 1,
+      confirmed: 1,
+      throttled: 0,
+      peakConfirmedPerSecond: 1,
+      bestConfirmedPerSecond60s: null,
+      limits: [],
+    };
+    useSpooferStore.setState({ lastJobId: stats.jobId, lastSessionUploadStats: stats });
+    render(<ApplyStep />);
+    expect(screen.getByText('Roblox did not provide a POST rate limit.')).toBeVisible();
+    expect(screen.getByText('HTTP 429 responses · 0')).toBeVisible();
+    expect(screen.queryByText(/60 s average/)).not.toBeInTheDocument();
+    act(() =>
+      useSpooferStore.setState({ lastSessionUploadStats: { ...stats, unspecifiedLimit: 50 } }),
+    );
+    expect(screen.getByText(/50 requests \(time window unspecified\)/)).toBeVisible();
+    expect(screen.queryByText(/req\/s/)).not.toBeInTheDocument();
+    act(() => useSpooferStore.setState({ lastSessionUploadStats: { ...stats, attempts: 0 } }));
+    expect(screen.queryByText(/Roblox session/)).not.toBeInTheDocument();
   });
 
   it('starts recovery only on its explicit click and keeps ordinary Retry separate', async () => {

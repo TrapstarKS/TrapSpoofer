@@ -20,7 +20,11 @@ import { useLanguage } from '../../../contexts/LanguageContext';
 import { cn } from '../../../lib/utils';
 import type { SpoofAssetType } from '../../../services/assets';
 import { cancelJob, forceReset, pauseJob, resumeJob } from '../../../services/spoofer';
-import { type AssetStage, useSpooferStore } from '../../../stores/spooferStore';
+import {
+  type AssetStage,
+  selectConfirmedUploads,
+  useSpooferStore,
+} from '../../../stores/spooferStore';
 import { Button } from '../../ui/button';
 import { useActiveTarget, useNow } from '../hooks';
 import { Badge, formatDuration, Kbd, Panel, ProgressBar, TYPE_META } from '../ui';
@@ -43,7 +47,10 @@ import { ariaShortcut, shortcutLabel, useWizardShortcuts } from './shortcuts';
 
 /** Throughput and a smoothed ETA for the running job. */
 function useRunEstimate(current: number, total: number, startTime: number | null, paused: boolean) {
-  const now = useNow(!paused);
+  // Keep the confirmation average on wall time, even while paused, and
+  // timestamp a fresh result without waiting for the next one-second tick.
+  useNow(startTime !== null);
+  const now = Date.now();
   const [samples, setSamples] = useState<RateSample[]>([]);
 
   useEffect(() => {
@@ -58,14 +65,20 @@ function useRunEstimate(current: number, total: number, startTime: number | null
 
   const rate = paused ? null : estimateRate(samples, now, startTime, current);
   return {
-    elapsed: startTime ? Math.max(0, now - startTime) : 0,
+    elapsed: startTime === null ? 0 : Math.max(0, now - startTime),
     rate,
     eta: estimateRemainingMs(rate, current, total),
   };
 }
 
+function formatRate(rate: number | null, format: Intl.NumberFormat) {
+  if (rate === null) return '—';
+  if (rate > 0 && rate < 0.01) return `<${format.format(0.01)}`;
+  return format.format(rate);
+}
+
 function ProgressHeader() {
-  const { t, lang } = useLanguage();
+  const { lang, t, tf } = useLanguage();
   const target = useActiveTarget();
   const progress = useSpooferStore((s) => s.spoofProgress);
   const current = useSpooferStore((s) => s.spoofCurrentCount);
@@ -74,11 +87,22 @@ function ProgressHeader() {
   const startTime = useSpooferStore((s) => s.spoofStartTime);
   const paused = useSpooferStore((s) => s.isJobPaused);
   const jobId = useSpooferStore((s) => s.activeSpooferJobId);
+  const jobKind = useSpooferStore((s) => s.jobTarget?.kind);
+  const pacing = useSpooferStore((s) =>
+    s.isSpoofing && !s.isReplacing && s.sessionUploadPacing?.jobId === s.activeSpooferJobId
+      ? s.sessionUploadPacing
+      : null,
+  );
+  const confirmedUploads = useSpooferStore(selectConfirmedUploads);
   const [cancelling, setCancelling] = useState(false);
   const { elapsed, rate, eta } = useRunEstimate(current, total, startTime, paused);
   const locale = lang === 'pt' ? 'pt-BR' : lang;
   const perMinute = formatPerMinute(rate, locale);
   const announced = Math.floor(Math.max(0, Math.min(100, progress)) / 10) * 10;
+  const rateFormat = useMemo(
+    () => new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    [locale],
+  );
 
   const cancel = async () => {
     if (cancelling || !jobId) return;
@@ -164,6 +188,31 @@ function ProgressHeader() {
             </span>
           </span>
         </div>
+        {startTime !== null && jobKind !== 'download' && jobKind !== 'permissions' && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] tabular-nums text-text-secondary">
+            <span className="font-medium">
+              {tf('flow.run.uploadRate', {
+                rate: formatRate(
+                  elapsed > 0 ? (confirmedUploads * 1000) / elapsed : null,
+                  rateFormat,
+                ),
+              })}
+            </span>
+            {pacing && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1.5',
+                  pacing.mode === 'cooldown' && 'text-warning',
+                )}
+              >
+                <Gauge size={14} aria-hidden />
+                {tf(`flow.run.pacing.${pacing.mode}`, {
+                  rate: formatRate(pacing.targetPerSecond, rateFormat),
+                })}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {cancelling && (

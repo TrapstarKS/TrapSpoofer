@@ -89,6 +89,36 @@ describe('coalesced job events', () => {
     ).toEqual({ spoofProgress: 30 });
   });
 
+  it('discards stale counts, keeps progress monotonic, and caps counts at the job size', () => {
+    const state = jobState({ spoofCurrentCount: 1, spoofProgress: 50 });
+    expect(
+      reduceJobEvents(state, [
+        { kind: 'progress', payload: { jobId: 'job', current: 0, total: 9, message: 'stale' } },
+        { kind: 'progress', payload: { jobId: 'job', progress: 25 } },
+      ]),
+    ).toEqual({});
+    expect(
+      reduceJobEvents(state, [
+        { kind: 'progress', payload: { jobId: 'job', current: 3, progress: 150 } },
+      ]),
+    ).toEqual({ spoofCurrentCount: 2, spoofProgress: 100 });
+  });
+
+  it('skips duplicate status and local transfer events without dropping changed messages', () => {
+    const state = jobState({
+      assetStatuses: { '101': { stage: 'uploading', message: 'Sending' } },
+    });
+    expect(
+      reduceJobEvents(state, [
+        { kind: 'asset-status', jobId: 'job', id: '101', stage: 'uploading', message: 'Sending' },
+        { kind: 'transfer', id: 'job:local:101', status: 'Sending' },
+      ]),
+    ).toEqual({});
+    expect(
+      reduceJobEvents(state, [{ kind: 'transfer', id: 'job:local:101', status: 'Waiting' }]),
+    ).toEqual({ assetStatuses: { '101': { stage: 'uploading', message: 'Waiting' } } });
+  });
+
   it('appends accepted log lines and keeps the store limit', () => {
     const state = jobState({ spoofingLogs: ['a', 'b', 'c'] });
     const patch = reduceJobEvents(

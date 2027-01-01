@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { pushToStudio } from '../services/spoofer';
+import type { SpooferAssetResult } from '../types/tauriEvents';
 import { performStudioReplacement } from '../utils/studioReplacementTask';
-import { applyReplacements, jobEventQueue, useSpooferStore } from './spooferStore';
+import {
+  applyReplacements,
+  jobEventQueue,
+  selectConfirmedUploads,
+  useSpooferStore,
+} from './spooferStore';
 import { useStudioSessionsStore } from './studioSessionsStore';
 
 vi.mock('../utils/tauriRuntime', () => ({
@@ -90,6 +96,81 @@ describe('spooferStore', () => {
     expect(state.assetStatuses['101'].stage).toBe('downloading');
     expect(state.spoofProgress).toBe(100);
     expect(state.spoofingLogs).toEqual(['[10:00:00] [INFO] hi']);
+  });
+
+  it('counts fresh uploads in the active batch separately from processed assets', () => {
+    const results: SpooferAssetResult[] = [
+      { id: '1', success: true, newId: '100' },
+      { id: '2', success: true, newId: '101', skipped: true },
+      { id: '3', success: true, newId: '102', cacheHit: true },
+      { id: '4', success: true, type: 'permission', newId: '103' },
+      { id: '5', success: true, newId: '5' },
+      { id: '6', success: true, status: 'downloaded' },
+      { id: '7', success: false, newId: '104' },
+      { id: '8', success: true, newId: '105', cancelled: true },
+      { id: '9', success: true, newId: '106', moderation: 'rejected' },
+      { id: '10', success: true },
+      { id: '11', success: true, newAssetId: '107' },
+      { id: '12', success: true, new_asset_id: '108' },
+      { id: '13', success: true, status: 'cancelled', newId: '109' },
+      { id: '14', success: true, newId: '0' },
+      { id: '15', success: true, newId: '110', permission: { status: 'failed' } },
+      { id: '/files/new.obj', success: true, meshId: '111' },
+    ];
+    useSpooferStore.setState({
+      isSpoofing: true,
+      activeSpooferJobId: 'retry',
+      assetMetadataMap: Object.fromEntries(
+        results.map(({ id }) => [id, { name: 'Asset', type: 'image' }]),
+      ),
+      lastAssetResults: [...results, { id: 'previous', success: true, newId: '109' }],
+    });
+    expect(selectConfirmedUploads(useSpooferStore.getState())).toBe(4);
+    useSpooferStore.getState().setAssetMetadataMap({ '7': { name: 'Retry', type: 'image' } });
+    expect(selectConfirmedUploads(useSpooferStore.getState())).toBe(0);
+  });
+
+  it('merges repeated results without double counting or changing older snapshots', () => {
+    const result = { id: '1', success: true, newId: '100' };
+    useSpooferStore.setState({
+      isSpoofing: true,
+      activeSpooferJobId: 'job',
+      assetMetadataMap: {
+        '1': { name: 'A', type: 'image' },
+        '2': { name: 'B', type: 'image' },
+      },
+    });
+    function recordAssetResult(result: SpooferAssetResult) {
+      jobEventQueue.push({ kind: 'asset-result', jobId: 'job', result });
+    }
+    recordAssetResult({ ...result, moderation: 'approved' });
+    jobEventQueue.flush();
+    const first = useSpooferStore.getState();
+    recordAssetResult({ id: '2', success: true, newId: '101' });
+    recordAssetResult({ ...result, moderation: 'pending' });
+    recordAssetResult({ ...result, id: 'unknown' });
+    jobEventQueue.flush();
+    expect(selectConfirmedUploads(useSpooferStore.getState())).toBe(2);
+    expect(useSpooferStore.getState().lastAssetResults).toEqual([
+      { ...result, moderation: 'approved' },
+      { id: '2', success: true, newId: '101' },
+    ]);
+    expect(selectConfirmedUploads(first)).toBe(1);
+    recordAssetResult({ ...result, moderation: 'rejected' });
+    jobEventQueue.flush();
+    expect(selectConfirmedUploads(useSpooferStore.getState())).toBe(1);
+    useSpooferStore.getState().setLastAssetResults([]);
+    expect(selectConfirmedUploads(useSpooferStore.getState())).toBe(0);
+  });
+
+  it('leaves the status map unchanged when transfer updates repeat', () => {
+    const { setAssetStatus } = useSpooferStore.getState();
+    setAssetStatus('1', { stage: 'uploading', message: 'Sending' });
+    const first = useSpooferStore.getState();
+    setAssetStatus('1', { stage: 'uploading', message: 'Sending' });
+    expect(useSpooferStore.getState()).toBe(first);
+    setAssetStatus('1', { stage: 'uploading', message: 'Waiting' });
+    expect(useSpooferStore.getState().assetStatuses['1'].message).toBe('Waiting');
   });
 });
 

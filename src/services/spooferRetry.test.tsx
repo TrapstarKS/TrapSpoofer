@@ -6,13 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigProvider } from '../contexts/ConfigContext';
 import { DEFAULT_APP_CONFIG, useConfigStore } from '../stores/configStore';
 import { useSessionStore } from '../stores/sessionStore';
-import { useSpooferStore } from '../stores/spooferStore';
+import { jobEventQueue, useSpooferStore } from '../stores/spooferStore';
 import { useStudioSessionsStore } from '../stores/studioSessionsStore';
 import { useUpdaterStore } from '../stores/updaterStore';
 import type { SpooferAssetResult, SpooferResultPayload } from '../types/tauriEvents';
 import { getStudioPlaceIdFallback } from '../utils/apiClient';
 import { countJobResults } from '../utils/jobProgress';
-import { validateCookieProfile } from '../utils/robloxProfiles';
 import { performStudioReplacement } from '../utils/studioReplacementTask';
 import type { SpoofAsset } from './assets';
 import {
@@ -29,7 +28,6 @@ vi.mock('../utils/tauriRuntime', () => ({ isTauriRuntime: () => true }));
 vi.mock('../utils/apiClient', () => ({ getStudioPlaceIdFallback: vi.fn() }));
 vi.mock('../utils/robloxProfiles', async (original) => ({
   ...(await original<typeof import('../utils/robloxProfiles')>()),
-  validateCookieProfile: vi.fn(),
   logIsm: vi.fn(),
 }));
 vi.mock('../utils/studioReplacementTask', () => ({ performStudioReplacement: vi.fn() }));
@@ -135,13 +133,10 @@ beforeEach(async () => {
   });
   useStudioSessionsStore.setState({ selectedSessionId: null, sessions: [] });
   useUpdaterStore.setState({ status: 'idle' });
-  vi.mocked(validateCookieProfile).mockResolvedValue({
-    user: { id: 111, name: 'fixture', displayName: 'Fixture' },
-    cookie: config.spoofing.cookie,
-  });
   vi.mocked(getStudioPlaceIdFallback).mockResolvedValue('');
   vi.mocked(performStudioReplacement).mockResolvedValue({ succeeded: 1, failed: 0, total: 1 });
   vi.mocked(invoke).mockImplementation(async (command, input) => {
+    if (command === 'get_authenticated_user_id') return '111';
     if (command === 'run_spoofer_action' && launchError) throw launchError;
     if (command === 'write_spoofed_place_file') {
       const args = input as { outputPath: string; mappings: Record<string, string> };
@@ -163,6 +158,89 @@ afterEach(() => {
 });
 
 describe('retrying a completed file job', () => {
+  it('honors a switch to a session-only profile before retry without reusing the previous key', async () => {
+    const cookie = 'b'.repeat(60);
+    act(() => {
+      useConfigStore.setState(({ config }) => ({
+        config: {
+          ...config,
+          accounts: [
+            ...config.accounts,
+            { ...config.accounts[0], id: '222', name: 'Other', uploadAuthMode: 'session' },
+          ],
+        },
+        accountSecrets: {
+          '111': { cookie: config.spoofing.cookie, apiKey: 'original-key' },
+          '222': { cookie, groupApiKey: 'saved-group-key' },
+        },
+      }));
+    });
+    vi.mocked(invoke).mockResolvedValueOnce('111').mockResolvedValueOnce({ ok: true });
+    await startFileJob();
+    expect(lastJobInput()).toMatchObject({ apiKey: 'original-key' });
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce('222');
+    await act(async () => {
+      useConfigStore.setState(({ config }) => ({
+        config: {
+          ...config,
+          spoofing: { ...config.spoofing, selectedUser: '222', selectedGroup: '333', cookie },
+        },
+      }));
+      await expect(retryFailed()).resolves.toMatchObject({ ok: true });
+    });
+    expect(lastJobInput()).toMatchObject({
+      cookie,
+      groupId: '333',
+      apiKey: '',
+      account: { id: '222' },
+    });
+    expect(invoke).not.toHaveBeenCalledWith('detect_opencloud_api_key_owner', expect.anything());
+  });
+
+  it('retries only failed transfers and clears their stale errors while queued', async () => {
+    await act(async () => {
+      await runSpoof({ assetIds: ids });
+    });
+    await finishJob([
+      { id: ids[0], success: true, newId: '22345001', permission: { status: 'failed' } },
+      { id: ids[1], success: false, moderation: 'rejected' },
+      { id: ids[2], success: false, type: 'permission' },
+      { id: ids[3], success: false, newId: '22345004' },
+      { id: ids[4], success: false, errorReason: 'Download failed' },
+    ]);
+    await act(async () => {
+      await expect(retryFailed()).resolves.toMatchObject({ ok: true, count: 1 });
+    });
+    expect(JSON.parse(lastJobInput().assets)).toEqual([expect.objectContaining({ id: ids[4] })]);
+    expect(jobSnapshot().assets).toEqual([
+      expect.objectContaining({ id: ids[4], stage: 'queued' }),
+    ]);
+    expect(useSpooferStore.getState().jobTarget?.previousResults).toHaveLength(5);
+    await finishJob([{ id: ids[4], success: true, newId: '22345005' }]);
+    await expect(recoverFailed()).resolves.toMatchObject({ ok: false, reason: 'no_assets' });
+    expect(useSpooferStore.getState().lastAssetResults).toHaveLength(5);
+  });
+
+  it('never turns a failed download or permission launch into an upload on retry', async () => {
+    launchError = new Error('Could not start');
+    await act(async () => {
+      await expect(runSpoof({ assetIds: ids, downloadOnly: true })).resolves.toMatchObject({
+        ok: false,
+      });
+      await expect(retryFailed()).resolves.toMatchObject({ ok: false });
+      await expect(
+        runAssetAction({
+          assetIds: ids,
+          grantPermissions: { enabled: true, subjectType: 'Universe', ids: ['98765'] },
+        }),
+      ).rejects.toThrow('Could not start');
+      await expect(recoverFailed()).resolves.toMatchObject({ ok: false });
+    });
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([name]) => name === 'run_spoofer_action'),
+    ).toHaveLength(2);
+  });
+
   it.each(['rbxm', 'rbxl', 'rbxmx', 'rbxlx'])(
     'keeps the animation mode for %s exports and retries after preferences change',
     async (extension) => {
@@ -369,18 +447,17 @@ describe('retrying a completed file job', () => {
   it('rejects a second retry while the first is preparing without losing the previous results', async () => {
     await startFileJob();
     const previous = useSpooferStore.getState().lastAssetResults;
-    let validate!: (value: Awaited<ReturnType<typeof validateCookieProfile>>) => void;
-    vi.mocked(validateCookieProfile).mockImplementationOnce(
-      () => new Promise((resolve) => (validate = resolve)),
+    let validate!: (id: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(
+      new Promise((resolve) => {
+        validate = resolve;
+      }),
     );
     await act(async () => {
       const retry = retryFailed();
       await expect(recoverFailed()).resolves.toMatchObject({ ok: false, reason: 'busy' });
       expect(useSpooferStore.getState().lastAssetResults).toBe(previous);
-      validate({
-        user: { id: 111, name: 'fixture', displayName: 'Fixture' },
-        cookie: 's'.repeat(60),
-      });
+      validate('111');
       await expect(retry).resolves.toMatchObject({ ok: true });
     });
     expect(lastJobInput().enableArchiveRecovery).toBe(false);
@@ -465,6 +542,150 @@ describe('job lifecycle and partial results', () => {
     expect(jobSnapshot().pathMappings).not.toHaveProperty('/model.glb');
   });
 
+  it('keeps confirmed uploads when a retry stops without a final asset list', async () => {
+    await startFileJob();
+    const uploaded = { id: ids[1], success: true, newId: '22345002' };
+    await act(async () => {
+      await retryFailed();
+      const { jobId } = lastJobInput();
+      await emit('spoofer-asset-result', { jobId, result: uploaded });
+      await emit('spoofer-result', { jobId, success: false, error: 'Job interrupted' });
+    });
+    expect(jobSnapshot()).toMatchObject({
+      status: 'failed',
+      assets: [uploaded, { id: ids[4], success: false, errorReason: 'Job interrupted' }],
+      lastResult: { succeeded: 1, failed: [{ id: ids[4], reason: 'Job interrupted' }] },
+    });
+    expect(useSpooferStore.getState().assetStatuses).toMatchObject({
+      [ids[1]]: { stage: 'done' },
+      [ids[4]]: { stage: 'error' },
+    });
+    await expectFileMappings('rbxm', { [ids[0]]: '22345001', [ids[1]]: '22345002' });
+    await act(async () => {
+      await expect(retryFailed()).resolves.toMatchObject({ ok: true, count: 1 });
+    });
+    expect(JSON.parse(lastJobInput().assets)).toEqual([expect.objectContaining({ id: ids[4] })]);
+  });
+
+  it('publishes all final statuses together and cancels only unreported assets', async () => {
+    const files = ['/a.obj', '/b.obj', '/c.obj'].map((path) => ({ path }));
+    const uploaded = { id: '/a.obj', newId: '12345', success: true };
+    await act(async () => {
+      const { jobId } = await runAssetAction({ files });
+      await emit('spoofer-asset-result', { jobId, result: uploaded });
+      await emit('spoofer-asset-result', {
+        jobId,
+        result: { id: '/b.obj', newId: '67890', success: true },
+      });
+    });
+    const snapshots: string[][] = [];
+    const unsubscribe = useSpooferStore.subscribe((state, previous) => {
+      if (state.assetStatuses !== previous.assetStatuses)
+        snapshots.push(Object.values(state.assetStatuses).map((asset) => asset.stage));
+    });
+    await finishJob([{ id: '/b.obj', success: false, errorReason: 'Upload failed' }], {
+      cancelled: true,
+    });
+    unsubscribe();
+    expect(snapshots).toEqual([['done', 'error', 'cancelled']]);
+    expect(jobSnapshot()).toMatchObject({
+      assets: [uploaded, { id: '/b.obj', success: false }, { id: '/c.obj', cancelled: true }],
+      lastResult: { succeeded: 1, cancelled: 1, failed: [{ id: '/b.obj' }] },
+    });
+  });
+
+  it('tracks local upload waits by the full Windows path and excludes cache hits from the final rate', async () => {
+    const path = 'C:\\files\\a.png';
+    const cached = 'C:\\files\\b.png';
+    await act(async () => {
+      const { jobId } = await runAssetAction({ files: [{ path }, { path: cached }] });
+      await emit('spoofer-started', { jobId });
+      await emit('transfer-update', {
+        id: `${jobId}:local:${path}`,
+        status: 'rate_limited',
+        error: 'Rate limit',
+      });
+      jobEventQueue.flush();
+    });
+    expect(useSpooferStore.getState().assetStatuses[path]).toMatchObject({
+      stage: 'uploading',
+      message: 'Rate limit',
+    });
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockReturnValue(useSpooferStore.getState().spoofStartTime! + 2000);
+    try {
+      await finishJob([
+        { id: path, success: true, newId: '12345' },
+        { id: cached, success: true, newId: '23456', cacheHit: true },
+      ]);
+      expect(useSpooferStore.getState().spoofStatusText).toContain('0.50 confirmed uploads/s');
+      expect(useSpooferStore.getState().lastJobStats).toEqual({ durationMs: 2000, assets: 2 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('ignores delayed starts and progress without resetting live or completed jobs', async () => {
+    await act(async () => {
+      const { jobId } = await runAssetAction({ files: [{ path: '/a.obj' }, { path: '/b.obj' }] });
+      await emit('spoofer-started', { jobId });
+      await emit('spoofer-asset-status', { jobId, id: '/a.obj', stage: 'done' });
+      await emit('spoofer-progress', { jobId, current: 1, total: 2, progress: 50 });
+      await emit('spoofer-started', { jobId });
+      await emit('spoofer-queued', {
+        jobId,
+        total: 2,
+        assets: ['/a.obj', '/b.obj'].map((id) => ({ id, type: 'mesh' })),
+      });
+      await emit('spoofer-progress', { jobId, current: 0, total: 2, progress: 0 });
+    });
+    expect(jobSnapshot()).toMatchObject({ current: 1, progress: 50, status: 'running' });
+    expect(useSpooferStore.getState().assetStatuses['/a.obj'].stage).toBe('done');
+    await finishJob([
+      { id: '/a.obj', success: true },
+      { id: '/b.obj', success: true },
+    ]);
+    const finished = jobSnapshot();
+    await act(async () => {
+      await emit('spoofer-started', { jobId: finished.jobId });
+      await emit('spoofer-result', { jobId: finished.jobId, error: 'Duplicate final report' });
+    });
+    expect(jobSnapshot()).toEqual(finished);
+  });
+
+  it('accepts only one final report while Studio is applying replacements', async () => {
+    useStudioSessionsStore.getState().updateSessions([
+      {
+        sessionId: 'window-a',
+        synced: true,
+        studioPlaceId: '77777777',
+        studioPlaceName: 'Example',
+        scanStatus: null,
+      },
+    ]);
+    const path = '/part.obj';
+    const result = { id: path, success: true, newId: '12345' };
+    await act(async () => {
+      const { jobId } = await runAssetAction({
+        files: [{ path }],
+        pushToStudio: true,
+        studioPathMap: { [path]: 'part.obj' },
+      });
+      await Promise.all([
+        emit('spoofer-result', {
+          jobId,
+          assetResults: [result],
+          replacements: { [path]: '12345' },
+        }),
+        emit('spoofer-result', { jobId, error: 'Duplicate final report' }),
+      ]);
+    });
+    expect(performStudioReplacement).toHaveBeenCalledTimes(1);
+    expect(useSpooferStore.getState().spoofCompletionVersion).toBe(1);
+    expect(jobSnapshot()).toMatchObject({ done: true, status: 'finished', assets: [result] });
+  });
+
   it('exposes completed assets while running and rejects unrelated partial events', async () => {
     useSessionStore.getState().setSource({ kind: 'manual', label: 'IDs', scannedAt: 1 }, assets);
     await act(async () => {
@@ -497,8 +718,9 @@ describe('job lifecycle and partial results', () => {
       await runAssetAction({ files: [{ path: '/part.obj' }], normalizeCenter: true });
     });
     expect(lastJobInput()).toMatchObject({ normalizeCenter: true });
-    await finishJob([], { success: false, error: 'Startup denied' });
+    await finishJob([], { success: false, output: 'Startup denied' });
     expect(jobSnapshot()).toMatchObject({ status: 'failed', done: true });
+    expect(useSpooferStore.getState().spoofStatusText).toContain('Startup denied');
     launchError = new Error('Could not start');
     await act(async () => {
       await expect(runAssetAction({ files: [{ path: '/part.obj' }] })).rejects.toThrow(

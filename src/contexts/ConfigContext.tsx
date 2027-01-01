@@ -1,10 +1,16 @@
 import { createContext, useContext, useEffect, useMemo } from 'react';
 
-import { localPathReplacements } from '../services/spoofer';
+import { lastJobTarget, localPathReplacements } from '../services/spoofer';
 import { type AppConfig, useConfigStore } from '../stores/configStore';
 import type { AssetStage } from '../stores/spooferStore';
-import { applyReplacements, jobEventQueue, useSpooferStore } from '../stores/spooferStore';
+import {
+  applyReplacements,
+  jobEventQueue,
+  selectConfirmedUploads,
+  useSpooferStore,
+} from '../stores/spooferStore';
 import type {
+  SessionUploadPacingPayload,
   SpooferAssetResult,
   SpooferLogPayload,
   SpooferProgressPayload,
@@ -56,44 +62,26 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const setup = async () => {
       const { listen } = await import('@tauri-apps/api/event');
-      const {
-        setIsSpoofing,
-        setSpoofingLogs,
-        setActiveSpooferJobId,
-        setKeyframeWarningCount,
-        incrementSpoofCompletionVersion,
-        setSpoofStatusText,
-      } = useSpooferStore.getState();
+      if (!isMounted) return;
+      const { setSpoofingLogs } = useSpooferStore.getState();
 
       const accepts = (jobId?: string) => {
         const state = useSpooferStore.getState();
-        return acceptsJobEvent(state.activeSpooferJobId, state.isSpoofing, jobId);
+        // Auto-apply keeps the job busy after its final report has been received.
+        return (
+          (state.jobStatus === 'queued' || state.jobStatus === 'running') &&
+          acceptsJobEvent(state.activeSpooferJobId, state.isSpoofing, jobId)
+        );
       };
 
       const p1 = listen<SpooferStartedPayload>('spoofer-started', (e) => {
         jobEventQueue.flush();
         const jobId = e.payload.job_id ?? e.payload.jobId;
-        const state = useSpooferStore.getState();
-        if (state.activeSpooferJobId && state.activeSpooferJobId !== jobId) return;
-        if (!state.activeSpooferJobId) {
-          useSpooferStore.setState({
-            assetMetadataMap: {},
-            assetStatuses: {},
-            lastAssetResults: [],
-            jobTarget: null,
-            lastJobTarget: null,
-            spoofTotalCount: 0,
-            isJobPaused: false,
-          });
-        }
+        if (!accepts(jobId) || useSpooferStore.getState().jobStatus !== 'queued') return;
         useSpooferStore.setState({
-          isSpoofing: true,
           jobStatus: 'running',
-          spoofProgress: 0,
           spoofStatusText: 'Initializing...',
-          spoofCurrentCount: 0,
           spoofStartTime: Date.now(),
-          activeSpooferJobId: jobId,
         });
       });
 
@@ -111,26 +99,49 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         jobEventQueue.push({ kind: 'progress', payload: e.payload });
       });
 
+      const pacing = listen<SessionUploadPacingPayload>('session-upload-pacing', ({ payload }) => {
+        if (!accepts(payload.jobId)) return;
+        const { jobTarget, sessionUploadPacing: previous } = useSpooferStore.getState();
+        if (
+          jobTarget?.apiKey ||
+          jobTarget?.kind === 'download' ||
+          jobTarget?.kind === 'permissions'
+        )
+          return;
+        if (
+          previous?.jobId === payload.jobId &&
+          previous.mode === payload.mode &&
+          previous.targetPerSecond === payload.targetPerSecond
+        )
+          return;
+        useSpooferStore.setState({ sessionUploadPacing: payload });
+      });
+
       const p4 = listen<SpooferResultPayload>('spoofer-result', async (e) => {
         jobEventQueue.flush();
-        if (!accepts(e.payload.jobId)) return;
+        const { jobId, sessionUploadStats } = e.payload;
+        if (!jobId || !accepts(jobId)) return;
         const state = useSpooferStore.getState();
         const target = state.jobTarget;
         const startTime = state.spoofStartTime;
-        const partialResults = new Map(state.lastAssetResults.map((result) => [result.id, result]));
+        const finalResults = e.payload.assetResults ?? e.payload.results ?? [];
+        const fatalError =
+          e.payload.error ||
+          (e.payload.success === false && !e.payload.cancelled && !finalResults.length
+            ? e.payload.output
+            : undefined);
+        // A fatal error or cancellation can omit already reported uploads. Only
+        // synthesize failures for assets missing from both reports.
         const batchResults = normalizeJobResults(
-          e.payload.assetResults ?? e.payload.results ?? [],
+          mergeJobResults(state.lastAssetResults, finalResults),
           state.assetMetadataMap,
           e.payload.error || e.payload.output || 'Job stopped before this asset finished',
           e.payload.cancelled,
-        ).map((result) => mergeJobResults([partialResults.get(result.id) ?? result], [result])[0]);
-        const results = mergeJobResults(
-          mergeJobResults(target?.previousResults ?? [], state.lastAssetResults),
-          batchResults,
         );
-        const counts = countJobResults(batchResults);
-        const { total, completed: ok, skipped, errors: failed, cancelled } = counts;
-        const durationMs = startTime ? Date.now() - startTime : 0;
+        const results = target?.previousResults
+          ? mergeJobResults(target.previousResults, [...state.lastAssetResults, ...batchResults])
+          : batchResults;
+
         const assetStatuses = { ...state.assetStatuses };
         for (const result of batchResults) {
           if (!result.id) continue;
@@ -139,99 +150,82 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             message: result.errorReason || result.reason,
           };
         }
-
-        setKeyframeWarningCount(e.payload.keyframe_warnings ?? 0);
-        useSpooferStore.setState({
-          spoofStartTime: null,
-          lastAssetResults: results,
-          assetStatuses,
-          spoofCurrentCount: total,
-          spoofTotalCount: total,
-          spoofProgress: total ? 100 : 0,
-          lastJobStats: startTime ? { durationMs, assets: total } : null,
-          isJobPaused: false,
-          jobStatus:
-            e.payload.error ||
-            e.payload.success === false ||
-            batchResults.some((result) => stageFromResult(result) === 'error')
-              ? 'failed'
-              : 'finished',
-          lastJobId: e.payload.jobId ?? state.lastJobId,
-          jobTarget: null,
-          lastJobTarget: target
-            ? {
-                studioSessionId: target.studioSessionId,
-                animationMode: target.animationMode,
-                kind: target.kind,
-                publishFiles: target.publishFiles,
-                studioPathMap: target.studioPathMap,
-                grantPermissions: target.grantPermissions,
-                userId: target.userId,
-                groupId: target.groupId,
-              }
-            : null,
-          lastJobSource: target?.source ?? null,
-        });
-        incrementSpoofCompletionVersion();
+        const counts = countJobResults(batchResults);
+        const { total, completed: ok, skipped, errors: failed, cancelled } = counts;
+        const durationMs = startTime ? Date.now() - startTime : 0;
         const durationSec = (durationMs / 1000).toFixed(2);
         const avgMsPerAsset = Math.round(durationMs / Math.max(1, total));
         let level: 'success' | 'error' | 'info';
         let message: string;
-        if (e.payload.error) {
+        if (fatalError) {
           level = 'error';
-          message = `Spoofing job stopped: ${e.payload.error}`;
+          message = `Spoofing job stopped: ${fatalError}`;
         } else {
           level =
             failed > 0 && ok === 0 ? 'error' : failed > 0 || cancelled > 0 ? 'info' : 'success';
-          message = `Job finished: ${ok} completed, ${skipped} skipped, ${failed} failed, ${cancelled} cancelled out of ${total} assets in ${durationSec}s (${avgMsPerAsset}ms/asset).`;
+          const uploads = selectConfirmedUploads({ ...state, lastAssetResults: batchResults });
+          const rate =
+            uploads && durationMs > 0
+              ? ` ${((1000 * uploads) / durationMs).toFixed(2)} confirmed uploads/s.`
+              : '';
+          message = `Job finished: ${ok} completed, ${skipped} skipped, ${failed} failed, ${cancelled} cancelled out of ${total} assets in ${durationSec}s (${avgMsPerAsset}ms/asset).${rate}`;
         }
-        useSpooferStore.getState().showToast(level, message, 6000);
-        setSpoofStatusText(message);
-        logIsm(
-          level === 'error' ? 'error' : level === 'success' ? 'success' : 'info',
-          message,
-          false,
-        );
+        useSpooferStore.setState({
+          assetStatuses,
+          lastAssetResults: results,
+          keyframeWarningCount: e.payload.keyframe_warnings ?? 0,
+          spoofCompletionVersion: state.spoofCompletionVersion + 1,
+          spoofStartTime: null,
+          spoofCurrentCount: total,
+          spoofTotalCount: total,
+          spoofProgress: total ? 100 : 0,
+          lastJobStats: startTime ? { durationMs, assets: total } : null,
+          spoofStatusText: message,
+          isJobPaused: false,
+          jobStatus:
+            fatalError || e.payload.success === false || failed > 0 ? 'failed' : 'finished',
+          lastJobId: jobId,
+          sessionUploadPacing: null,
+          lastSessionUploadStats: sessionUploadStats ? { ...sessionUploadStats, jobId } : null,
+          jobTarget: null,
+          lastJobTarget: lastJobTarget(target),
+          lastJobSource: target?.source ?? null,
+        });
+        state.showToast(level, message, 6000);
+        logIsm(level, message, false);
+        setSpoofingLogs((prev) => appendSpoofingLog(prev, `[${level.toUpperCase()}] ${message}`));
 
-        if (e.payload.error) {
-          setSpoofingLogs((prev) => appendSpoofingLog(prev, `[ERROR] ${e.payload.error}`));
-        } else {
-          setSpoofingLogs((prev) => appendSpoofingLog(prev, `[SUCCESS] ${message}`));
-
-          if (e.payload.replacements !== undefined) {
-            const newBatchReplacements: Record<string, string> = e.payload.replacements ?? {};
-            const existingMappings = useSpooferStore.getState().lastReplacements;
-            const mergedReplacements: Record<string, string> = {
-              ...existingMappings,
-              ...newBatchReplacements,
-            };
-
-            useSpooferStore.getState().setLastReplacements(mergedReplacements);
-
+        const replacements = e.payload.replacements;
+        if (!fatalError && replacements) {
+          if (Object.keys(replacements).length > 0) {
+            state.setLastReplacements((existing) => ({ ...existing, ...replacements }));
+          }
+          if (target?.source?.kind === 'file') {
+            setSpoofingLogs((prev) =>
+              appendSpoofingLog(prev, `[INFO] ${serviceText('fileModeHint')}`),
+            );
+          } else if (target?.autoApply && target.studioSessionId) {
             const toApply =
-              target?.kind === 'publish'
+              target.kind === 'publish'
                 ? localPathReplacements(batchResults, target.studioPathMap)
-                : newBatchReplacements;
-            const autoApply = target?.autoApply ?? false;
-            if (target?.source?.kind === 'file') {
-              setSpoofingLogs((prev) =>
-                appendSpoofingLog(prev, `[INFO] ${serviceText('fileModeHint')}`),
-              );
-            } else if (autoApply && target?.studioSessionId && Object.keys(toApply).length > 0) {
+                : replacements;
+            if (Object.keys(toApply).length > 0) {
               await applyReplacements(
                 toApply,
                 true,
-                target?.studioSessionId ?? undefined,
-                target?.animationMode,
+                target.studioSessionId,
+                target.animationMode,
               ).catch((error) => {
+                if (useSpooferStore.getState().activeSpooferJobId !== jobId) return;
                 useSpooferStore.setState({ studioPushError: String(error) });
                 useSpooferStore.getState().showToast('error', String(error), 6000);
               });
             }
           }
         }
-        setIsSpoofing(false);
-        setActiveSpooferJobId(null);
+        if (useSpooferStore.getState().activeSpooferJobId === jobId) {
+          useSpooferStore.setState({ isSpoofing: false, activeSpooferJobId: null });
+        }
       });
 
       const partial = listen<{ jobId: string; result: SpooferAssetResult }>(
@@ -250,13 +244,18 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         error?: string;
       }>('transfer-update', (e) => {
         const state = useSpooferStore.getState();
-        if (!state.activeSpooferJobId || !state.isSpoofing) return;
+        const jobId = state.activeSpooferJobId;
+        if (!jobId || !accepts(jobId)) return;
         const payload = e.payload;
         if (typeof payload.id !== 'string') return;
+        // Local transfer IDs carry the full path, including Windows drive letters.
+        const prefix = `${jobId}:local:`;
         jobEventQueue.push({
           kind: 'transfer',
           id: payload.id,
-          originalAssetId: payload.original_asset_id,
+          originalAssetId: payload.id.startsWith(prefix)
+            ? payload.id.slice(prefix.length)
+            : payload.original_asset_id,
           status: payload.status,
           error: payload.error,
         });
@@ -283,6 +282,7 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }>('spoofer-queued', (e) => {
         jobEventQueue.flush();
         if (!accepts(e.payload.jobId)) return;
+        const { assetStatuses } = useSpooferStore.getState();
         useSpooferStore.setState({
           spoofTotalCount: e.payload.total,
           assetMetadataMap: Object.fromEntries(
@@ -292,7 +292,10 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ]),
           ),
           assetStatuses: Object.fromEntries(
-            e.payload.assets.map((asset) => [asset.id, { stage: 'queued' }]),
+            e.payload.assets.map((asset) => [
+              asset.id,
+              assetStatuses[asset.id] ?? { stage: 'queued' },
+            ]),
           ),
         });
       });
@@ -339,7 +342,7 @@ export const ConfigProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         invoke('set_plugin_batch_size', { batchSize: currentBatch }).catch(() => {});
       });
 
-      const uns = await Promise.all([p1, p2, p3, p4, partial, p5, p6, p8, p9, p10]);
+      const uns = await Promise.all([p1, p2, p3, pacing, p4, partial, p5, p6, p8, p9, p10]);
       if (!isMounted) {
         uns.forEach((u) => u());
       } else {

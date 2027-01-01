@@ -75,9 +75,7 @@ pub fn spoofer_cancel(job_id: String) -> bool {
 #[tauri::command]
 #[specta::specta]
 pub fn force_reset_spoofer_job() {
-    if let Ok(mut control) = state::spoofer_control().lock() {
-        *control = state::SpooferControl::default();
-    }
+    state::reset_spoofer_job();
 }
 
 #[derive(serde::Serialize, specta::Type)]

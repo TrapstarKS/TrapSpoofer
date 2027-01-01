@@ -2,40 +2,86 @@ use futures::stream::{self, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Semaphore;
 
-use super::state::{cancellation, finish_spoofer_job, is_stopped, mark_progress, wait_if_paused};
+use super::state::{cancellation, finish_spoofer_job, mark_progress, wait_if_paused};
 use super::types::{AssetDetails, SpooferActionRequest};
 use crate::commands::ipc::{
     append_log_entry, append_redacted_log_entry, logging, redact_log_message,
 };
+use crate::commands::spoofer::permissions::PermissionSession;
+use crate::commands::spoofer::upload::UploadJob;
 
-/// Per-asset results in arrival order plus the IDs already recorded, so a
-/// duplicate check costs O(1) instead of a scan over every earlier result.
-#[derive(Default)]
-struct RecordedResults {
-    ids: HashSet<String>,
-    results: Vec<serde_json::Value>,
+type ParsedAsset = (String, String, Option<String>, Option<String>);
+
+#[derive(serde::Serialize)]
+struct QueuedAsset {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    name: Option<String>,
 }
 
-impl RecordedResults {
-    /// Stores `result` unless its ID was already recorded; returns the new
-    /// result count, or `None` when the result is missing an ID or duplicated.
-    fn insert(&mut self, result: serde_json::Value) -> Option<usize> {
-        let id = result.get("id").and_then(serde_json::Value::as_str)?;
-        if !self.ids.insert(id.to_string()) {
-            return None;
-        }
-        self.results.push(result);
-        Some(self.results.len())
-    }
+#[derive(Default)]
+struct AssetResults {
+    pending_ids: HashSet<String>,
+    entries: Vec<serde_json::Value>,
+    success: usize,
+    skipped: usize,
+    failed: usize,
+    cancelled: usize,
+}
 
-    fn contains(&self, id: &str) -> bool {
-        self.ids.contains(id)
+fn prepare_asset_queue(
+    assets: &mut Vec<ParsedAsset>,
+    permission_ids: &[String],
+) -> (Vec<QueuedAsset>, AssetResults) {
+    let mut pending_ids = HashSet::with_capacity(assets.len() + permission_ids.len());
+    let mut queue = Vec::with_capacity(assets.len() + permission_ids.len());
+    assets.retain(|(id, kind, _, name)| {
+        if id == "0" || id.parse::<u64>().is_err() || !pending_ids.insert(id.clone()) {
+            return false;
+        }
+        queue.push(QueuedAsset { id: id.clone(), kind: kind.clone(), name: name.clone() });
+        true
+    });
+    for id in permission_ids {
+        if pending_ids.insert(id.clone()) {
+            queue.push(QueuedAsset {
+                id: id.clone(),
+                kind: "permission".into(),
+                name: Some(format!("Asset {id}")),
+            });
+        }
+    }
+    let results = AssetResults {
+        entries: Vec::with_capacity(queue.len()),
+        pending_ids,
+        ..AssetResults::default()
+    };
+    (queue, results)
+}
+
+impl AssetResults {
+    fn record(
+        &mut self,
+        result: serde_json::Value,
+    ) -> Option<(String, &'static str, &serde_json::Value)> {
+        // Only the first terminal result for each queued ID advances progress.
+        let id = self.pending_ids.take(result.get("id")?.as_str()?)?;
+        let stage = result_stage(&result);
+        match stage {
+            "done" => self.success += 1,
+            "skipped" => self.skipped += 1,
+            "cancelled" => self.cancelled += 1,
+            _ => self.failed += 1,
+        }
+        self.entries.push(result);
+        Some((id, stage, self.entries.last()?))
     }
 }
 
@@ -53,6 +99,7 @@ struct JobContext {
     base_downloads_dir: std::path::PathBuf,
     universe_id: Option<String>,
     csrf_token: String,
+    upload_job: Arc<UploadJob>,
     downloads_root: String,
     excluded_users: HashSet<String>,
     excluded_groups: HashSet<String>,
@@ -63,18 +110,13 @@ struct JobContext {
     operation_poll_interval_ms: Option<u32>,
 
     total_assets: usize,
-    success_count: AtomicUsize,
-    skip_count: AtomicUsize,
-    fail_count: AtomicUsize,
-    cancelled_count: AtomicUsize,
     interrupted: AtomicBool,
 
     creator_place_ids_cache: dashmap::DashMap<String, Vec<String>>,
     replacements: dashmap::DashMap<String, serde_json::Value>,
-    asset_results: Mutex<RecordedResults>,
+    asset_results: Mutex<AssetResults>,
     log_file: Mutex<Option<File>>,
 
-    download_semaphore: Arc<Semaphore>,
     discoveries: Mutex<Vec<(String, String)>>,
 
     /// Post-upload universe permission grants, run concurrently (bounded by
@@ -96,7 +138,7 @@ impl JobContext {
     fn spawn_permission_grant(&self, asset_id: String, universe_id: String) {
         let semaphore = Arc::clone(&self.permission_semaphore);
         let cookie = self.cookie.clone();
-        let csrf_token = self.csrf_token.clone();
+        let csrf_token = self.upload_job.current_csrf(&self.csrf_token);
         let permission_results = Arc::clone(&self.permission_results);
         permission_results.insert(asset_id.clone(), serde_json::json!({"status":"failed","reason":"Permission grant did not finish before the job deadline"}));
         if let Ok(mut tasks) = self.permission_tasks.lock() {
@@ -156,7 +198,7 @@ impl JobContext {
         let _ = self.app.emit(
             "spoofer-log",
             serde_json::json!({
-                "message": msg,
+                "message": redacted,
                 "level": level,
                 "jobId": self.job_id,
             }),
@@ -181,29 +223,11 @@ impl JobContext {
 
     fn record_result(&self, result: serde_json::Value) {
         if let Ok(mut results) = self.asset_results.lock() {
-            let Some(id) = result.get("id").and_then(|value| value.as_str()) else {
+            let Some((id, stage, result)) = results.record(result) else {
                 return;
             };
-            if results.contains(id) {
-                return;
-            }
-            let stage = result_stage(&result);
-            match stage {
-                "done" => {
-                    self.success_count.fetch_add(1, Ordering::Relaxed);
-                }
-                "skipped" => {
-                    self.skip_count.fetch_add(1, Ordering::Relaxed);
-                }
-                "cancelled" => {
-                    self.cancelled_count.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {
-                    self.fail_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
             self.transition(
-                id,
+                &id,
                 stage,
                 result
                     .get("errorReason")
@@ -215,13 +239,10 @@ impl JobContext {
                 "spoofer-asset-result",
                 serde_json::json!({"jobId": self.job_id, "result": result}),
             );
-            let Some(current) = results.insert(result) else {
-                return;
-            };
             let _ = self.app.emit(
                 "spoofer-progress",
                 serde_json::json!({
-                    "jobId": self.job_id, "current": current, "total": self.total_assets,
+                    "jobId": self.job_id, "current": results.entries.len(), "total": self.total_assets,
                 }),
             );
         }
@@ -305,48 +326,42 @@ async fn resolve_creator_place_ids(ctx: Arc<JobContext>, asset_id: String) -> Ve
 /// cannot keep a finished job "running" for minutes per asset.
 const PERMISSION_STATUS_TIMEOUT_SECS: u64 = 30;
 
-async fn bounded_permission_status(
-    app: &AppHandle,
-    asset_id: &str,
-    grant: &super::publish::GrantPermissions,
-    ctx: &JobContext,
-) -> serde_json::Value {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(PERMISSION_STATUS_TIMEOUT_SECS),
-        crate::commands::spoofer::permissions::permission_status(
-            app,
-            asset_id,
-            grant,
-            &ctx.cookie,
-            &ctx.api_key,
-        ),
-    )
-    .await
-    .unwrap_or_else(
-        |_| serde_json::json!({"status": "failed", "reason": "Permission check timed out"}),
-    )
-}
-
-/// Permission statuses for `ids`, yielded in input order as
-/// `(position in ids, status)`. Stops at the first asset reached after the job
-/// was cancelled, like the sequential loop it replaces. Every request still
-/// goes through the process-wide permission limiter.
+/// Run checks through the global permission limiter and return results in
+/// input order. A cancelled check has no status, so its caller can account
+/// for each unfinished permission-only task without starting another request.
 fn permission_statuses<'a>(
-    app: &'a AppHandle,
     ctx: &'a JobContext,
+    permissions: &'a PermissionSession<'a>,
     grant: &'a super::publish::GrantPermissions,
     ids: &'a [String],
-) -> impl futures::Stream<Item = (usize, serde_json::Value)> + 'a {
+) -> impl futures::Stream<Item = (usize, Option<serde_json::Value>)> + 'a {
     stream::iter(ids.iter().enumerate())
         .map(move |(position, id)| async move {
-            if is_stopped(&ctx.job_id) {
-                return None;
+            if wait_if_paused(&ctx.job_id).await.is_err() {
+                return (position, None);
             }
-            Some((position, bounded_permission_status(app, id, grant, ctx).await))
+            // Automatic grants use the job cookie. An explicit API-key grant
+            // remains independent even when the target universe matches.
+            let granted_universe = ctx.universe_id.as_deref().filter(|_| {
+                ctx.api_key.trim().is_empty()
+                    && ctx
+                        .permission_results
+                        .get(id)
+                        .is_some_and(|permission| permission["status"] == "granted")
+            });
+            let check = permissions.status(&ctx.app, id, grant, granted_universe);
+            let status = tokio::select! {
+                () = cancellation(&ctx.job_id) => None,
+                result = tokio::time::timeout(
+                    std::time::Duration::from_secs(PERMISSION_STATUS_TIMEOUT_SECS),
+                    check,
+                ) => Some(result.unwrap_or_else(|_| serde_json::json!({
+                    "status": "failed", "reason": "Permission check timed out"
+                }))),
+            };
+            (position, status)
         })
         .buffered(crate::commands::spoofer::permissions::request_concurrency())
-        .take_while(|status| std::future::ready(status.is_some()))
-        .filter_map(std::future::ready)
 }
 
 fn result_stage(result: &serde_json::Value) -> &'static str {
@@ -602,6 +617,20 @@ async fn batch_fetch_asset_details(
     (details, creators)
 }
 
+fn transfer_limits(data: &SpooferActionRequest) -> (usize, usize) {
+    let assets = if data.concurrent == Some(false) {
+        1
+    } else {
+        data.max_concurrency.unwrap_or(100).clamp(1, 100)
+    };
+    let downloads = if data.concurrent_downloading == Some(false) {
+        1
+    } else {
+        data.max_download_concurrency.unwrap_or(assets).clamp(1, assets)
+    };
+    (assets as usize, downloads as usize)
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn process_spoofer_action(
     app: AppHandle,
@@ -610,6 +639,7 @@ pub async fn process_spoofer_action(
     if data.is_download_only() {
         return super::download::process_download_action(app, data).await;
     }
+    let started = std::time::Instant::now();
     let start_time = chrono::Utc::now();
     let job_id = data
         .job_id
@@ -654,7 +684,7 @@ pub async fn process_spoofer_action(
                 let _ = writeln!(file, "{formatted}");
             }
         }
-        let _ = app.emit("spoofer-log", serde_json::json!({ "message": msg, "level": level }));
+        let _ = app.emit("spoofer-log", serde_json::json!({ "message": redacted, "level": level }));
         match level {
             "error" => log::error!("[Spoofer] {redacted}"),
             "warn" => log::warn!("[Spoofer] {redacted}"),
@@ -680,7 +710,7 @@ pub async fn process_spoofer_action(
     }
 
     let assets_str = data.assets.clone().unwrap_or_default();
-    let mut parsed_assets: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut parsed_assets: Vec<ParsedAsset> = Vec::new();
     if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&assets_str) {
         for val in arr {
             if let (Some(id), Some(t)) =
@@ -735,18 +765,13 @@ pub async fn process_spoofer_action(
         })
         .unwrap_or_default();
 
-    let mut deduped_assets = Vec::new();
-    let mut seen_asset_ids = HashSet::new();
-    for (asset_id, asset_type, raw_value, name) in parsed_assets {
-        if !seen_asset_ids.insert(asset_id.clone()) {
-            continue;
-        }
-        if asset_id.parse::<u64>().is_err() || asset_id == "0" {
-            continue;
-        }
-        deduped_assets.push((asset_id, asset_type, raw_value, name));
-    }
-    parsed_assets = deduped_assets;
+    let permission_ids = data
+        .permission_asset_ids
+        .as_deref()
+        .filter(|_| data.grant_permissions.is_some())
+        .unwrap_or_default();
+    let (mut queued_assets, asset_results) =
+        prepare_asset_queue(&mut parsed_assets, permission_ids);
 
     if parsed_assets.is_empty() {
         temp_log("No assets left to process after deduplication and replacement filters.", "warn");
@@ -755,7 +780,7 @@ pub async fn process_spoofer_action(
         return Ok(());
     }
 
-    let total = parsed_assets.len() + data.permission_asset_ids.as_ref().map_or(0, Vec::len);
+    let total = queued_assets.len();
     let account_id = data.account.as_ref().and_then(|account| selected_account_id(&account.0));
     let mut cached_outcomes = HashMap::new();
     for (id, asset_type, _, name) in &parsed_assets {
@@ -779,10 +804,15 @@ pub async fn process_spoofer_action(
             }));
         }
     }
-    let _ = app.emit("spoofer-queued", serde_json::json!({
-        "jobId": job_id, "total": total,
-        "assets": parsed_assets.iter().map(|(id, kind, _, name)| serde_json::json!({"id": id, "type": kind, "name": name})).collect::<Vec<_>>(),
-    }));
+    let _ = app.emit(
+        "spoofer-queued",
+        serde_json::json!({
+            "jobId": job_id, "total": total,
+            "assets": queued_assets,
+        }),
+    );
+    // Permission-only IDs are handled after uploads, outside the cancellation sweep.
+    queued_assets.truncate(parsed_assets.len());
     temp_log(&format!("Found {total} asset(s) to process."), "info");
 
     let forced_place_ids = valid_place_ids(data.force_place_ids.as_deref());
@@ -793,66 +823,68 @@ pub async fn process_spoofer_action(
         temp_log("No forced Place ID specified; candidate Place IDs will be automatically resolved from asset creators.", "info");
     }
 
-    let mut batch_urls = HashMap::new();
-    let batch_assets = parsed_assets
+    let batch_assets: Vec<_> = parsed_assets
         .iter()
         .filter(|(id, _, _, _)| !cached_outcomes.contains_key(id))
         .map(|(id, t, _, _)| (id.clone(), t.clone()))
-        .collect::<Vec<_>>();
-    let per_asset_place_ids = data.asset_force_place_ids.as_ref();
-    let mut batch_metadata = HashMap::new();
-    let preserve_metadata = data.preserve_metadata.unwrap_or(true);
-    let asset_ids: Vec<String> = parsed_assets
-        .iter()
-        .filter(|(id, _, _, _)| !cached_outcomes.contains_key(id))
-        .map(|(id, _, _, _)| id.clone())
         .collect();
-    let fetch_metadata = preserve_metadata && !asset_ids.is_empty();
-    if fetch_metadata {
-        temp_log("Fetching asset metadata in batch...", "info");
-    }
+    let asset_ids: Vec<_> = batch_assets.iter().map(|(id, _)| id.clone()).collect();
+    let total_assets = asset_ids.len();
+    let preserve_metadata = data.preserve_metadata.unwrap_or(true);
+    let mut batch_urls = HashMap::new();
 
-    // The universe lookup, the download-URL batch and the CSRF + metadata
-    // batch hit different endpoints and do not depend on each other, so they
-    // run together instead of back to back. Each keeps its own request limits.
-    let universe_lookup = async {
-        match forced_place_id.clone() {
-            Some(place_id) => {
-                crate::commands::spoofer::get_universe_id_from_place_id(place_id, cookie.clone())
-                    .await
-                    .ok()
-            }
-            None => None,
+    // Neither asset delivery nor universe resolution depends on the metadata
+    // CSRF token. Start all three together, skipping setup on fully cached jobs.
+    let resolve_universe = async {
+        if total_assets == 0 {
+            return None;
         }
+        let place = forced_place_id.clone()?;
+        crate::commands::spoofer::get_universe_id_from_place_id(place, cookie.clone()).await.ok()
     };
-    let metadata_lookup = async {
-        let csrf_token = crate::commands::auth::get_csrf_token(app.clone(), cookie.clone())
+    let resolve_urls = async {
+        if total_assets == 0 {
+            return Ok(HashMap::new());
+        }
+        crate::commands::spoofer::batch_get_download_urls_for_assets(
+            app.clone(),
+            batch_assets,
+            cookie.clone(),
+            forced_place_id.clone(),
+            data.asset_force_place_ids.as_ref(),
+        )
+        .await
+    };
+    let metadata = async {
+        if total_assets == 0 {
+            return (String::new(), (HashMap::new(), BatchCreatorInfo::new()));
+        }
+        let csrf = crate::commands::auth::get_csrf_token(app.clone(), cookie.clone())
             .await
             .unwrap_or_default();
-        let fetched = if fetch_metadata {
-            Some(batch_fetch_asset_details(&asset_ids, &cookie, &csrf_token, &client).await)
+        let details = if preserve_metadata {
+            temp_log("Fetching asset metadata in batch...", "info");
+            batch_fetch_asset_details(&asset_ids, &cookie, &csrf, &client).await
         } else {
-            None
+            (HashMap::new(), BatchCreatorInfo::new())
         };
-        (csrf_token, fetched)
+        (csrf, details)
     };
-    let url_lookup = crate::commands::spoofer::batch_get_download_urls_for_assets(
-        app.clone(),
-        batch_assets,
-        cookie.clone(),
-        forced_place_id.clone(),
-        per_asset_place_ids,
-    );
-    let (universe_id, (csrf_token, fetched_metadata), batch_url_result) =
-        tokio::join!(universe_lookup, metadata_lookup, url_lookup);
-
+    let (universe_id, urls, (csrf_token, (batch_metadata, fetched_creators))) = tokio::select! {
+        prepared = async { tokio::join!(resolve_universe, resolve_urls, metadata) } => prepared,
+        () = cancellation(&job_id) => {
+            let _ = app.emit("spoofer-result", serde_json::json!({
+                "jobId":job_id, "success":false, "cancelled":true,
+                "output":"Job cancelled during preparation", "assetResults":[], "replacements":{}
+            }));
+            return Ok(());
+        }
+    };
     if let Some(ref uid) = universe_id {
         temp_log(&format!("Resolved universe {uid} for post-upload asset permissions."), "info");
     }
-
-    if let Ok(urls) = batch_url_result {
-        let total_assets = parsed_assets.len();
-        if urls.is_empty() {
+    if let Ok(urls) = urls {
+        if urls.is_empty() && total_assets > 0 {
             temp_log(
                 &format!(
                     "Batch download-URL endpoint returned 0 of {total_assets} URLs. Usually means the cookie or forced Place ID can't see these assets on Roblox -- falling back to per-asset resolution, but expect most downloads to fail if the auth issue is real."
@@ -868,7 +900,7 @@ pub async fn process_spoofer_action(
                 ),
                 "info",
             );
-        } else {
+        } else if total_assets > 0 {
             temp_log(&format!("Batch endpoint resolved all {} download URLs.", urls.len()), "info");
         }
         batch_urls = urls;
@@ -876,20 +908,22 @@ pub async fn process_spoofer_action(
         temp_log("Failed to resolve download URLs via batch endpoint. Falling back to individual resolution.", "warn");
     }
 
-    if let Some((fetched_details, fetched_creators)) = fetched_metadata {
-        batch_metadata = fetched_details;
-
+    if preserve_metadata && !asset_ids.is_empty() {
         if !fetched_creators.is_empty() {
             let creator_count = fetched_creators.len();
-            crate::commands::spoofer::download::resolution::prewarm_creator_info_cache(
-                fetched_creators,
-            );
-            temp_log(
-                &format!(
-                    "Prewarmed creator info for {creator_count} assets -- discovery will skip the per-asset details fetch."
-                ),
-                "info",
-            );
+            if tokio::task::spawn_blocking(move || {
+                crate::commands::spoofer::download::resolution::prewarm_creator_info_cache(
+                    fetched_creators,
+                );
+            })
+            .await
+            .is_ok()
+            {
+                temp_log(
+                    &format!("Cached creator information for {creator_count} assets."),
+                    "info",
+                );
+            }
         }
         if batch_metadata.is_empty() {
             temp_log(
@@ -965,18 +999,9 @@ pub async fn process_spoofer_action(
         return Ok(());
     }
 
-    let concurrent_enabled = data.concurrent.unwrap_or(true);
-    let concurrent_downloading = data.concurrent_downloading.unwrap_or(true);
-
-    let max_concurrency =
-        data.max_concurrency.unwrap_or(if concurrent_enabled { 100 } else { 5 }).clamp(1, 100)
-            as usize;
-    let max_download_concurrency = if concurrent_downloading {
-        data.max_download_concurrency.unwrap_or(max_concurrency as u32).clamp(1, 100) as usize
-    } else {
-        1
-    };
-    crate::commands::spoofer::configure_adaptive_concurrency(max_concurrency);
+    let (max_concurrency, max_download_concurrency) = transfer_limits(&data);
+    crate::commands::spoofer::configure_adaptive_concurrency(max_download_concurrency);
+    crate::commands::spoofer::configure_upload_concurrency(max_concurrency);
 
     let mut excluded_users =
         crate::commands::spoofer::parse_excluded_id_list(data.excluded_user_ids.as_deref());
@@ -996,6 +1021,11 @@ pub async fn process_spoofer_action(
         job_id: job_id.clone(),
         cookie,
         fallback_cookies: data.fallback_cookies.clone(),
+        upload_job: UploadJob::new(
+            std::path::Path::new(&job_log_path),
+            &api_key,
+            account_id.as_deref(),
+        ),
         api_key,
         group_id: data.group_id.clone(),
         upload_types: data.upload_types.clone().unwrap_or_else(|| {
@@ -1007,7 +1037,7 @@ pub async fn process_spoofer_action(
                 "script_ref".into(),
             ]
         }),
-        account_id: selected_account_id(&account.0),
+        account_id,
         forced_place_ids,
         safe_place_name,
         place_name_raw,
@@ -1023,16 +1053,11 @@ pub async fn process_spoofer_action(
         enable_archive_recovery,
         operation_poll_interval_ms: data.operation_poll_interval_ms,
         total_assets: total,
-        success_count: AtomicUsize::new(0),
-        skip_count: AtomicUsize::new(0),
-        fail_count: AtomicUsize::new(0),
-        cancelled_count: AtomicUsize::new(0),
         interrupted: AtomicBool::new(false),
         creator_place_ids_cache: dashmap::DashMap::new(),
         replacements: dashmap::DashMap::new(),
-        asset_results: Mutex::new(RecordedResults::default()),
+        asset_results: Mutex::new(asset_results),
         log_file: Mutex::new(log_file_extracted),
-        download_semaphore: Arc::new(Semaphore::new(max_download_concurrency)),
         discoveries: Mutex::new(Vec::new()),
         permission_tasks: Mutex::new(tokio::task::JoinSet::new()),
         permission_semaphore: Arc::new(Semaphore::new(PERMISSION_GRANT_CONCURRENCY)),
@@ -1042,7 +1067,6 @@ pub async fn process_spoofer_action(
     });
 
     let skip_owned = data.skip_owned.unwrap_or(false);
-    let all_assets = parsed_assets.clone();
     let stream = stream::iter(parsed_assets.into_iter().enumerate());
 
     const PER_ASSET_TIMEOUT_SECS: u64 = 600;
@@ -1074,10 +1098,12 @@ pub async fn process_spoofer_action(
 
                 let task_body = async move {
 
-                // Concurrency permit for filtering + download + the upload request.
-                // It is released before Open Cloud operation polling and permission
-                // grants, which previously held it for the whole asset lifecycle.
-                let asset_permit = crate::commands::spoofer::acquire_adaptive_permit().await;
+                // Downloads and POSTs have separate feedback and capacity.
+                // Keep the outer stream bounded through processing and cleanup.
+                if ctx.interrupted.load(Ordering::Relaxed) {
+                    return;
+                }
+                let download_permit = crate::commands::spoofer::acquire_adaptive_permit().await;
                 if ctx.interrupted.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1176,11 +1202,12 @@ pub async fn process_spoofer_action(
                         Err(crate::error::AppError::Custom("Cannot spoof KeyframeSequences from binary .rbxl files. Please save the place as .rbxlx or use the Studio Plugin instead.".into()))
                     }
                 } else {
-                    let _dl_permit = ctx.download_semaphore.acquire().await.ok();
                     crate::commands::spoofer::download_asset_with_deferred_places(
                         ctx.app.clone(), direct_url, ctx.cookie.clone(), ctx.fallback_cookies.clone(), file_path.clone(), format!("{}:dl:{asset_id}", ctx.job_id), exact_name.clone(), asset_id.clone(), Some(asset_type.clone()), place_id_arg, deferred_place_ids, ctx.enable_archive_recovery, ctx.proxy_url.clone()
                     ).await
                 };
+
+                drop(download_permit);
 
                 match dl_res {
                     Ok(res) if res.success => {
@@ -1219,21 +1246,28 @@ pub async fn process_spoofer_action(
                             return;
                         }
 
-                        let mut details = ctx.batch_metadata.get(&asset_id).cloned();
-                        if details.is_none() {
-                            details = fetch_asset_details(&asset_id, &ctx.cookie, &ctx.client).await;
-                        }
-                        let details = details.unwrap_or_else(|| AssetDetails { name: exact_name.clone(), description: "Uploaded by TrapSpoofer.".to_string() });
-                        let final_name = if preserve_metadata { details.name } else { "Spoofed Asset".to_string() };
-                        let final_description = if preserve_metadata { details.description } else { "Uploaded by TrapSpoofer.".to_string() };
+                        let details = if preserve_metadata {
+                            match ctx.batch_metadata.get(&asset_id) {
+                                Some(cached) => Some(cached.clone()),
+                                None => fetch_asset_details(&asset_id, &ctx.cookie, &ctx.client).await,
+                            }
+                        } else {
+                            None
+                        };
+                        let AssetDetails { name: final_name, description: final_description } =
+                            details.unwrap_or_else(|| AssetDetails {
+                                name: if preserve_metadata { exact_name.clone() } else { "Spoofed Asset".into() },
+                                description: "Uploaded by TrapSpoofer.".into(),
+                            });
 
-                        // The permit is handed to publish, which releases it as soon as
-                        // the upload request finishes (before operation polling).
                         // Permission grants run concurrently in the job's permission pool.
                         let sink_ctx = Arc::clone(&ctx);
                         let permission_sink: crate::commands::spoofer::PermissionSink =
                             Arc::new(move |new_asset_id, universe_id| sink_ctx.spawn_permission_grant(new_asset_id, universe_id));
-                        if mapped_type_name == "Animation" {
+                        let cache_clip = async {
+                            if mapped_type_name != "Animation" {
+                                return;
+                            }
                             if let Err(error) = crate::commands::place_file::cache_animation_source(
                                 &ctx.app, &file_path, &asset_id,
                             ).await {
@@ -1241,12 +1275,13 @@ pub async fn process_spoofer_action(
                                     "Could not cache original animation {asset_id} for native file export: {error}. Export will try downloading the clip again."
                                 ), "warn");
                             }
-                        }
+                        };
                         ctx.transition(&asset_id, "uploading", "Uploading and processing");
-                        let up_res = crate::commands::spoofer::publish_asset_with_hooks(
+                        let upload = crate::commands::spoofer::publish_asset_with_hooks(
                             ctx.app.clone(), file_path.clone(), final_name, final_description, ctx.cookie.clone(), ctx.csrf_token.clone(), ctx.group_id.clone(), format!("{}:up:{asset_id}", ctx.job_id), Some(mapped_type_name.to_string()), Some(ctx.api_key.clone()), upload_user_id, Some(asset_id.clone()), ctx.universe_id.clone(), Some(ctx.downloads_root.clone()), ctx.proxy_url.clone(), ctx.operation_poll_interval_ms,
-                            crate::commands::spoofer::PublishHooks { upload_permit: Some(asset_permit), permission_sink: Some(permission_sink), ..Default::default() },
-                        ).await;
+                            crate::commands::spoofer::PublishHooks { job_id: Some(ctx.job_id.clone()), upload_job: Some(Arc::clone(&ctx.upload_job)), permission_sink: Some(permission_sink), ..Default::default() },
+                        );
+                        let (up_res, ()) = tokio::join!(upload, cache_clip);
 
                         match up_res {
                             Ok(up) if up.success => {
@@ -1262,8 +1297,11 @@ pub async fn process_spoofer_action(
                                 }
                                 remove_download_file = true;
                             }
+                            Ok(up) if up.error.as_deref() == Some(crate::commands::spoofer::upload::UPLOAD_CANCELLED) => {
+                                ctx.interrupted.store(true, Ordering::Relaxed);
+                                return;
+                            }
                             Ok(up) => {
-
                                 let err_msg = up.error.unwrap_or_default();
                                 ctx.log(&format!("Upload failed for {asset_id}: {err_msg}"), "error");
                                 ctx.record_result(serde_json::json!({ "id": asset_id, "name": exact_name, "type": asset_type, "success": false, "stage": "upload", "errorReason": err_msg }));
@@ -1273,8 +1311,7 @@ pub async fn process_spoofer_action(
                                 let e_str = e.to_string();
                                 ctx.log(&format!("Upload error for {asset_id}: {e_str}"), "error");
                                 ctx.record_result(serde_json::json!({ "id": asset_id, "name": exact_name, "type": asset_type, "success": false, "stage": "upload", "errorReason": e_str }));
-                                if (e_str.contains("403 Forbidden") || e_str.contains("401 Unauthorized"))
-
+                                if matches!(e, crate::error::AppError::UploadAuthorization(_))
                                     && !ctx.interrupted.swap(true, Ordering::Relaxed) {
                                         ctx.log(
                                             "Halting this job because Roblox rejected upload authorization. Check the account or API key and the selected creator permissions before retrying.",
@@ -1370,17 +1407,33 @@ pub async fn process_spoofer_action(
         })
         .await;
 
-    for (id, asset_type, _, name) in all_assets {
+    if let Ok(results) = ctx.asset_results.lock() {
+        queued_assets.retain(|asset| results.pending_ids.contains(&asset.id));
+    }
+    for asset in queued_assets {
         ctx.record_result(serde_json::json!({
-            "id": id, "name": name, "type": asset_type, "success": false, "cancelled": true,
+            "id": asset.id, "name": asset.name, "type": asset.kind, "success": false, "cancelled": true,
             "reason": "cancelled", "errorReason": "Job stopped before this asset finished",
         }));
     }
     ctx.drain_permission_grants().await;
+    let permissions = PermissionSession::new(
+        &ctx.cookie,
+        &ctx.api_key,
+        &ctx.upload_job.current_csrf(&ctx.csrf_token),
+    );
     if let (Some(ids), Some(grant)) = (&data.permission_asset_ids, &data.grant_permissions) {
-        let mut statuses = std::pin::pin!(permission_statuses(&app, &ctx, grant, ids));
+        let mut seen = HashSet::with_capacity(ids.len());
+        let ids: Vec<_> = ids.iter().filter(|id| seen.insert(*id)).cloned().collect();
+        let mut statuses = std::pin::pin!(permission_statuses(&ctx, &permissions, grant, &ids));
         while let Some((position, permission)) = statuses.next().await {
             let Some(id) = ids.get(position) else {
+                continue;
+            };
+            let Some(permission) = permission else {
+                ctx.record_result(serde_json::json!({
+                    "id":id,"type":"permission","success":false,"cancelled":true
+                }));
                 continue;
             };
             ctx.record_result(
@@ -1391,10 +1444,13 @@ pub async fn process_spoofer_action(
         }
     }
 
-    let success = ctx.success_count.load(Ordering::Relaxed);
-    let skipped = ctx.skip_count.load(Ordering::Relaxed);
-    let failed = ctx.fail_count.load(Ordering::Relaxed);
-    let cancelled = ctx.cancelled_count.load(Ordering::Relaxed);
+    let AssetResults {
+        entries: mut final_asset_results, success, skipped, failed, cancelled, ..
+    } = ctx
+        .asset_results
+        .lock()
+        .map(|mut results| std::mem::take(&mut *results))
+        .unwrap_or_default();
     let interrupted_flag = ctx.interrupted.load(Ordering::Relaxed) || cancelled > 0;
 
     let completed_successfully = !interrupted_flag && failed == 0;
@@ -1406,14 +1462,6 @@ pub async fn process_spoofer_action(
         "partially_finished"
     };
 
-    let end_time = chrono::Utc::now();
-    let duration_ms = (end_time - start_time).num_milliseconds().max(0);
-
-    let mut final_asset_results = ctx
-        .asset_results
-        .lock()
-        .map(|mut recorded| std::mem::take(&mut recorded.results))
-        .unwrap_or_default();
     for result in &mut final_asset_results {
         if result.get("permission").is_some() {
             continue;
@@ -1436,9 +1484,8 @@ pub async fn process_spoofer_action(
                     .map(|new_id| (index, new_id.to_string()))
             })
             .unzip();
-        let statuses: Vec<(usize, serde_json::Value)> =
-            permission_statuses(&app, &ctx, grant, &new_ids).collect().await;
-        for (position, permission) in statuses {
+        let mut statuses = std::pin::pin!(permission_statuses(&ctx, &permissions, grant, &new_ids));
+        while let Some((position, Some(permission))) = statuses.next().await {
             if let Some(result) =
                 indices.get(position).and_then(|index| final_asset_results.get_mut(*index))
             {
@@ -1446,11 +1493,28 @@ pub async fn process_spoofer_action(
             }
         }
     }
+    let end_time = chrono::Utc::now();
+    let elapsed = started.elapsed();
+    let duration_ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
+    let confirmed = final_asset_results
+        .iter()
+        .filter(|result| {
+            result["success"] == true
+                && result["skipped"] != true
+                && result["type"] != "permission"
+                && result["newId"].as_str().is_some_and(|id| !id.is_empty() && result["id"] != id)
+        })
+        .count();
+    let uploads_per_second = confirmed as f64 / elapsed.as_secs_f64().max(0.001);
     let final_replacements: serde_json::Map<String, serde_json::Value> =
         ctx.replacements.iter().map(|kv| (kv.key().clone(), kv.value().clone())).collect();
 
+    let report = ctx.upload_job.finish();
     let job = serde_json::json!({
         "id": job_id.clone(),
+        "sessionUploadStats": report.stats,
+        "uploadAuth": report.auth,
+        "uploadLogPath": report.path,
         "status": status,
         "startTime": start_time.to_rfc3339(),
         "endTime": end_time.to_rfc3339(),
@@ -1475,7 +1539,7 @@ pub async fn process_spoofer_action(
     }
 
     let summary = format!(
-        "Spoofing job finished in {:.2}s ({}ms/asset avg).\nTotal Assets: {} | Completed: {} | Skipped: {} | Failed: {} | Cancelled: {}",
+        "Spoofing job finished in {:.2}s ({}ms/asset avg). Confirmed uploads: {confirmed} ({uploads_per_second:.2}/s).\nTotal Assets: {} | Completed: {} | Skipped: {} | Failed: {} | Cancelled: {}",
         (duration_ms as f64) / 1000.0,
         if total > 0 { duration_ms / (total as i64) } else { 0 },
         total,
@@ -1522,7 +1586,8 @@ pub async fn process_spoofer_action(
             "output": format!("Processed {success}/{total} assets."),
             "jobId": job_id,
             "logFilePath": job_log_path,
-            "assetResults": final_asset_results
+            "assetResults": final_asset_results,
+            "sessionUploadStats": report.stats
         }),
     );
     finish_spoofer_job(&job_id);
@@ -1557,6 +1622,72 @@ pub async fn process_spoofer_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_concurrency_takes_precedence_over_saved_maximums() {
+        let mut data: SpooferActionRequest = serde_json::from_value(serde_json::json!({
+            "concurrent": false, "maxConcurrency": 100, "maxDownloadConcurrency": 10
+        }))
+        .expect("settings");
+        assert_eq!(transfer_limits(&data), (1, 1));
+        data.concurrent = Some(true);
+        assert_eq!(transfer_limits(&data), (100, 10));
+        data.max_concurrency = Some(4);
+        assert_eq!(transfer_limits(&data), (4, 4));
+        data.concurrent_downloading = Some(false);
+        assert_eq!(transfer_limits(&data), (4, 1));
+    }
+
+    #[test]
+    fn queue_counts_each_id_once_and_preserves_upload_metadata() {
+        let mut uploads = vec![
+            ("2".into(), "animation".into(), None, Some("Jump".into())),
+            ("0".into(), "animation".into(), None, None),
+            ("bad".into(), "animation".into(), None, None),
+            ("2".into(), "audio".into(), None, None),
+            ("1".into(), "mesh".into(), None, None),
+        ];
+        let permissions = ["3".into(), "2".into(), "3".into(), "4".into()];
+        let (queue, results) = prepare_asset_queue(&mut uploads, &permissions);
+
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(results.pending_ids.len(), queue.len());
+        assert_eq!(
+            serde_json::json!(queue),
+            serde_json::json!([
+                {"id": "2", "type": "animation", "name": "Jump"},
+                {"id": "1", "type": "mesh", "name": null},
+                {"id": "3", "type": "permission", "name": "Asset 3"},
+                {"id": "4", "type": "permission", "name": "Asset 4"}
+            ])
+        );
+    }
+
+    #[test]
+    fn results_keep_first_outcome_in_completion_order_and_only_count_queued_ids() {
+        let mut uploads =
+            ["1", "2", "3", "4"].map(|id| (id.to_string(), "audio".into(), None, None)).to_vec();
+        let (queue, mut results) = prepare_asset_queue(&mut uploads, &[]);
+        assert!(results.record(serde_json::json!({"success": true})).is_none());
+        assert!(results.record(serde_json::json!({"id": "5", "success": true})).is_none());
+        assert!(results.record(serde_json::json!({"id": "3", "success": true})).is_some());
+        assert!(results.record(serde_json::json!({"id": "3", "cancelled": true})).is_none());
+        assert!(results.record(serde_json::json!({"id": "2", "success": false})).is_some());
+        assert!(results
+            .record(serde_json::json!({"id": "4", "success": true, "skipped": true}))
+            .is_some());
+        assert_eq!(results.pending_ids, HashSet::from(["1".to_string()]));
+        assert!(results.record(serde_json::json!({"id": "1", "cancelled": true})).is_some());
+
+        assert!(results.pending_ids.is_empty());
+        assert_eq!(results.entries.len(), queue.len());
+        assert_eq!(
+            (results.success, results.skipped, results.failed, results.cancelled),
+            (1, 1, 1, 1)
+        );
+        let ids: Vec<_> = results.entries.iter().map(|row| &row["id"]).collect();
+        assert_eq!(ids, ["3", "2", "4", "1"]);
+    }
 
     #[test]
     fn test_first_valid_place_id() {
@@ -1637,16 +1768,16 @@ mod tests {
 
     #[test]
     fn recorded_results_keep_order_and_reject_duplicates() {
-        let mut recorded = RecordedResults::default();
-        assert_eq!(recorded.insert(serde_json::json!({ "id": "1", "success": true })), Some(1));
-        assert_eq!(recorded.insert(serde_json::json!({ "id": "2", "success": false })), Some(2));
-        assert_eq!(recorded.insert(serde_json::json!({ "id": "1", "success": false })), None);
-        assert_eq!(recorded.insert(serde_json::json!({ "success": true })), None);
-        assert!(recorded.contains("2"));
-        assert!(!recorded.contains("3"));
+        let mut uploads = ["1", "2"].map(|id| (id.into(), "audio".into(), None, None)).to_vec();
+        let (_, mut recorded) = prepare_asset_queue(&mut uploads, &[]);
+        assert!(recorded.record(serde_json::json!({ "id": "1", "success": true })).is_some());
+        assert!(recorded.record(serde_json::json!({ "id": "2", "success": false })).is_some());
+        assert!(recorded.record(serde_json::json!({ "id": "1", "success": false })).is_none());
+        assert!(recorded.record(serde_json::json!({ "success": true })).is_none());
+        assert!(recorded.pending_ids.is_empty());
         let ids: Vec<_> =
-            recorded.results.iter().filter_map(|result| result["id"].as_str()).collect();
+            recorded.entries.iter().filter_map(|result| result["id"].as_str()).collect();
         assert_eq!(ids, ["1", "2"]);
-        assert_eq!(recorded.results[0]["success"], serde_json::json!(true));
+        assert_eq!(recorded.entries[0]["success"], serde_json::json!(true));
     }
 }

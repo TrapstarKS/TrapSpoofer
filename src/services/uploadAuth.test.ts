@@ -7,16 +7,11 @@ import { useSpooferStore } from '../stores/spooferStore';
 import { useStudioSessionsStore } from '../stores/studioSessionsStore';
 import { useUpdaterStore } from '../stores/updaterStore';
 import { getStudioPlaceIdFallback } from '../utils/apiClient';
-import { validateCookieProfile } from '../utils/robloxProfiles';
 import { profileUploadAuth, resolveUploadAuth, uploadAuthNoticeKey } from '../utils/uploadAuth';
-import { getActiveTarget, runSpoof } from './spoofer';
+import { getActiveTarget, runAssetAction, runSpoof } from './spoofer';
 
 vi.mock('../utils/tauriRuntime', () => ({ isTauriRuntime: () => true }));
 vi.mock('../utils/apiClient', () => ({ getStudioPlaceIdFallback: vi.fn().mockResolvedValue('') }));
-vi.mock('../utils/robloxProfiles', async (original) => ({
-  ...(await original<typeof import('../utils/robloxProfiles')>()),
-  validateCookieProfile: vi.fn(),
-}));
 
 describe('upload authentication selection', () => {
   it.each(['none', '222'])('accepts no keys for destination %s', (groupId) => {
@@ -57,6 +52,54 @@ describe('upload authentication selection', () => {
     config.spoofing.apiKey = 'other-account-fixture';
     expect(profileUploadAuth(config, {}, '333').apiKey).toBe('');
   });
+
+  it('does not revive a cleared key from the active copy while profile changes are saving', () => {
+    const config = structuredClone(DEFAULT_APP_CONFIG);
+    config.spoofing.selectedUser = '111';
+    config.spoofing.apiKey = 'old-personal';
+    config.spoofing.groupApiKey = 'old-group';
+    const secrets = { '111': { apiKey: '', groupApiKey: '' } };
+    expect(profileUploadAuth(config, secrets, '111', '222').method).toBe('session');
+  });
+
+  it('does not read saved keys in session mode', () => {
+    const config = structuredClone(DEFAULT_APP_CONFIG);
+    config.accounts = [
+      {
+        id: '111',
+        name: 'Fixture',
+        isDownloader: true,
+        isUploader: false,
+        uploadAuthMode: 'session',
+      },
+    ];
+    const read = vi.fn(() => 'saved');
+    const keys = {
+      get apiKey() {
+        return read();
+      },
+      get groupApiKey() {
+        return read();
+      },
+    };
+    expect(profileUploadAuth(config, { '111': keys }, '111', '222').apiKey).toBe('');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('never resolves the empty selection or an active legacy ID as a keyed profile name', () => {
+    const config = structuredClone(DEFAULT_APP_CONFIG);
+    config.accounts = [
+      { id: '123', name: 'none', isDownloader: true, isUploader: true },
+      { id: '456', name: '789', isDownloader: true, isUploader: true },
+    ];
+    useConfigStore.setState({
+      config,
+      accountSecrets: { '123': { apiKey: 'saved' }, '456': { apiKey: 'saved' } },
+    });
+    expect(getActiveTarget({ profile: 'none' })).toMatchObject({ userId: 'none', apiKey: '' });
+    useConfigStore.getState().updateConfig('spoofing', 'selectedUser', '789');
+    expect(getActiveTarget({ profile: '789' })).toMatchObject({ userId: '789', apiKey: '' });
+  });
 });
 
 describe('upload job authentication', () => {
@@ -86,11 +129,79 @@ describe('upload job authentication', () => {
     useSessionStore.getState().clear();
     useStudioSessionsStore.setState({ sessions: [], selectedSessionId: null });
     useUpdaterStore.setState({ status: 'idle' });
-    vi.mocked(invoke).mockResolvedValue(null);
+    vi.mocked(invoke).mockImplementation(async (command) =>
+      command === 'get_authenticated_user_id' ? '111' : null,
+    );
     vi.mocked(getStudioPlaceIdFallback).mockResolvedValue('');
-    vi.mocked(validateCookieProfile).mockResolvedValue({
-      user: { id: 111, name: 'fixture', displayName: 'Fixture' },
-      cookie: config.spoofing.cookie,
+  });
+
+  it.each([true, false])(
+    'passes the same transfer settings to all job types with concurrent uploads set to %s',
+    async (concurrent) => {
+      useConfigStore.getState().updateCategory('advanced', {
+        concurrentSpoofing: concurrent,
+        concurrentDownloading: !concurrent,
+        maxConcurrency: 7,
+        maxDownloadConcurrency: 3,
+        operationPollIntervalMs: 470,
+        proxyUrl: 'http://localhost:8080',
+      });
+      const jobs = [
+        () => runSpoof({ assetIds: ['12345678'] }),
+        () => runSpoof({ assetIds: ['12345678'], downloadOnly: true }),
+        () => runAssetAction({ files: [{ path: '/mesh.obj' }] }),
+        () =>
+          runAssetAction({
+            assetIds: ['12345678'],
+            grantPermissions: { enabled: true, subjectType: 'Universe', ids: ['98765'] },
+          }),
+      ];
+      for (const start of jobs) {
+        await start();
+        expect(invoke).toHaveBeenLastCalledWith('run_spoofer_action', {
+          data: expect.objectContaining({
+            concurrent,
+            concurrentDownloading: !concurrent,
+            maxConcurrency: 7,
+            maxDownloadConcurrency: 3,
+            operationPollIntervalMs: 470,
+            proxyUrl: 'http://localhost:8080',
+          }),
+        });
+        useSpooferStore.setState({ isSpoofing: false, activeSpooferJobId: null });
+      }
+      expect(
+        vi.mocked(invoke).mock.calls.filter(([name]) => name === 'run_spoofer_action'),
+      ).toHaveLength(jobs.length);
+    },
+  );
+
+  it('initializes a large queue in one update with all assets and permission tasks', async () => {
+    const assetIds = Array.from({ length: 500 }, (_, index) => String(1000000 + index));
+    const sizes: number[] = [];
+    const unsubscribe = useSpooferStore.subscribe((state, previous) => {
+      if (state.assetStatuses !== previous.assetStatuses) {
+        sizes.push(Object.keys(state.assetStatuses).length);
+      }
+    });
+    try {
+      const result = await runSpoof({
+        assetIds,
+        grantPermissions: { enabled: true, subjectType: 'Universe', ids: ['98765'] },
+        permissionAssetIds: ['12345678', '12345678', assetIds[0]],
+      });
+      expect(result).toMatchObject({ ok: true, count: 501 });
+    } finally {
+      unsubscribe();
+    }
+    expect(sizes).toEqual([501]);
+    expect(useSpooferStore.getState()).toMatchObject({
+      spoofTotalCount: 501,
+      assetMetadataMap: {
+        '12345678': { type: 'permission' },
+        [assetIds[0]]: { type: 'animation' },
+      },
+      assetStatuses: { '12345678': { stage: 'queued' }, [assetIds[499]]: { stage: 'queued' } },
     });
   });
 
@@ -110,13 +221,56 @@ describe('upload job authentication', () => {
           }),
         }),
       );
-      expect(
-        vi
-          .mocked(invoke)
-          .mock.calls.some(([command]) => command === 'detect_opencloud_api_key_owner'),
-      ).toBe(false);
+      expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+        'get_authenticated_user_id',
+        'run_spoofer_action',
+      ]);
     },
   );
+
+  it('rejects an expired or mismatched session even when a previous check succeeded', async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('Expired')).mockResolvedValueOnce('222');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(runSpoof({ assetIds: ['12345678'] })).resolves.toMatchObject({
+        ok: false,
+        reason: 'bad_cookie',
+      });
+    }
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+      'get_authenticated_user_id',
+      'get_authenticated_user_id',
+    ]);
+  });
+
+  it('checks quota and uploads with the requested session even if the active profile has a key', async () => {
+    const cookie = 'b'.repeat(60);
+    useConfigStore.setState(({ config }) => ({
+      config: {
+        ...config,
+        accounts: [
+          { ...config.accounts[0], name: '222' },
+          { ...config.accounts[0], id: '222', uploadAuthMode: 'session' },
+        ],
+      },
+      accountSecrets: {
+        '111': { cookie: config.spoofing.cookie, apiKey: 'other-profile-key' },
+        '222': { cookie, apiKey: 'saved-personal', groupApiKey: 'saved-group' },
+      },
+    }));
+    vi.mocked(invoke).mockResolvedValueOnce('222');
+    const result = await runSpoof({
+      profile: '222',
+      groupId: '333',
+      assetIds: ['12345678'],
+      assetTypes: { '12345678': 'audio' },
+    });
+    expect(result.ok).toBe(true);
+    expect(invoke).toHaveBeenNthCalledWith(1, 'get_authenticated_user_id', { cookie });
+    expect(invoke).toHaveBeenNthCalledWith(2, 'fetch_audio_quota', { cookie, autoDetect: false });
+    expect(invoke).toHaveBeenNthCalledWith(3, 'run_spoofer_action', {
+      data: expect.objectContaining({ cookie, apiKey: '', groupId: '333' }),
+    });
+  });
 
   it('download-only isolates explicit Studio context and disables every publication option', async () => {
     useConfigStore.getState().updateConfig('general', 'autoApplyResults', true);
@@ -138,7 +292,7 @@ describe('upload job authentication', () => {
       openDownloadFolder: false,
     });
     expect(result.ok).toBe(true);
-    expect(validateCookieProfile).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith('get_authenticated_user_id', expect.anything());
     expect(getStudioPlaceIdFallback).toHaveBeenCalledExactlyOnceWith('chosen');
     expect(invoke).toHaveBeenCalledWith('run_spoofer_action', {
       data: expect.objectContaining({
@@ -238,21 +392,17 @@ describe('upload job authentication', () => {
         return resolvedSessionId === 'window-a' ? '11111111' : '22222222';
       });
 
-      let resolveProfile!: (profile: Awaited<ReturnType<typeof validateCookieProfile>>) => void;
-      vi.mocked(validateCookieProfile).mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            resolveProfile = resolve;
-          }),
+      let resolveProfile!: (id: string) => void;
+      vi.mocked(invoke).mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveProfile = resolve;
+        }),
       );
 
       const running = runSpoof({ assetIds: ['12345678'] });
-      await vi.waitFor(() => expect(validateCookieProfile).toHaveBeenCalledOnce());
+      expect(invoke).toHaveBeenCalledWith('get_authenticated_user_id', expect.anything());
       useStudioSessionsStore.setState({ selectedSessionId: 'window-b' });
-      resolveProfile({
-        user: { id: 111, name: 'fixture', displayName: 'Fixture' },
-        cookie: 's'.repeat(60),
-      });
+      resolveProfile('111');
 
       await expect(running).resolves.toMatchObject({ ok: true });
       expect(getStudioPlaceIdFallback).toHaveBeenCalledWith('window-a');
@@ -270,11 +420,9 @@ describe('upload job authentication', () => {
     useConfigStore.setState({
       accountSecrets: { '111': { cookie: 's'.repeat(60), apiKey: 'invalid-key-fixture' } },
     });
-    vi.mocked(invoke).mockImplementation(async (command) =>
-      command === 'detect_opencloud_api_key_owner'
-        ? { ok: false, message: 'Invalid API key' }
-        : null,
-    );
+    vi.mocked(invoke)
+      .mockResolvedValueOnce('111')
+      .mockResolvedValueOnce({ ok: false, message: 'Invalid API key' });
     const result = await runSpoof({ assetIds: ['12345678'] });
     expect(result).toMatchObject({ ok: false, reason: 'bad_api_key' });
     expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'run_spoofer_action')).toBe(

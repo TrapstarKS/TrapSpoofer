@@ -4,6 +4,17 @@ import { appendSpoofingLogs } from './spoofingLogs';
 
 export const terminalStages = new Set<AssetStage>(['done', 'error', 'skipped', 'cancelled']);
 
+export function publishedAssetId(result: SpooferAssetResult) {
+  return (
+    result.newId ??
+    result.newAssetId ??
+    result.new_asset_id ??
+    result.imageId ??
+    result.meshId ??
+    result.assetId
+  );
+}
+
 export function stageFromResult(result: SpooferAssetResult): AssetStage {
   if (result.cancelled) return 'cancelled';
   if (result.skipped) return 'skipped';
@@ -48,6 +59,19 @@ export function countJobResults(results: SpooferAssetResult[]) {
   return counts;
 }
 
+function mergeResult(existing: SpooferAssetResult | undefined, result: SpooferAssetResult) {
+  if (
+    existing &&
+    result.moderation === 'pending' &&
+    (existing.moderation === 'approved' || existing.moderation === 'rejected') &&
+    (existing.assetId ?? publishedAssetId(existing)) ===
+      (result.assetId ?? publishedAssetId(result))
+  ) {
+    return { ...result, moderation: existing.moderation };
+  }
+  return result;
+}
+
 export function mergeJobResults(
   previous: SpooferAssetResult[],
   results: SpooferAssetResult[],
@@ -55,19 +79,7 @@ export function mergeJobResults(
   const byId = new Map<string, SpooferAssetResult>();
   for (const result of [...previous, ...results]) {
     if (!result.id) continue;
-    const existing = byId.get(result.id);
-    const sameUpload =
-      existing &&
-      (existing.assetId ?? existing.meshId ?? existing.imageId ?? existing.newId) ===
-        (result.assetId ?? result.meshId ?? result.imageId ?? result.newId);
-    byId.set(
-      result.id,
-      sameUpload &&
-        result.moderation === 'pending' &&
-        (existing.moderation === 'approved' || existing.moderation === 'rejected')
-        ? { ...result, moderation: existing.moderation }
-        : result,
-    );
+    byId.set(result.id, mergeResult(byId.get(result.id), result));
   }
   return [...byId.values()];
 }
@@ -107,7 +119,8 @@ export function transferStage(
   jobId: string,
 ): AssetStage | null {
   if (!transferId.startsWith(`${jobId}:`) || terminalStages.has(current)) return null;
-  if (transferId.includes(':up:')) return 'uploading';
+  if (transferId.startsWith(`${jobId}:up:`) || transferId.startsWith(`${jobId}:local:`))
+    return 'uploading';
   if (current === 'uploading') return null;
   if (
     status === 'resolving_location' ||
@@ -145,6 +158,70 @@ export interface JobEventState {
   spoofCurrentCount: number;
   spoofTotalCount: number;
   spoofProgress: number;
+}
+
+interface ResultIndex {
+  assets: JobEventState['assetMetadataMap'];
+  positions: Map<string, number>;
+  uploaded: Set<string>;
+}
+
+// An immutable results snapshot can be replaced by retries or moderation checks.
+// Index it lazily, then update only the changed entry as partial results arrive.
+const resultIndexes = new WeakMap<SpooferAssetResult[], ResultIndex>();
+
+function indexResult(index: ResultIndex, result: SpooferAssetResult, position: number) {
+  const { id } = result;
+  if (!id) return;
+  index.positions.set(id, position);
+  const newId = publishedAssetId(result);
+  if (
+    newId &&
+    /^[1-9]\d*$/.test(newId) &&
+    newId !== id &&
+    Object.hasOwn(index.assets, id) &&
+    (result.type ?? result.assetType ?? index.assets[id].type) !== 'permission' &&
+    !result.cacheHit &&
+    !result.status &&
+    stageFromResult(result) === 'done'
+  ) {
+    index.uploaded.add(id);
+  } else {
+    index.uploaded.delete(id);
+  }
+}
+
+function resultIndex({ lastAssetResults, assetMetadataMap }: JobEventState): ResultIndex {
+  const cached = resultIndexes.get(lastAssetResults);
+  if (cached?.assets === assetMetadataMap) return cached;
+  const index: ResultIndex = {
+    assets: assetMetadataMap,
+    positions: new Map(),
+    uploaded: new Set(),
+  };
+  lastAssetResults.forEach((result, position) => indexResult(index, result, position));
+  resultIndexes.set(lastAssetResults, index);
+  return index;
+}
+
+export function countConfirmedUploads(state: JobEventState): number {
+  return resultIndex(state).uploaded.size;
+}
+
+function mergePartialResults(state: JobEventState, results: SpooferAssetResult[]) {
+  const previous = state.lastAssetResults;
+  const index = resultIndex(state);
+  const next = previous.slice();
+  // Move the index so a reader of an older snapshot still sees its original count.
+  resultIndexes.delete(previous);
+  for (const result of results) {
+    if (!result.id) continue;
+    const position = index.positions.get(result.id) ?? next.length;
+    next[position] = mergeResult(next[position], result);
+    indexResult(index, next[position], position);
+  }
+  resultIndexes.set(next, index);
+  return next;
 }
 
 export type JobEventPatch = Partial<
@@ -191,14 +268,14 @@ export function reduceJobEvents(
       case 'progress': {
         const payload = event.payload;
         if (!accepted(payload.jobId)) break;
-        if (payload.message) statusText = payload.message;
         const reported = payload.current;
-        if (reported !== undefined) current = Math.max(current, reported);
-        if (payload.total !== undefined) total = payload.total;
-        if (payload.progress !== undefined) {
-          progress = payload.progress;
-        } else if (reported !== undefined && payload.total !== undefined && payload.total > 0) {
-          progress = Math.min(100, (current / payload.total) * 100);
+        if (reported !== undefined && reported < current) break;
+        if (payload.message) statusText = payload.message;
+        if (payload.total !== undefined && payload.total >= current) total = payload.total;
+        if (reported !== undefined) current = Math.min(reported, total);
+        if (payload.progress !== undefined || reported !== undefined) {
+          const percent = payload.progress ?? (total > 0 ? (current / total) * 100 : 0);
+          progress = Math.min(100, Math.max(progress, percent));
         }
         break;
       }
@@ -206,6 +283,7 @@ export function reduceJobEvents(
         if (!accepted(event.jobId)) break;
         const existing = statusOf(statuses ?? state.assetStatuses, event.id);
         if (!existing || terminalStages.has(existing.stage)) break;
+        if (existing.stage === event.stage && existing.message === event.message) break;
         statuses ??= { ...state.assetStatuses };
         statuses[event.id] = { stage: event.stage, message: event.message };
         break;
@@ -224,9 +302,10 @@ export function reduceJobEvents(
         const existing = statusOf(statuses ?? state.assetStatuses, assetId);
         if (!existing || !Object.hasOwn(state.assetMetadataMap, assetId)) break;
         const stage = transferStage(existing.stage, event.id, event.status, jobId);
-        if (!stage) break;
+        const message = event.error || event.status;
+        if (!stage || (existing.stage === stage && existing.message === message)) break;
         statuses ??= { ...state.assetStatuses };
-        statuses[assetId] = { stage, message: event.error || event.status };
+        statuses[assetId] = { stage, message };
         break;
       }
     }
@@ -234,7 +313,7 @@ export function reduceJobEvents(
 
   const patch: JobEventPatch = {};
   if (statuses !== null) patch.assetStatuses = statuses;
-  if (results.length > 0) patch.lastAssetResults = mergeJobResults(state.lastAssetResults, results);
+  if (results.length > 0) patch.lastAssetResults = mergePartialResults(state, results);
   if (lines.length > 0) {
     const logs = appendSpoofingLogs(state.spoofingLogs, lines);
     patch.spoofingLogs = logs.length > logLimit ? logs.slice(logs.length - logLimit) : logs;

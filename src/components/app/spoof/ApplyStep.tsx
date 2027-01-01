@@ -33,6 +33,7 @@ import { useSpooferStore } from '../../../stores/spooferStore';
 import { errorText } from '../../../utils/errorText';
 import { countJobResults, groupFailureReasons, jobReplacements } from '../../../utils/jobProgress';
 import { isTauriRuntime } from '../../../utils/tauriRuntime';
+import SessionUploadSummary from '../../shared/SessionUploadSummary';
 import { Button } from '../../ui/button';
 import { useCopy } from '../hooks';
 import {
@@ -140,6 +141,11 @@ function RunHeadline({ stats }: { stats: ReturnType<typeof countJobResults> }) {
 function Summary() {
   const { t } = useLanguage();
   const results = useSpooferStore((s) => s.lastAssetResults);
+  const sessionStats = useSpooferStore((s) =>
+    !s.isSpoofing && s.lastSessionUploadStats?.jobId === s.lastJobId
+      ? s.lastSessionUploadStats
+      : null,
+  );
   const stats = useMemo(() => countJobResults(results), [results]);
   if (results.length === 0) return null;
   return (
@@ -174,6 +180,7 @@ function Summary() {
           value={stats.errors}
         />
         <Stat label={t('flow.apply.cancelled')} value={stats.cancelled} />
+        <SessionUploadSummary stats={sessionStats} className="col-span-full" />
       </div>
     </>
   );

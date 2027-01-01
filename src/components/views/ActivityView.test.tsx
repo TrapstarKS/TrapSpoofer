@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as LanguageContext from '../../contexts/LanguageContext';
+import { formatTranslation, getTranslation } from '../../utils/i18n';
 import ActivityView from './ActivityView';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -45,6 +46,8 @@ describe('ActivityView', () => {
     vi.clearAllMocks();
     vi.mocked(LanguageContext.useLanguage).mockReturnValue({
       t: (key: string) => key,
+      tf: (key: string, vars: Record<string, string | number>) =>
+        formatTranslation('en', key, vars),
       lang: 'en',
     } as any);
   });
@@ -60,6 +63,9 @@ describe('ActivityView', () => {
     expect(screen.getByText('Private asset')).toBeInTheDocument();
     expect(screen.getByText('history.redo')).toBeInTheDocument();
     expect(screen.getByText('history.retryFailed')).toBeInTheDocument();
+    expect(screen.queryByText('history.uploadLimits')).not.toBeInTheDocument();
+    expect(screen.queryByText('profiles.howItWorks.apiKey')).not.toBeInTheDocument();
+    expect(screen.queryByText('uploadAuth.session')).not.toBeInTheDocument();
   });
 
   it('keeps local mesh reports available without offering ID replay', async () => {
@@ -87,6 +93,31 @@ describe('ActivityView', () => {
     expect(screen.getByText('history.redo')).toBeInTheDocument();
     expect(screen.queryByText('history.retryFailed')).not.toBeInTheDocument();
   });
+
+  it.each([
+    ['en', 'Upload limits', 'Open log'],
+    ['pt', 'Cotas de upload', 'Abrir log'],
+  ])(
+    'opens the separate upload log and the normal log in %s',
+    async (lang, limitsLabel, logLabel) => {
+      vi.mocked(LanguageContext.useLanguage).mockReturnValue({
+        lang,
+        t: (key: string) => getTranslation(lang, key),
+      });
+      const logFilePath = '/logs/job-1.txt';
+      const uploadLogPath = '/logs/job-1.uploads.txt';
+      vi.mocked(invoke).mockResolvedValueOnce([
+        { ...job, logFilePath, uploadLogPath, uploadAuth: 'key' },
+      ]);
+      render(<ActivityView />);
+      fireEvent.click(await screen.findByText(/TestUser/));
+      expect(screen.getByText(/API key/i)).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: limitsLabel }));
+      expect(invoke).toHaveBeenLastCalledWith('open_job_log', { logPath: uploadLogPath });
+      fireEvent.click(screen.getByRole('button', { name: logLabel }));
+      expect(invoke).toHaveBeenLastCalledWith('open_job_log', { logPath: logFilePath });
+    },
+  );
 
   it('shows the empty state', async () => {
     vi.mocked(invoke).mockResolvedValue([]);
@@ -150,6 +181,35 @@ describe('ActivityView', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'history.delete' }));
     expect(await screen.findByText('history.empty')).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith('delete_job', { jobId: '1' });
+  });
+
+  it('shows saved session upload measurements when a local publish job is expanded', async () => {
+    vi.mocked(invoke).mockResolvedValue([
+      {
+        ...job,
+        config: { kind: 'publish' },
+        uploadAuth: 'session',
+        sessionUploadStats: {
+          attempts: 18,
+          accepted: 17,
+          confirmed: 16,
+          observedSeconds: 6.4,
+          throttled: 1,
+          peakConfirmedPerSecond: 5,
+          bestConfirmedPerSecond60s: null,
+          limits: [{ requests: 1, windowSeconds: 3600 }],
+        },
+      },
+    ]);
+    render(<ActivityView />);
+    const header = await screen.findByText('history.to');
+    expect(screen.queryByText(/Measured peak/)).not.toBeInTheDocument();
+    fireEvent.click(header);
+    expect(screen.getByText(/Measured peak/)).toBeVisible();
+    expect(screen.getByText('16 confirmed in 6.4 s (2.5/s)')).toBeVisible();
+    expect(screen.queryByText(/Best 60 s/)).not.toBeInTheDocument();
+    expect(screen.getAllByText('uploadAuth.session')).toHaveLength(1);
+    expect(screen.getByText(/1 \/ 3,600 s/)).toHaveTextContent('avg. <0.01 req/s');
   });
 
   it('does not include cancelled jobs in the failed-only filter', async () => {

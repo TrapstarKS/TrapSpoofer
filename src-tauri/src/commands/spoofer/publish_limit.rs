@@ -9,8 +9,14 @@ use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 
-pub(crate) static PUBLISH: LazyLock<Limiter> = LazyLock::new(|| Limiter::new(8, 100));
-pub(crate) static POLL: LazyLock<Limiter> = LazyLock::new(|| Limiter::new(8, 300));
+// Apply the configurable ceiling and the Open Cloud maximum in one rolling
+// window. Each HTTP attempt, including an owner check, spends exactly one slot.
+const MAX_CREATES: u32 = 120;
+const MAX_POLLS: u32 = 300;
+pub(crate) static PUBLISH: LazyLock<Limiter> =
+    LazyLock::new(|| Limiter::bounded(8, 100, MAX_CREATES));
+pub(crate) static POLL: LazyLock<Limiter> =
+    LazyLock::new(|| Limiter::bounded(8, MAX_POLLS, MAX_POLLS));
 pub(crate) static METADATA: LazyLock<Limiter> = LazyLock::new(|| Limiter::new(8, 600));
 pub(crate) static DELIVERY: LazyLock<Limiter> = LazyLock::new(|| Limiter::new(8, 1000));
 
@@ -18,6 +24,7 @@ const WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) struct Limiter {
     state: Mutex<State>,
+    ceiling: u32,
     // Tokio's FIFO mutex gives jobs a fair turn. Only the front waiter needs
     // to run a timer or wake on a permit release, even with 1000 queued files.
     queue: AsyncMutex<()>,
@@ -54,12 +61,17 @@ impl State {
 
 impl Limiter {
     pub(crate) fn new(concurrency: u32, rpm: u32) -> Self {
+        Self::bounded(concurrency, rpm, u32::MAX)
+    }
+
+    fn bounded(concurrency: u32, rpm: u32, ceiling: u32) -> Self {
         Self {
+            ceiling,
             state: Mutex::new(State {
                 maximum: concurrency.max(1),
                 concurrency: concurrency.max(1),
                 active: 0,
-                rpm: rpm.max(1) as usize,
+                rpm: rpm.clamp(1, ceiling) as usize,
                 reported_limit: None,
                 starts: VecDeque::new(),
                 blocked_until: None,
@@ -85,11 +97,25 @@ impl Limiter {
             state.concurrency.min(maximum)
         };
         state.maximum = maximum;
-        state.rpm = rpm.max(1) as usize;
+        state.rpm = rpm.clamp(1, self.ceiling) as usize;
         self.changed.notify_one();
     }
 
+    pub(crate) fn cooling_down(&self) -> bool {
+        self.state().deadline(Instant::now()).is_some()
+    }
+
     pub(crate) async fn acquire(&self) -> Permit<'_> {
+        let Ok((permit, ())) = self.acquire_if(|| Ok::<_, std::convert::Infallible>(())).await;
+        permit
+    }
+
+    /// Check job-specific admission while the shared slot is still available.
+    /// A paused job or a session pacing wait must not consume the minute quota.
+    pub(super) async fn acquire_if<T, E>(
+        &self,
+        admit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(Permit<'_>, T), E> {
         let _turn = self.queue.lock().await;
         loop {
             let deadline = {
@@ -97,9 +123,13 @@ impl Limiter {
                 let now = Instant::now();
                 let deadline = state.deadline(now);
                 if deadline.is_none() && state.active < state.concurrency {
+                    let admission = admit()?;
                     state.starts.push_back(now);
                     state.active += 1;
-                    return Permit { limiter: self, generation: state.generation };
+                    return Ok((
+                        Permit { limiter: self, generation: state.generation, start: now },
+                        admission,
+                    ));
                 }
                 deadline
             };
@@ -119,12 +149,30 @@ impl Limiter {
 pub(crate) struct Permit<'a> {
     limiter: &'a Limiter,
     generation: u64,
+    start: Instant,
 }
 
 impl Permit<'_> {
+    /// Only for an attempt abandoned locally before HTTP dispatch.
+    pub(super) fn cancel_start(&self) {
+        let mut state = self.limiter.state();
+        if let Some(index) = state.starts.iter().rposition(|&time| time == self.start) {
+            state.starts.remove(index);
+        }
+    }
+
     /// Roblox can advertise a tighter budget for a session. Treat a
     /// "limit;w=60" directive as a ceiling, never an increase or a reset.
     pub(crate) fn observe(&self, headers: &HeaderMap) {
+        let exhausted = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok()?.trim().parse::<i64>().ok())
+            .is_some_and(|remaining| remaining <= 0);
+        if exhausted {
+            if let Some(wait) = reset_delay(headers) {
+                self.pause(wait);
+            }
+        }
         let Some(reported) = headers
             .get("x-ratelimit-limit")
             .and_then(|value| value.to_str().ok())
@@ -153,13 +201,24 @@ impl Permit<'_> {
     /// One multiplicative decrease per wave. A late 429 still extends the
     /// shared cooldown and a late success cannot undo a newer reduction.
     pub(crate) fn throttled(&self, headers: &HeaderMap, attempt: u32) -> Duration {
-        let delay = retry_delay(headers, attempt);
+        self.throttled_for(retry_delay(headers, attempt))
+    }
+
+    pub(super) fn throttled_for(&self, delay: Duration) -> Duration {
         let mut state = self.limiter.state();
         if state.generation == self.generation {
             state.concurrency = (state.concurrency / 2).max(1);
             state.generation += 1;
         }
         state.successes = 0;
+        Self::extend(&mut state, delay)
+    }
+
+    pub(super) fn pause(&self, delay: Duration) {
+        Self::extend(&mut self.limiter.state(), delay);
+    }
+
+    fn extend(state: &mut State, delay: Duration) -> Duration {
         let now = Instant::now();
         let until = now.checked_add(delay).unwrap_or(now + Duration::from_secs(86400));
         let until = state.blocked_until.map_or(until, |old| old.max(until));
@@ -187,6 +246,22 @@ impl Drop for Permit<'_> {
     }
 }
 
+// Roblox normally reports a relative number of seconds. Some routes
+// instead use Unix time, so prefer the server clock when comparing dates.
+fn reset_delay(headers: &HeaderMap) -> Option<Duration> {
+    let reset = headers.get("x-ratelimit-reset")?.to_str().ok()?.trim().parse::<u64>().ok()?;
+    let seconds = if reset >= 1_000_000_000 {
+        let now = headers
+            .get("date")
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.to_str().ok()?).ok())
+            .map_or_else(|| chrono::Utc::now().timestamp(), |date| date.timestamp());
+        reset.saturating_sub(u64::try_from(now).ok()?)
+    } else {
+        reset
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds.min(86_400)))
+}
+
 fn retry_delay(headers: &HeaderMap, attempt: u32) -> Duration {
     if let Some(value) = headers.get(RETRY_AFTER).and_then(|value| value.to_str().ok()) {
         let value = value.trim();
@@ -196,6 +271,9 @@ fn retry_delay(headers: &HeaderMap, attempt: u32) -> Duration {
         if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
             return date.signed_duration_since(chrono::Utc::now()).to_std().unwrap_or_default();
         }
+    }
+    if let Some(delay) = reset_delay(headers) {
+        return delay;
     }
     let base_ms = 1000_u64 << attempt.min(5);
     Duration::from_millis(base_ms + rand::random_range(0..=base_ms))
@@ -226,6 +304,31 @@ mod tests {
         assert_eq!(limiter.state().starts.len(), 1);
         assert_eq!(limiter.state().deadline(third + WINDOW), None);
         assert!(limiter.state().starts.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_cloud_windows_survive_settings_changes_and_count_each_route_independently() {
+        let creates = Limiter::bounded(8, 100, MAX_CREATES);
+        let polls = Limiter::bounded(8, MAX_POLLS, MAX_POLLS);
+        let start = Instant::now();
+        for _ in 0..100 {
+            drop(creates.acquire().await);
+        }
+        assert!(creates.cooling_down());
+        creates.configure(8, 1_000);
+        polls.configure(8, 1_000);
+        for _ in 100..MAX_CREATES {
+            drop(creates.acquire().await);
+        }
+        for _ in 0..MAX_POLLS {
+            drop(polls.acquire().await);
+        }
+        assert_eq!(Instant::now(), start);
+        assert!(creates.cooling_down());
+        assert!(polls.cooling_down());
+        tokio::time::advance(WINDOW).await;
+        assert!(!creates.cooling_down());
+        assert!(!polls.cooling_down());
     }
 
     #[tokio::test]
@@ -278,6 +381,25 @@ mod tests {
         assert!(limiter.acquire().now_or_never().is_none());
         limiter.state().reported_limit = Some((2, Instant::now()));
         assert!(limiter.acquire().now_or_never().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_only_headers_protect_poll_retries_and_exhausted_successes() {
+        let limiter = Limiter::new(2, 300);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "17".parse().expect("seconds"));
+        let wait = limiter.acquire().await.throttled(&headers, 0);
+        assert_eq!(wait, Duration::from_secs(17));
+        assert!(limiter.cooling_down());
+        tokio::time::advance(wait).await;
+        assert!(!limiter.cooling_down());
+
+        headers.insert("date", "Sun, 02 Oct 2016 14:00:00 GMT".parse().expect("date"));
+        headers.insert("x-ratelimit-reset", "1475416820".parse().expect("timestamp"));
+        headers.insert("x-ratelimit-remaining", "0".parse().expect("balance"));
+        limiter.acquire().await.observe(&headers);
+        assert_eq!(reset_delay(&headers), Some(Duration::from_secs(20)));
+        assert!(limiter.cooling_down());
     }
 
     #[test]

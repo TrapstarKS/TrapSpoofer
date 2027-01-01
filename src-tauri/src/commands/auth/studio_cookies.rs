@@ -68,8 +68,7 @@ fn credential_value(bytes: &[u8]) -> Option<String> {
     if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let wide: Vec<_> =
-        bytes.as_chunks::<2>().0.iter().map(|part| u16::from_le_bytes(*part)).collect();
+    let wide: Vec<_> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
     String::from_utf16(&wide).ok().map(|text| text.trim_end_matches('\0').to_string())
 }
 

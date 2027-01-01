@@ -7,6 +7,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Gauge,
   History,
   Play,
   RotateCcw,
@@ -48,6 +49,7 @@ import {
   Skeleton,
 } from '../app/ui';
 import { VirtualList } from '../app/VirtualList';
+import SessionUploadSummary from '../shared/SessionUploadSummary';
 import { Button } from '../ui/button';
 import {
   Dialog,
@@ -215,10 +217,10 @@ const JobCard = memo(function JobCard({
       })
     : job.startTime;
 
-  const openLog = async () => {
-    if (!job.logFilePath) return;
+  const openLog = async (logPath?: string | null) => {
+    if (!logPath) return;
     try {
-      await invoke('open_job_log', { logPath: job.logFilePath });
+      await invoke('open_job_log', { logPath });
     } catch (error) {
       logIsm('error', `${t('history.logFailed')} ${String(error)}`, true);
     }
@@ -350,9 +352,15 @@ const JobCard = memo(function JobCard({
               </Button>
             )}
             {job.logFilePath && (
-              <Button size="sm" variant="outline" onClick={() => void openLog()}>
+              <Button size="sm" variant="outline" onClick={() => void openLog(job.logFilePath)}>
                 <FileText />
                 {t('history.viewLog')}
+              </Button>
+            )}
+            {job.uploadLogPath && (
+              <Button size="sm" variant="outline" onClick={() => void openLog(job.uploadLogPath)}>
+                <Gauge />
+                {t('history.uploadLimits')}
               </Button>
             )}
             {pairs && <CopyButton text={pairs} label={t('history.copyPairs')} className="h-8" />}
@@ -362,6 +370,10 @@ const JobCard = memo(function JobCard({
                 {t('history.exportCsv')}
               </Button>
             )}
+            {job.uploadAuth === 'key' && <Badge>{t('profiles.howItWorks.apiKey')}</Badge>}
+            {job.uploadAuth === 'session' && !job.sessionUploadStats?.attempts && (
+              <Badge>{t('uploadAuth.session')}</Badge>
+            )}
             <DeleteHistoryButton
               description={t('history.deleteDescription')
                 .replace('{name}', name)
@@ -370,6 +382,9 @@ const JobCard = memo(function JobCard({
             />
           </div>
 
+          {job.uploadAuth !== 'key' && (
+            <SessionUploadSummary stats={job.sessionUploadStats} className="mb-3" />
+          )}
           {visibleResults.length !== results.length && (
             <p className="mb-2 text-xs tabular-nums text-text-muted">
               {t('history.matchingAssets')

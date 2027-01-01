@@ -10,7 +10,10 @@ pub struct PayloadMeta {
 pub async fn inspect_payload(path: &Path) -> crate::error::Result<PayloadMeta> {
     let mut file = File::open(path).await.map_err(|e| format!("Failed to open payload: {e}"))?;
     let mut buffer = [0u8; 512];
-    let bytes_read = file.read(&mut buffer).await.unwrap_or(0);
+    let bytes_read = file.read(&mut buffer).await?;
+    if bytes_read == 0 {
+        return Err("Cannot upload an empty asset file.".into());
+    }
     let sample = &buffer[..bytes_read];
 
     if sample.starts_with(b"<!doctype html")

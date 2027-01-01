@@ -8,27 +8,17 @@ interface SavedUploadKeys {
   groupApiKey?: string;
 }
 
-export function resolveUploadAuth({
-  groupId,
-  apiKey,
-  groupApiKey,
-  mode = 'auto',
-}: SavedUploadKeys & { groupId?: string | null; mode?: UploadAuthMode }) {
-  const isGroup = Boolean(groupId && groupId !== 'none');
-  const personal = apiKey?.trim() ?? '';
-  const group = groupApiKey?.trim() ?? '';
-  let method: UploadAuthMethod = 'session';
-  let key = '';
-  if (mode !== 'session') {
-    if (isGroup && group) {
-      method = 'group_key';
-      key = group;
-    } else if (personal) {
-      method = 'personal_key';
-      key = personal;
-    }
+export function resolveUploadAuth(
+  options: SavedUploadKeys & { groupId?: string | null; mode?: UploadAuthMode },
+): { method: UploadAuthMethod; apiKey: string; isGroup: boolean } {
+  const isGroup = Boolean(options.groupId && options.groupId !== 'none');
+  if (options.mode !== 'session') {
+    const group = isGroup && options.groupApiKey?.trim();
+    if (group) return { method: 'group_key', apiKey: group, isGroup };
+    const personal = options.apiKey?.trim();
+    if (personal) return { method: 'personal_key', apiKey: personal, isGroup };
   }
-  return { method, apiKey: key, isGroup };
+  return { method: 'session', apiKey: '', isGroup };
 }
 
 export function profileUploadAuth(
@@ -38,13 +28,14 @@ export function profileUploadAuth(
   groupId: string | null = 'none',
 ) {
   const profile = config.accounts.find((account) => account.id === accountId);
+  if (profile?.uploadAuthMode === 'session') return resolveUploadAuth({ groupId, mode: 'session' });
   const stored = accountSecrets[accountId] ?? {};
   const active = config.spoofing.selectedUser === accountId ? config.spoofing : undefined;
+  // A cleared vault entry takes precedence over a stale active-profile copy.
   return resolveUploadAuth({
     groupId,
-    apiKey: active?.apiKey?.trim() || stored.apiKey,
-    groupApiKey: active?.groupApiKey?.trim() || stored.groupApiKey,
-    mode: profile?.uploadAuthMode,
+    apiKey: stored.apiKey ?? active?.apiKey,
+    groupApiKey: stored.groupApiKey ?? active?.groupApiKey,
   });
 }
 

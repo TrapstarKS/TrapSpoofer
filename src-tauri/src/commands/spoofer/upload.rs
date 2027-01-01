@@ -1,23 +1,123 @@
-use super::publish_limit::{POLL, PUBLISH};
 use super::upload_auth::UploadAuth;
 use super::{
     emit_transfer_update, is_valid_numeric_id, patch_asset_permissions, sanitize_filename,
-    wait_rate_limit, AppHandle, Manager, PublishResult, RateLimitBucket, RobloxOperationResponse,
-    TransferUpdate, Value,
+    AppHandle, Manager, PublishResult, TransferUpdate, Value,
 };
+use crate::commands::ipc::job::state::update_spoofer_control;
 use serde::Serialize;
+use std::time::Duration;
 use tauri::Emitter;
 
-fn extract_asset_id_from_value(resp_obj: &serde_json::Value) -> Option<String> {
-    resp_obj.get("assetId").or(resp_obj.get("Id")).and_then(|id| {
-        id.as_str()
-            .map(std::string::ToString::to_string)
-            .or_else(|| id.as_u64().map(|n| n.to_string()))
-    })
+mod admission;
+mod quota;
+mod report;
+mod session;
+mod session_budget;
+mod session_cache;
+pub(crate) use admission::acquire_create;
+pub(crate) use report::UploadJob;
+
+pub(crate) const UPLOAD_CANCELLED: &str = "Job cancelled by user";
+const MAX_RATE_RETRIES: u32 = 4;
+const POST_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FinalModeration {
+    Approved,
+    Rejected(String),
 }
 
-fn format_wait_seconds(delay: std::time::Duration) -> String {
-    format!("{:.1}s", delay.as_secs_f64())
+impl FinalModeration {
+    pub(crate) fn from_asset(value: &Value) -> Option<Self> {
+        let result = value.get("moderationResult")?;
+        match result.get("moderationState")?.as_str()? {
+            "MODERATION_STATE_APPROVED" | "Approved" => Some(Self::Approved),
+            "MODERATION_STATE_REJECTED" | "MODERATION_STATE_DENIED" | "Rejected" => {
+                Some(Self::Rejected(result.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct CreatedAsset {
+    pub(crate) id: String,
+    pub(crate) moderation: Option<FinalModeration>,
+}
+
+impl CreatedAsset {
+    // Only trust a decision carried by the same response object as the
+    // confirmed asset ID, never the outer operation or a pending response.
+    fn from_response(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: extract_asset_id_from_value(value)?,
+            moderation: FinalModeration::from_asset(value),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CreateReceipt {
+    Asset(CreatedAsset),
+    Operation(String),
+}
+
+fn parse_receipt(body: &str, auth: &UploadAuth) -> Result<CreateReceipt, String> {
+    let invalid =
+        "Roblox did not return a valid upload receipt. Check Creator Hub before retrying.";
+    let response: Value = serde_json::from_str(body).map_err(|_| invalid)?;
+    if let Some(error) = response
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or_else(|| response.pointer("/response/error").filter(|error| !error.is_null()))
+    {
+        return Err(format!(
+            "Roblox asset processing failed: {}",
+            crate::utils::extract_human_error(error, None)
+        ));
+    }
+    let done = response.get("done").and_then(Value::as_bool);
+    if done != Some(false) {
+        if let Some(asset) = response.get("response").and_then(CreatedAsset::from_response) {
+            return Ok(CreateReceipt::Asset(asset));
+        }
+    }
+    if done != Some(true) {
+        let path = response
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                response
+                    .get("operationId")
+                    .and_then(Value::as_str)
+                    .map(|id| format!("operations/{id}"))
+            })
+            .ok_or(invalid)?;
+        auth.operation_url(&path)?;
+        return Ok(CreateReceipt::Operation(path));
+    }
+    Err(invalid.into())
+}
+
+fn extract_asset_id_from_value(resp_obj: &serde_json::Value) -> Option<String> {
+    if resp_obj.get("error").is_some_and(|error| !error.is_null()) {
+        return None;
+    }
+    resp_obj
+        .get("assetId")
+        .or(resp_obj.get("Id"))
+        .and_then(|id| {
+            id.as_str()
+                .map(std::string::ToString::to_string)
+                .or_else(|| id.as_u64().map(|n| n.to_string()))
+        })
+        .filter(|id| is_valid_numeric_id(id) && id.parse::<u64>().is_ok_and(|value| value > 0))
+}
+
+fn format_wait_seconds(milliseconds: u64) -> String {
+    format!("{:.1}s", milliseconds as f64 / 1000.0)
 }
 
 fn emit_spoofer_log(app: &AppHandle, level: &str, message: &str) {
@@ -82,96 +182,8 @@ struct UploadMetadata {
     pub asset_id: Option<String>,
 }
 
-pub(crate) async fn poll_roblox_operation(
-    app: &AppHandle,
-    client: &reqwest::Client,
-    operation_path: &str,
-    auth: &UploadAuth,
-    transfer_id: &str,
-    name: &str,
-    original_asset_id: Option<&str>,
-    poll_interval_ms: Option<u32>,
-) -> Result<String, String> {
-    let url = auth.operation_url(operation_path)?;
-    let target_interval = u64::from(poll_interval_ms.unwrap_or(250).clamp(100, 2000));
-    let mut throttles = 0;
-    for attempt in 0..150 {
-        if attempt > 0 {
-            let delay_ms = if attempt == 1 {
-                target_interval.min(200)
-            } else if attempt < 5 {
-                target_interval.min(350)
-            } else {
-                target_interval
-            };
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        }
-        wait_rate_limit(RateLimitBucket::OperationPoll).await;
-        let permit = POLL.acquire().await;
-        let resp = match auth.apply(client.get(&url)).send().await {
-            Ok(r) => r,
-            Err(e) => return Err(format!("Operation poll request failed: {e}")),
-        };
-        permit.observe(resp.headers());
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let delay = permit.throttled(resp.headers(), throttles);
-            throttles += 1;
-            if attempt % 5 == 0 {
-                let message = format!(
-                    "Roblox rate limited operation polling for {name}; checking again in {}.",
-                    format_wait_seconds(delay)
-                );
-                emit_spoofer_log(app, "warn", &message);
-                emit_transfer_update(
-                    app,
-                    TransferUpdate {
-                        id: transfer_id.to_string(),
-                        name: Some(name.to_string()),
-                        status: Some("rate_limited".into()),
-                        direction: Some("upload".into()),
-                        progress: None,
-                        error: Some(message),
-                        original_asset_id: original_asset_id.map(str::to_string),
-                        size: None,
-                        new_asset_id: None,
-                    },
-                );
-            }
-            continue;
-        }
-        throttles = 0;
-        if let Some(wait_ms) = crate::utils::extract_retry_after(&resp, None) {
-            crate::commands::spoofer::record_explicit_rate_limit(wait_ms);
-        }
-        if !resp.status().is_success() {
-            if resp.status() == 401 || resp.status() == 403 {
-                return Err(auth.authorization_error(resp.status().as_u16()));
-            }
-            return Err(format!("Operation poll returned error: {}", resp.status()));
-        }
-        let text = resp.text().await.unwrap_or_default();
-        permit.succeeded();
-        drop(permit);
-        if let Ok(parsed) = serde_json::from_str::<RobloxOperationResponse>(&text) {
-            if parsed.done == Some(true) {
-                if let Some(error) = parsed.error {
-                    let msg = crate::utils::extract_human_error(&error, None);
-                    return Err(format!("Roblox asset processing failed: {msg}"));
-                }
-                if let Some(resp_obj) = parsed.response {
-                    let id = extract_asset_id_from_value(&resp_obj);
-                    if let Some(asset_id) = id {
-                        return Ok(asset_id);
-                    }
-                }
-                return Err(
-                    "Roblox completed asset processing, but did not return a new asset ID.".into(),
-                );
-            }
-        }
-    }
-    Err("Asset processing timed out. Roblox may still be processing this upload; check Creator Hub before uploading it again.".into())
-}
+mod polling;
+pub(crate) use polling::poll_roblox_operation;
 
 struct UploadKind {
     asset_type: String,
@@ -258,23 +270,43 @@ async fn upload_path_allowed(
     Err("For security, asset uploads must originate from within the downloads folder.".into())
 }
 
-/// Callback receiving `(asset_id, universe_id)` for a post-upload universe
-/// permission grant.
-pub type UploadReceiptSink =
-    std::sync::Arc<dyn Fn(Option<String>, Option<String>) -> Result<(), String> + Send + Sync>;
+/// Only a definite rejection can clear an in-flight reservation without
+/// a receipt. Network errors and unknown responses keep the reservation.
+pub enum UploadReceipt {
+    Sending,
+    Rejected,
+    Operation(String),
+    Asset(String),
+}
 
+impl PublishHooks {
+    fn record(&self, receipt: UploadReceipt) -> Result<(), String> {
+        match &self.receipt_sink {
+            Some(sink) => sink(receipt),
+            None => Ok(()),
+        }
+    }
+}
+
+pub type UploadReceiptSink =
+    std::sync::Arc<dyn Fn(UploadReceipt) -> Result<(), String> + Send + Sync>;
+
+/// Callback receiving (asset ID, universe ID) for a post-upload permission grant.
 pub type PermissionSink = std::sync::Arc<dyn Fn(String, String) + Send + Sync>;
 
 /// Optional behaviour tweaks used by the spoofer job pipeline.
 #[derive(Default)]
 pub struct PublishHooks {
-    /// Concurrency permit held only while the upload request is in flight; it
-    /// is released before Open Cloud operation polling starts.
-    pub upload_permit: Option<crate::commands::spoofer::AdaptivePermit>,
+    /// Standalone publishes have no job. Queued requests must still belong to
+    /// the active job after waiting for a slot or a rate limit.
+    pub job_id: Option<String>,
+    pub(crate) upload_job: Option<std::sync::Arc<UploadJob>>,
     /// When set, universe permission grants are handed to the sink (so the
     /// caller can run them concurrently) instead of being awaited inline.
     pub permission_sink: Option<PermissionSink>,
     pub receipt_sink: Option<UploadReceiptSink>,
+    /// Return an explicit decision to the local publisher without changing the IPC result.
+    pub(crate) moderation: Option<std::sync::Arc<std::sync::OnceLock<FinalModeration>>>,
 }
 
 #[tauri::command]
@@ -339,7 +371,6 @@ pub async fn publish_asset_with_hooks(
     operation_poll_interval_ms: Option<u32>,
     hooks: PublishHooks,
 ) -> crate::error::Result<PublishResult> {
-    let mut hooks = hooks;
     for id in [group_id.as_deref(), user_id.as_deref(), original_asset_id.as_deref()]
         .into_iter()
         .flatten()
@@ -495,10 +526,15 @@ pub async fn publish_asset_with_hooks(
     let asset_type = upload_kind.asset_type;
     let file_type = upload_kind.file_type;
     let file_name = format!("{}.{}", sanitize_filename(&name), upload_kind.extension);
-    let _is_plugin = asset_type_name.as_deref() == Some("Plugin");
-
-    let mut fallback_buffer: Option<Vec<u8>> = None;
-    let mut final_asset_id = None;
+    let mut final_asset = None;
+    let standalone;
+    let job = if let Some(job) = hooks.upload_job.as_deref() {
+        job
+    } else {
+        standalone =
+            UploadJob::standalone(api_key.as_deref().unwrap_or_default(), user_id.as_deref());
+        &standalone
+    };
 
     {
         let mut upload_auth = UploadAuth::new(api_key.as_deref(), &cookie, &csrf_token)?;
@@ -548,215 +584,74 @@ pub async fn publish_asset_with_hooks(
 
         let mut meta_json = serde_json::to_string(&request_metadata)?;
 
-        let mut upload_success = false;
-        let mut upload_error = None;
         let mut operation_path = None;
-
-        let mut tried_type_fallback = false;
+        let mut initial_retry_after_ms = None;
         let mut tried_name_fallback = false;
         let mut csrf_retries = 0;
         let mut throttles = 0;
-        let max_upload_attempts: u32 = if hooks.receipt_sink.is_some() { 4 } else { 300 };
-
-        for attempt in 0..max_upload_attempts {
-            wait_rate_limit(RateLimitBucket::Upload).await;
-
-            let file_part = if let Some(buf) = &fallback_buffer {
-                reqwest::multipart::Part::bytes(buf.clone())
-                    .file_name(file_name.clone())
-                    .mime_str(&file_type)?
-            } else {
-                let file =
-                    tokio::fs::File::open(&canonical_file_path).await.map_err(|e| e.to_string())?;
-                reqwest::multipart::Part::stream_with_length(file, file_metadata.len())
-                    .file_name(file_name.clone())
-                    .mime_str(&file_type)?
-            };
+        // A create POST is not idempotent. Only retry an explicit rejection
+        // when a fresh CSRF token, corrected metadata or a cooldown can help.
+        let upload_error = loop {
+            let file = tokio::fs::File::open(&canonical_file_path).await?;
+            let file_part = reqwest::multipart::Part::stream_with_length(file, file_metadata.len())
+                .file_name(file_name.clone())
+                .mime_str(&file_type)?;
             let form = reqwest::multipart::Form::new()
                 .text("request", meta_json.clone())
                 .part("fileContent", file_part);
 
-            let permit = PUBLISH.acquire().await;
-            let resp = match upload_auth.apply(client.post(&url)).multipart(form).send().await {
+            // Reserve immediately before dispatch. File I/O and a pause
+            // must not let senders accumulate slots and then fire together.
+            let Some(mut permit) = acquire_create(
+                Some(&app),
+                hooks.job_id.as_deref(),
+                Some(job),
+                &mut upload_auth,
+                &super::publish_limit::PUBLISH,
+            )
+            .await
+            else {
+                break Some(UPLOAD_CANCELLED.to_owned());
+            };
+            hooks.record(UploadReceipt::Sending)?;
+            permit.sent();
+            let resp = match upload_auth
+                .apply(client.post(&url))
+                .timeout(POST_TIMEOUT)
+                .multipart(form)
+                .send()
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
-                    upload_error = Some(e.to_string());
-                    break;
+                    super::record_upload_server_error();
+                    break Some(format!(
+                        "Could not confirm the upload ({}). Check Creator Hub before retrying.",
+                        e.without_url()
+                    ));
                 }
             };
-
-            permit.observe(resp.headers());
             let status = resp.status();
             let status_code = status.as_u16();
-            if status_code != 429 {
-                throttles = 0;
-                if let Some(wait_ms) = crate::utils::extract_retry_after(&resp, None) {
-                    crate::commands::spoofer::record_explicit_rate_limit(wait_ms);
-                }
-            }
-
+            let retry_after = permit.observe(&resp, throttles);
             if matches!(&upload_auth, UploadAuth::Cookie { .. }) {
                 crate::utils::check_for_roblosecurity_update(&app, &resp, &cookie);
             }
-            if csrf_retries < 2 && upload_auth.refresh_csrf(&resp) {
-                csrf_retries += 1;
-                continue;
-            }
-            if status_code == 401 || status_code == 403 {
-                return Err(upload_auth.authorization_error(status_code).into());
-            }
-
-            if (500..600).contains(&status_code) {
-                if hooks.receipt_sink.is_some() {
-                    upload_error=Some(format!("Roblox returned HTTP {status_code}; upload outcome is uncertain. Check Creator Hub before retrying."));
-                    break;
-                }
-                crate::commands::spoofer::record_adaptive_server_error();
-                crate::commands::spoofer::set_circuit_breaker(std::time::Duration::from_secs(10));
-                continue;
-            }
-
-            if status_code == 400
-                && !tried_type_fallback
-                && request_metadata.asset_type.as_deref() == Some("Plugin")
-            {
-                tried_type_fallback = true;
-                request_metadata.asset_type = Some("Model".to_string());
-                meta_json = serde_json::to_string(&request_metadata).unwrap_or(meta_json);
-                continue;
-            }
-
-            if status_code == 400 && !tried_name_fallback {
-                tried_name_fallback = true;
-                request_metadata.display_name = "Spoofed Asset".to_string();
-                request_metadata.description = "Uploaded by TrapSpoofer.".to_string();
-                meta_json = serde_json::to_string(&request_metadata).unwrap_or(meta_json);
-                continue;
-            }
-
-            if status_code == 409 && hooks.receipt_sink.is_some() {
-                upload_error = Some("Roblox reported an existing upload with identical content. No duplicate was created; inspect Creator Hub for the existing asset.".into());
-                break;
-            }
-            if status_code == 409 {
-                drop(permit);
-                tried_type_fallback = false;
-                tried_name_fallback = false;
-
-                let mut mutable_buffer = if let Some(buf) = fallback_buffer.take() {
-                    buf
-                } else {
-                    tokio::fs::read(&canonical_file_path).await.map_err(|e| e.to_string())?
-                };
-                {
-                    if file_type == "image/png" {
-                        let scan_start = mutable_buffer.len().saturating_sub(64);
-                        if let Some(iend_offset) = mutable_buffer[scan_start..]
-                            .windows(8)
-                            .rposition(|window| window == b"\x00\x00\x00\x00IEND")
-                        {
-                            let iend_idx = scan_start + iend_offset;
-                            let mut random_bytes = [0u8; 4];
-                            random_bytes.copy_from_slice(&rand::random::<[u8; 4]>());
-                            let chunk_data =
-                                format!("trapspoofer{}", hex::encode(random_bytes)).into_bytes();
-                            let chunk_type = b"tEXt";
-                            let mut chunk = Vec::new();
-                            let chunk_len = u32::try_from(chunk_data.len()).unwrap_or(0);
-                            chunk.extend_from_slice(&chunk_len.to_be_bytes());
-                            chunk.extend_from_slice(chunk_type);
-                            chunk.extend_from_slice(&chunk_data);
-                            let mut crc_hasher = crc32fast::Hasher::new();
-                            crc_hasher.update(chunk_type);
-                            crc_hasher.update(&chunk_data);
-                            chunk.extend_from_slice(&crc_hasher.finalize().to_be_bytes());
-
-                            let mut new_buffer =
-                                Vec::with_capacity(mutable_buffer.len() + chunk.len());
-                            new_buffer.extend_from_slice(&mutable_buffer[..iend_idx]);
-                            new_buffer.extend_from_slice(&chunk);
-                            new_buffer.extend_from_slice(&mutable_buffer[iend_idx..]);
-                            mutable_buffer = new_buffer;
-                        } else {
-                            upload_error =
-                                Some("Could not bypass duplicate hash conflict: PNG file structure is invalid or corrupt.".to_string());
-                            break;
-                        }
-                    } else if file_type == "model/x-rbxm" {
-                        if mutable_buffer.starts_with(b"<roblox!") {
-                            if let Some(idx) =
-                                mutable_buffer.windows(4).rposition(|w| w == b"END\0")
-                            {
-                                let mut random_bytes = [0u8; 4];
-                                random_bytes.copy_from_slice(&rand::random::<[u8; 4]>());
-                                let mut chunk =
-                                    b"DUMY\x04\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00"
-                                        .to_vec();
-                                chunk.extend_from_slice(&random_bytes);
-                                let mut new_buffer =
-                                    Vec::with_capacity(mutable_buffer.len() + chunk.len());
-                                new_buffer.extend_from_slice(&mutable_buffer[..idx]);
-                                new_buffer.extend_from_slice(&chunk);
-                                new_buffer.extend_from_slice(&mutable_buffer[idx..]);
-                                mutable_buffer = new_buffer;
-                            } else {
-                                upload_error = Some(
-                                    "Could not bypass duplicate hash conflict: binary model file (RBXM) structure is invalid or corrupt.".to_string(),
-                                );
-                                break;
-                            }
-                        } else if mutable_buffer.starts_with(b"<roblox xmlns:xmime=")
-                            || mutable_buffer.starts_with(b"<roblox xmlns=")
-                            || (mutable_buffer.starts_with(b"<?xml")
-                                && mutable_buffer.windows(7).take(256).any(|w| w == b"<roblox"))
-                        {
-                            let mut random_bytes = [0u8; 4];
-                            random_bytes.copy_from_slice(&rand::random::<[u8; 4]>());
-                            let hex_str =
-                                format!("<!-- trapspoofer{} -->", hex::encode(random_bytes));
-                            if let Some(idx) =
-                                mutable_buffer.windows(9).rposition(|w| w == b"</roblox>")
-                            {
-                                let mut new_buffer =
-                                    Vec::with_capacity(mutable_buffer.len() + hex_str.len());
-                                new_buffer.extend_from_slice(&mutable_buffer[..idx]);
-                                new_buffer.extend_from_slice(hex_str.as_bytes());
-                                new_buffer.extend_from_slice(&mutable_buffer[idx..]);
-                                mutable_buffer = new_buffer;
-                            } else {
-                                upload_error = Some(
-                                    "Could not bypass duplicate hash conflict: XML model file (RBXMX) structure is invalid or corrupt.".to_string(),
-                                );
-                                break;
-                            }
-                        } else {
-                            upload_error = Some(
-                                "Could not bypass duplicate hash conflict: unrecognized model format.".to_string(),
-                            );
-                            break;
-                        }
-                    } else {
-                        upload_error = Some("Could not bypass duplicate hash conflict: this file format does not support metadata padding.".to_string());
-                        break;
-                    }
-
-                    fallback_buffer = Some(mutable_buffer);
-                }
-                continue;
-            }
-
             if status_code == 429 {
-                let delay = permit.throttled(resp.headers(), throttles);
-                throttles += 1;
-                if attempt + 1 == max_upload_attempts {
-                    upload_error = Some("Roblox continued limiting upload requests after all retry attempts. Try again later.".into());
-                    break;
+                let sleep_duration = retry_after.unwrap_or(2_000);
+                hooks.record(UploadReceipt::Rejected)?;
+                if throttles >= MAX_RATE_RETRIES || sleep_duration > 120_000 {
+                    break Some(format!(
+                        "Roblox continued limiting upload requests. Try again in {}.",
+                        format_wait_seconds(sleep_duration)
+                    ));
                 }
+                throttles += 1;
                 let message = format!(
-                    "Roblox upload rate limit hit for {name} using {}; backing off for {} before attempt {} of {max_upload_attempts}.",
+                    "Roblox upload rate limit hit for {name} using {}; backing off for {} before retry {} of {MAX_RATE_RETRIES}.",
                     upload_auth.label(),
-                    format_wait_seconds(delay),
-                    attempt + 2
+                    format_wait_seconds(sleep_duration),
+                    throttles
                 );
                 if crate::commands::spoofer::should_log_rate_limit_warning("upload") {
                     emit_spoofer_log(&app, "warn", &message);
@@ -778,11 +673,46 @@ pub async fn publish_asset_with_hooks(
                 continue;
             }
 
-            let resp_text = resp.text().await.unwrap_or_default();
-            if status.is_success() {
-                permit.succeeded();
+            if status.is_client_error() && !matches!(status_code, 408 | 409) {
+                hooks.record(UploadReceipt::Rejected)?;
             }
-            drop(permit);
+            if csrf_retries < 2 && job.refresh_csrf(&mut upload_auth, &resp) {
+                csrf_retries += 1;
+                continue;
+            }
+            if matches!(status_code, 401 | 403) {
+                if let Some(id) = hooks.job_id.as_deref() {
+                    update_spoofer_control(id, |control| control.cancelled = true);
+                }
+                return Err(crate::error::AppError::UploadAuthorization(
+                    upload_auth.authorization_error(status_code),
+                ));
+            }
+            if status.is_server_error() || status_code == 408 {
+                super::record_upload_server_error();
+                break Some(format!("Roblox returned HTTP {status_code}. Upload outcome is uncertain. Check Creator Hub before retrying."));
+            }
+            if status_code == 409 {
+                break Some("Roblox reported an upload conflict (HTTP 409). Check Creator Hub for an existing asset before retrying.".to_owned());
+            }
+            if status_code == 400 && request_metadata.asset_type.as_deref() == Some("Plugin") {
+                request_metadata.asset_type = Some("Model".to_string());
+                meta_json = serde_json::to_string(&request_metadata)?;
+                continue;
+            }
+            if status_code == 400
+                && !tried_name_fallback
+                && (request_metadata.display_name != "Spoofed Asset"
+                    || request_metadata.description != "Uploaded by TrapSpoofer.")
+            {
+                tried_name_fallback = true;
+                request_metadata.display_name = "Spoofed Asset".to_string();
+                request_metadata.description = "Uploaded by TrapSpoofer.".to_string();
+                meta_json = serde_json::to_string(&request_metadata)?;
+                continue;
+            }
+            let resp_header_retry_after = resp.headers().contains_key("retry-after");
+            let resp_text = resp.text().await.unwrap_or_default();
 
             if !status.is_success() {
                 let parsed_err =
@@ -796,49 +726,30 @@ pub async fn publish_asset_with_hooks(
                     Some(&cookie),
                     api_key.as_deref(),
                 );
-                upload_error = Some(format!("Upload failed: {parsed_err}"));
-                break;
+                break Some(format!("Upload failed: {parsed_err}"));
             }
 
-            if let Ok(parsed) = serde_json::from_str::<RobloxOperationResponse>(&resp_text) {
-                if parsed.done == Some(true) {
-                    if let Some(resp_obj) = parsed.response {
-                        let id = extract_asset_id_from_value(&resp_obj);
-                        if let Some(aid) = id {
-                            final_asset_id = Some(aid);
-                            upload_success = true;
-                            crate::commands::spoofer::record_adaptive_success();
-                            break;
-                        }
-                    }
-                } else if let Some(path) = parsed.path {
+            match parse_receipt(&resp_text, &upload_auth) {
+                Ok(CreateReceipt::Asset(asset)) => final_asset = Some(asset),
+                Ok(CreateReceipt::Operation(path)) => {
                     operation_path = Some(path);
-                    upload_success = true;
-                    crate::commands::spoofer::record_adaptive_success();
-                    break;
+                    if resp_header_retry_after {
+                        initial_retry_after_ms = retry_after;
+                    }
                 }
-            } else if let Ok(parsed) = serde_json::from_str::<Value>(&resp_text) {
-                let id = parsed.get("response").and_then(extract_asset_id_from_value);
-                if let Some(aid) = id {
-                    final_asset_id = Some(aid);
-                    upload_success = true;
-                    crate::commands::spoofer::record_adaptive_success();
-                    break;
+                Err(message) => {
+                    break Some(super::permissions::sanitize_response(
+                        &message,
+                        Some(&cookie),
+                        api_key.as_deref(),
+                    ))
                 }
             }
+            permit.accepted();
+            break None;
+        };
 
-            upload_error =
-                Some("Roblox returned an unexpected response format during upload.".into());
-            break;
-        }
-
-        // The upload request is done; operation polling and permission grants
-        // don't need the heavy concurrency slot.
-        drop(hooks.upload_permit.take());
-
-        if !upload_success {
-            let msg =
-                upload_error.unwrap_or_else(|| "Upload failed due to an unexpected error.".into());
+        if let Some(msg) = upload_error {
             emit_transfer_update(
                 &app,
                 TransferUpdate {
@@ -861,10 +772,8 @@ pub async fn publish_asset_with_hooks(
             });
         }
 
-        if let Some(sink) = hooks.receipt_sink.as_ref() {
-            sink(final_asset_id.clone(), operation_path.clone())?;
-        }
         if let Some(op_path) = operation_path {
+            hooks.record(UploadReceipt::Operation(op_path.clone()))?;
             match poll_roblox_operation(
                 &app,
                 &client,
@@ -874,11 +783,12 @@ pub async fn publish_asset_with_hooks(
                 &name,
                 original_asset_id.as_deref(),
                 operation_poll_interval_ms,
+                initial_retry_after_ms,
             )
             .await
             {
-                Ok(id) => {
-                    final_asset_id = Some(id);
+                Ok(asset) => {
+                    final_asset = Some(asset);
                 }
                 Err(e) => {
                     let msg = e;
@@ -907,9 +817,11 @@ pub async fn publish_asset_with_hooks(
         }
     }
 
-    if let Some(id) = final_asset_id {
-        if let Some(sink) = hooks.receipt_sink.as_ref() {
-            sink(Some(id.clone()), None)?;
+    if let Some(CreatedAsset { id, moderation }) = final_asset {
+        job.confirmed();
+        hooks.record(UploadReceipt::Asset(id.clone()))?;
+        if let (Some(sink), Some(decision)) = (&hooks.moderation, moderation) {
+            let _ = sink.set(decision);
         }
         if let Some(group_id) = &group_id {
             crate::domain::asset_owners::remember(&id, "Group", group_id, Some(name.clone()));
@@ -970,7 +882,71 @@ pub async fn publish_asset_with_hooks(
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_type_id_is_image, upload_kind_for_type};
+    use super::{
+        asset_type_id_is_image, parse_receipt, upload_kind_for_type, CreateReceipt, CreatedAsset,
+        FinalModeration, UploadAuth,
+    };
+
+    #[test]
+    fn accepts_only_confirmed_ids_and_valid_pending_paths() {
+        let auth = UploadAuth::ApiKey("test".into());
+        for body in [r#"{"response":{"assetId":"42"}}"#, r#"{"done":true,"response":{"Id":42}}"#] {
+            assert_eq!(
+                parse_receipt(body, &auth),
+                Ok(CreateReceipt::Asset(CreatedAsset { id: "42".into(), moderation: None }))
+            );
+        }
+        for body in [
+            r#"{"path":"operations/test","done":false,"response":{"assetId":1}}"#,
+            r#"{"operationId":"test"}"#,
+        ] {
+            assert_eq!(
+                parse_receipt(body, &auth),
+                Ok(CreateReceipt::Operation("operations/test".into()))
+            );
+        }
+        for body in [
+            r#"{"error":{"message":"failed"},"response":{"assetId":42}}"#,
+            r#"{"response":{"error":"failed"},"path":"operations/test"}"#,
+            r#"{"done":true,"path":"operations/test"}"#,
+            r#"{"path":"https://example.org/operations/test"}"#,
+            r#"{"response":{"assetId":"0"}}"#,
+            r#"{"response":{"assetId":"12a"}}"#,
+            r#"{"done":false,"response":{"assetId":42}}"#,
+            "{}",
+            "",
+        ] {
+            assert!(parse_receipt(body, &auth).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn uses_only_final_moderation_attached_to_the_returned_asset() {
+        let auth = UploadAuth::new(None, "test-session", "").expect("session");
+        let receipt =
+            |moderation| Ok(CreateReceipt::Asset(CreatedAsset { id: "42".into(), moderation }));
+        assert_eq!(
+            parse_receipt(
+                r#"{"done":true,"response":{"assetId":42,"moderationResult":{"moderationState":"Approved"}}}"#,
+                &auth
+            ),
+            receipt(Some(FinalModeration::Approved))
+        );
+        let rejected =
+            serde_json::json!({"moderationState":"MODERATION_STATE_DENIED","reason":"test reason"});
+        let body = serde_json::json!({"response":{"Id":42,"moderationResult":rejected}});
+        assert_eq!(
+            parse_receipt(&body.to_string(), &auth),
+            receipt(Some(FinalModeration::Rejected(rejected.to_string())))
+        );
+        for body in [
+            r#"{"moderationResult":{"moderationState":"Approved"},"response":{"assetId":42}}"#,
+            r#"{"response":{"assetId":42,"moderationResult":{"moderationState":"Pending"}}}"#,
+            r#"{"response":{"assetId":42,"moderationResult":{"moderationState":"UNKNOWN"}}}"#,
+        ] {
+            assert_eq!(parse_receipt(body, &auth), receipt(None));
+        }
+    }
 
     #[test]
     fn maps_image_and_mesh_upload_kinds() {

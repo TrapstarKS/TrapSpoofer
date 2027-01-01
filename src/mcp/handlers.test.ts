@@ -18,7 +18,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   useConfigStore.setState({ config: structuredClone(DEFAULT_APP_CONFIG), accountSecrets: {} });
   useSpooferStore.setState({ isSpoofing: false, isPreparingJob: false, isReplacing: false });
-  useSessionStore.setState({ autoApplyOverride: null, assets: [] });
+  useSessionStore.setState({ assets: [], owners: {} });
 });
 
 describe('MCP shared configuration and previews', () => {
@@ -140,6 +140,18 @@ describe('MCP shared configuration and previews', () => {
     });
   });
 
+  it('keeps autoPush local to the requested upload even when launch fails', async () => {
+    const launch = vi
+      .spyOn(spoofer, 'runSpoof')
+      .mockResolvedValueOnce({ ok: false, reason: 'busy', message: 'busy' })
+      .mockResolvedValueOnce({ ok: true, count: 1, warnings: [] });
+    const input = { assetIds: ['12345678'] };
+    await expect(handlers.spoof_assets({ ...input, autoPush: true })).rejects.toThrow('busy');
+    await handlers.spoof_assets(input);
+    expect(launch.mock.calls[0][0]?.autoApply).toBe(true);
+    expect(launch.mock.calls[1][0]?.autoApply).toBeUndefined();
+  });
+
   it('spoof and permission dry runs never invoke the backend or mutate job state', async () => {
     await expect(
       handlers.spoof_assets({ assetIds: ['12345678'], autoPush: true, dry_run: true }),
@@ -153,7 +165,6 @@ describe('MCP shared configuration and previews', () => {
       }),
     ).resolves.toMatchObject({ dry_run: true, count: 1, quotaEstimate: { uploads: 0 } });
     expect(invoke).not.toHaveBeenCalled();
-    expect(useSessionStore.getState().autoApplyOverride).toBeNull();
     expect(useSpooferStore.getState().isSpoofing).toBe(false);
   });
 
@@ -317,14 +328,106 @@ describe('MCP shared configuration and previews', () => {
     ).rejects.toThrow();
   });
 
+  it('publishes files and folders without a second file inspection', async () => {
+    const files = [{ path: '/assets/model.obj' }, { path: '/assets/audio.mp3' }];
+    const run = vi.spyOn(spoofer, 'runAssetAction').mockResolvedValue({ jobId: 'job', assets: 2 });
+    await handlers.publish_assets({ files, normalizeCenter: true });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ files, normalizeCenter: true }));
+
+    vi.mocked(invoke).mockResolvedValueOnce(files);
+    await handlers.publish_folder({ dir: '/assets', recursive: true });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('list_publish_folder', {
+      directory: '/assets',
+      assetType: null,
+      glob: null,
+      recursive: true,
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ files }));
+  });
+
+  it('keeps the session-only creator selected when folder listing started', async () => {
+    const config = structuredClone(DEFAULT_APP_CONFIG);
+    config.accounts = [
+      { id: '111', name: 'A', isDownloader: true, isUploader: false, uploadAuthMode: 'session' },
+      { id: '222', name: 'B', isDownloader: true, isUploader: true },
+    ];
+    config.spoofing.selectedUser = '111';
+    config.spoofing.selectedGroup = '333';
+    const cookie = 's'.repeat(60);
+    useConfigStore.setState({
+      config,
+      accountSecrets: {
+        '111': { cookie, groupApiKey: 'saved-key' },
+        '222': { cookie: 'b'.repeat(60), apiKey: 'other-key' },
+      },
+    });
+    vi.mocked(invoke).mockImplementationOnce(async () => {
+      useConfigStore
+        .getState()
+        .updateCategory('spoofing', { selectedUser: '222', selectedGroup: 'none' });
+      return [{ path: '/assets/file.png' }];
+    });
+    await expect(handlers.publish_folder({ dir: '/assets' })).resolves.toMatchObject({
+      destination: { profile: '111', groupId: '333' },
+    });
+    expect(invoke).toHaveBeenLastCalledWith('run_spoofer_action', {
+      data: expect.objectContaining({
+        cookie,
+        apiKey: '',
+        groupId: '333',
+        account: expect.objectContaining({ id: '111' }),
+      }),
+    });
+    expect(useConfigStore.getState().config.spoofing.selectedUser).toBe('222');
+  });
+
+  it('filters known owned assets consistently before quota checks for scanned and explicit IDs', async () => {
+    useConfigStore.getState().updateConfig('spoofing', 'selectedGroup', '123');
+    useSessionStore.setState({
+      assets: ['1', '2'].map((id) => ({
+        id,
+        name: id,
+        type: 'audio',
+        fromScript: false,
+        usages: [],
+      })),
+      owners: { '1': { creatorType: 'Group', creatorId: '123' } },
+    });
+    const launch = vi
+      .spyOn(spoofer, 'runSpoof')
+      .mockResolvedValue({ ok: true, count: 1, warnings: [] });
+    await expect(handlers.spoof_assets({ skipOwned: true, dry_run: true })).resolves.toMatchObject({
+      assetIds: ['2'],
+      skippedOwned: 1,
+      quotaEstimate: { audioUploads: 1 },
+    });
+    await handlers.spoof_assets({ assetIds: ['1', '2', '2'], skipOwned: true });
+    expect(launch).toHaveBeenCalledWith(
+      expect.objectContaining({ assetIds: ['2'], skipOwned: true }),
+    );
+  });
+
   it('rejects unrecognized or malformed inputs before writes', async () => {
+    const run = vi.spyOn(spoofer, 'runAssetAction');
     await expect(handlers.spoof_assets({ dry_run: 'false' })).rejects.toThrow();
     await expect(
       handlers.publish_assets({ files: [{ path: '/a.png' }], cookie: 'secret' }),
     ).rejects.toThrow();
     await expect(
+      handlers.publish_assets({ files: Array(1001).fill({ path: '/a.png' }) }),
+    ).rejects.toThrow();
+    await expect(
+      handlers.publish_assets({
+        files: [{ path: '/a.png' }],
+        grantPermissions: { enabled: true, subjectType: 'Group', ids: [] },
+      }),
+    ).rejects.toThrow();
+    await expect(
       handlers.grant_permissions({ assetIds: ['bad'], subjectType: 'Group', ids: ['3'] }),
     ).rejects.toThrow();
+    expect(run).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalled();
   });
 });
@@ -648,4 +751,56 @@ describe('MCP Studio scan progress', () => {
     expect(status.studio.sessions[0]).toMatchObject({ scanning: true, scannedInstances: 42 });
     useStudioSessionsStore.setState({ sessions: [], selectedSessionId: null });
   });
+});
+
+it('deduplicates failed permission targets and resumes files that still need mesh bounds', async () => {
+  const jobId = '68c62c9c-d841-4cb5-91ae-1cef9d51f507';
+  const grantPermissions = { enabled: true, subjectType: 'Group', ids: ['77'] };
+  const permission = { status: 'failed' };
+  const mesh = { path: '/part.obj', name: 'Part' };
+  vi.mocked(invoke).mockResolvedValueOnce([
+    {
+      id: jobId,
+      account: { id: '42' },
+      config: {
+        kind: 'publish',
+        publishFiles: [mesh, { path: '/a.png' }, { path: '/copy.png' }, { path: '/ok.png' }],
+        grantPermissions,
+        normalizeCenter: true,
+        groupId: '88',
+      },
+      assetResults: [
+        { id: mesh.path, success: false, meshId: '9', permission, meshMetadataError: 'Pending' },
+        { id: '/a.png', success: false, imageId: '5', permission },
+        { id: '/copy.png', success: false, imageId: '5', permission },
+        { id: '/ok.png', success: true, imageId: '6' },
+      ],
+    },
+  ]);
+  const run = vi.spyOn(spoofer, 'runAssetAction').mockResolvedValue({ jobId: 'retry', assets: 2 });
+  await handlers.retry_failed({ jobId });
+  expect(run).toHaveBeenCalledExactlyOnceWith({
+    files: [mesh],
+    assetIds: ['5'],
+    profile: '42',
+    groupId: '88',
+    normalizeCenter: true,
+    grantPermissions,
+  });
+});
+
+it('never substitutes current recipients for missing historical permission targets', async () => {
+  const jobId = '68c62c9c-d841-4cb5-91ae-1cef9d51f507';
+  vi.mocked(invoke).mockResolvedValueOnce([
+    {
+      id: jobId,
+      config: { kind: 'publish', publishFiles: [{ path: '/a.png' }] },
+      assetResults: [
+        { id: '/a.png', success: false, imageId: '5', permission: { status: 'failed' } },
+      ],
+    },
+  ]);
+  const run = vi.spyOn(spoofer, 'runAssetAction');
+  await expect(handlers.retry_failed({ jobId })).rejects.toThrow('permission recipients');
+  expect(run).not.toHaveBeenCalled();
 });

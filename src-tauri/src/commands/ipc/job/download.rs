@@ -257,7 +257,13 @@ pub async fn process_download_action(
                 .next()
             });
             async move {
-                let _permit = crate::commands::spoofer::acquire_adaptive_permit().await;
+                let _permit = tokio::select! {
+                    permit = crate::commands::spoofer::acquire_adaptive_permit() => permit,
+                    () = cancellation(job_id) => {
+                        record_result(app, job_id, total, &results, failed_result(&id, "cancelled", "Job cancelled before download"));
+                        return;
+                    }
+                };
                 let result = download_one(
                     app,
                     data,

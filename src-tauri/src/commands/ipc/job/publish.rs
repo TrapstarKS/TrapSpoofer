@@ -14,9 +14,10 @@ use crate::commands::spoofer::mesh::{
     needs_y_rotation, prepare_upload, roblox_version, MeshBounds, PreparedMesh,
 };
 use crate::commands::spoofer::permissions::{
-    permission_status, request_concurrency, sanitize_response, validate_permission_targets,
+    request_concurrency, sanitize_response, validate_permission_targets, PermissionSession,
 };
 use crate::commands::spoofer::publish_limit::{DELIVERY, METADATA, POLL, PUBLISH};
+use crate::commands::spoofer::upload::UploadJob;
 use crate::commands::spoofer::upload_auth::UploadAuth;
 use crate::commands::AnyValue;
 use base64::Engine;
@@ -608,10 +609,31 @@ fn asset_id_from_content(value: &str) -> Option<String> {
         .filter(|id| numeric_id(id))
 }
 
+async fn read_model_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    const LIMIT: usize = 100 * 1024 * 1024;
+    let size = response.content_length().unwrap_or(0);
+    if size > LIMIT as u64 {
+        return Err("Uploaded asset exceeds the download size limit".into());
+    }
+    // Compressed and chunked responses can omit Content-Length. Enforce the
+    // same limit while reading and avoid a second full-sized body allocation.
+    let mut bytes = Vec::with_capacity(size as usize);
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Could not read uploaded model")? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err("Uploaded asset exceeds the download size limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn download_asset_bytes(api: &Api<'_>, asset_id: &str) -> Result<Vec<u8>, String> {
     let use_key = api.cookie.trim().is_empty() && !api.api_key.trim().is_empty();
-    let auth =
-        UploadAuth::new(if use_key { Some(api.api_key) } else { None }, api.cookie, api.csrf)?;
+    let auth = UploadAuth::new(
+        if use_key { Some(api.api_key) } else { None },
+        api.cookie,
+        &api.current_csrf(),
+    )?;
     let client = &api.client;
     let url = api.url(if use_key {
         format!("https://apis.roblox.com/asset-delivery-api/v1/assetId/{asset_id}")
@@ -644,10 +666,7 @@ async fn download_asset_bytes(api: &Api<'_>, asset_id: &str) -> Result<Vec<u8>, 
             response.status().as_u16()
         ));
     };
-    if response.content_length().is_some_and(|size| size > 100 * 1024 * 1024) {
-        return Err("Uploaded asset exceeds the download size limit".into());
-    }
-    let mut bytes = response.bytes().await.map_err(|_| "Could not read uploaded model")?.to_vec();
+    let bytes = read_model_bytes(response).await?;
     if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
         let location = value
             .get("location")
@@ -672,15 +691,10 @@ async fn download_asset_bytes(api: &Api<'_>, asset_id: &str) -> Result<Vec<u8>, 
             .send()
             .await
             .map_err(|_| "Could not download uploaded Model")?;
-        if !response.status().is_success()
-            || response.content_length().is_some_and(|size| size > 100 * 1024 * 1024)
-        {
-            return Err("Uploaded Model download failed or exceeded its size limit".into());
+        if !response.status().is_success() {
+            return Err("Uploaded Model download failed".into());
         }
-        bytes = response.bytes().await.map_err(|_| "Could not read uploaded Model")?.to_vec();
-    }
-    if bytes.len() > 100 * 1024 * 1024 {
-        return Err("Uploaded asset exceeds the download size limit".into());
+        return read_model_bytes(response).await;
     }
     Ok(bytes)
 }
@@ -741,16 +755,24 @@ fn moderation_from_value(value: &Value) -> &'static str {
 
 /// Moderation state plus Roblox's raw moderation result when the asset was rejected.
 async fn wait_for_moderation(api: &Api<'_>, asset_id: &str) -> (String, Option<String>) {
-    let Ok(auth) = UploadAuth::new(Some(api.api_key), api.cookie, api.csrf) else {
+    let Ok(auth) = UploadAuth::new(Some(api.api_key), api.cookie, &api.current_csrf()) else {
         return ("pending".into(), None);
     };
     let client = &api.client;
     let prefix = api.url(auth.upload_url());
     for attempt in 0..5 {
+        // A later recheck can finish pending moderation. Never hold up an
+        // entire publish job while this optional GET is cooling down.
+        if api.metadata_limit.cooling_down() {
+            break;
+        }
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let Ok(permit) = api.acquire(&METADATA).await else { break };
+        if api.metadata_limit.cooling_down() {
+            break;
+        }
+        let Ok(permit) = api.acquire(api.metadata_limit).await else { break };
         let response = auth
             .apply(client.get(format!("{prefix}/{asset_id}")))
             .timeout(Duration::from_secs(8))
@@ -763,6 +785,7 @@ async fn wait_for_moderation(api: &Api<'_>, asset_id: &str) -> (String, Option<S
         if !response.status().is_success() {
             if response.status().as_u16() == 429 {
                 permit.throttled(response.headers(), attempt);
+                break;
             }
             if matches!(response.status().as_u16(), 401 | 403 | 404) {
                 break;
@@ -863,8 +886,8 @@ async fn run_publish_job(
     app_data: &Path,
 ) -> crate::error::Result<()> {
     let start = chrono::Utc::now();
-    let files = data.publish_files.clone().unwrap_or_default();
-    let permission_ids = data.permission_asset_ids.clone().unwrap_or_default();
+    let files = data.publish_files.as_deref().unwrap_or_default();
+    let permission_ids = data.permission_asset_ids.as_deref().unwrap_or_default();
     let total = files.len() + permission_ids.len();
     let logs = app_data.join("trapspoofer_logs");
     tokio::fs::create_dir_all(&logs).await?;
@@ -882,11 +905,11 @@ async fn run_publish_job(
     {
         return Err("Choose a creator account or group before publishing".into());
     }
-    let csrf = if cookie.is_empty() {
-        String::new()
-    } else {
-        crate::commands::auth::get_csrf_token(app.clone(), cookie.into()).await.unwrap_or_default()
-    };
+    let upload_job = UploadJob::new(&log_path, api_key, user_id.as_deref());
+    if !files.is_empty() {
+        let concurrency = data.publish_rate_limit.unwrap_or_default().concurrency.clamp(1, 32);
+        crate::commands::spoofer::configure_upload_concurrency(concurrency as usize);
+    }
     let cache_path = app_data.join("publish-cache.sqlite3");
     let staging = app_data.join("downloads").join("local-publish").join(job_id);
     let publisher = pipeline::Publisher {
@@ -895,13 +918,16 @@ async fn run_publish_job(
             client: crate::utils::get_http_client_with_proxy(data.proxy_url.as_deref()),
             cookie,
             api_key,
-            csrf: &csrf,
+            csrf: tokio::sync::OnceCell::new(),
+            upload_job,
+            permission_session: std::sync::OnceLock::new(),
             user_id: user_id.as_deref(),
             group_id: data.group_id.as_deref(),
             poll_interval_ms: data.operation_poll_interval_ms,
             job_id,
             create_limit: &PUBLISH,
             poll_limit: &POLL,
+            metadata_limit: &METADATA,
             #[cfg(test)]
             base_url: None,
             #[cfg(test)]
@@ -914,7 +940,7 @@ async fn run_publish_job(
     let mut completed = 0;
     let mut replacements = serde_json::Map::new();
     let (mut results, mut cancelled) = publisher
-        .run(&files, |result| {
+        .run(files, |result| {
             if result["success"] == true {
                 if let (Some(path), Some(new_id)) =
                     (result["path"].as_str(), result["newId"].as_str())
@@ -928,6 +954,7 @@ async fn run_publish_job(
         })
         .await;
     if !cancelled && !permission_ids.is_empty() {
+        let permissions = publisher.api.permissions();
         // Owned ids keep the spawned job future `Send`: a closure over `&String`
         // is not general enough once it sits inside `async_runtime::spawn`.
         let statuses = stream::iter(permission_ids.iter().cloned())
@@ -939,7 +966,7 @@ async fn run_publish_job(
                     return Some(json!({"status":"not_requested"}));
                 };
                 tokio::select! {
-                    result = tokio::time::timeout(Duration::from_secs(60), permission_status(app, &asset_id, grant, cookie, api_key)) => {
+                    result = tokio::time::timeout(Duration::from_secs(60), permissions.status(app, &asset_id, grant, None)) => {
                         Some(result.unwrap_or_else(|_| json!({"status":"failed","reason":"Permission grant timed out"})))
                     }
                     () = cancellation(job_id) => None,
@@ -979,14 +1006,17 @@ async fn run_publish_job(
     } else {
         "errored"
     };
+    let report = publisher.api.upload_job.finish();
     let history = json!({
         "id":job_id, "status":status, "startTime":start.to_rfc3339(), "endTime":end.to_rfc3339(),
+        "sessionUploadStats":report.stats, "uploadAuth":report.auth, "uploadLogPath":report.path,
         "durationMs":(end-start).num_milliseconds(), "logFilePath":log_path.to_string_lossy(),
         "account":creator_metadata(data.account.as_ref()), "group":creator_metadata(data.group.as_ref()),
         "assetResults":results,
         "config":{
             "kind":if files.is_empty() { "permissions" } else { "publish" },
             "publishFiles":files, "bundleMeshes":data.bundle_meshes,
+            "publishRateLimit":data.publish_rate_limit,
             "normalizeCenter":data.normalize_center.unwrap_or(false),
             "permissionAssetIds":permission_ids, "grantPermissions":data.grant_permissions,
             "groupId":data.group_id
@@ -1002,6 +1032,7 @@ async fn run_publish_job(
     }
     let _ = app.emit("spoofer-result",json!({
         "jobId":job_id, "success":success, "partial":!success && succeeded>0,
+        "sessionUploadStats":report.stats,
         "cancelled":cancelled, "assetResults":results, "replacements":replacements,
         "localPathReplacements":replacements, "output":format!("Processed {succeeded}/{total} assets"),
         "logFilePath":log_path.to_string_lossy()

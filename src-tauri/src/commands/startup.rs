@@ -156,7 +156,12 @@ pub async fn close_splashscreen(app: AppHandle) {
 }
 
 // Roblox Studio only exists on Windows and macOS; elsewhere the list stays empty.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+#[cfg(not(any(windows, target_os = "macos")))]
+const fn roblox_plugins_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn roblox_plugins_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 

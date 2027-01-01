@@ -23,6 +23,8 @@ pub(super) struct CachedUpload {
     pub node: Option<String>,
     pub meshes: Vec<ModelMesh>,
     pub rejected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moderation_text: Option<String>,
 }
 
 impl CachedUpload {

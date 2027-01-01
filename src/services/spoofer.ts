@@ -12,11 +12,12 @@ import {
   grantPermissionsSchema,
   permissionConfig,
 } from '../mcp/settings';
-import { useConfigStore } from '../stores/configStore';
+import { type AppConfig, useConfigStore } from '../stores/configStore';
 import { isOwnedBy, type SessionSource, useSessionStore } from '../stores/sessionStore';
 import {
   applyReplacements,
   jobEventQueue,
+  type JobTarget,
   type LastJobTarget,
   useSpooferStore,
 } from '../stores/spooferStore';
@@ -31,6 +32,7 @@ import {
   countJobResults,
   jobReplacements,
   mergeJobResults,
+  publishedAssetId,
   stageFromResult,
 } from '../utils/jobProgress';
 import {
@@ -40,7 +42,6 @@ import {
   normalizeId,
   type RobloxGroup,
   saveCachedGroups,
-  validateCookieProfile,
 } from '../utils/robloxProfiles';
 import { appendSpoofingLog } from '../utils/spoofingLogs';
 import { triggerStudioScan } from '../utils/studioScan';
@@ -305,40 +306,37 @@ export function getActiveTarget(
   options: { profile?: string; groupId?: string | null } = {},
 ): ActiveTarget {
   const { config, accountSecrets } = useConfigStore.getState();
-  const accountId = options.profile
-    ? findProfile(options.profile).id
-    : config.spoofing.selectedUser;
+  const selected = config.spoofing.selectedUser;
+  // A pinned active ID can also refer to a legacy session without a saved profile.
+  const account =
+    options.profile && options.profile !== selected
+      ? findProfile(options.profile)
+      : config.accounts.find((a) => a.id === selected);
+  const accountId = account?.id ?? selected;
   if (!accountId) throw new Error('Profile not found');
-  // Another profile never inherits the active profile's group: it may not belong to it.
-  const inheritedGroup =
-    accountId === config.spoofing.selectedUser ? config.spoofing.selectedGroup : 'none';
-  const s = {
-    ...config.spoofing,
-    selectedUser: accountId,
-    selectedGroup: options.groupId === undefined ? inheritedGroup : (options.groupId ?? 'none'),
-  };
-  const isGroup = s.selectedGroup !== 'none';
-  const secrets = accountSecrets[s.selectedUser] ?? {};
-  const auth = profileUploadAuth(config, accountSecrets, s.selectedUser, s.selectedGroup);
-  const account = config.accounts.find((a) => a.id === s.selectedUser);
-  const cachedUser = loadCachedUsers().find((u) => String(u.id) === s.selectedUser);
+  // Another profile never inherits the active profile's group.
+  const inheritedGroup = accountId === selected ? config.spoofing.selectedGroup : 'none';
+  const groupId = options.groupId === undefined ? inheritedGroup : (options.groupId ?? 'none');
+  const isGroup = groupId !== 'none';
+  const auth = profileUploadAuth(config, accountSecrets, accountId, groupId);
+  const cachedUser = account?.name
+    ? undefined
+    : loadCachedUsers().find((u) => String(u.id) === accountId);
   const group = isGroup
-    ? loadCachedGroups(s.selectedUser).find(
-        (g) => normalizeId(g.id) === normalizeId(s.selectedGroup),
-      )
+    ? loadCachedGroups(accountId).find((g) => normalizeId(g.id) === normalizeId(groupId))
     : undefined;
   return {
-    userId: s.selectedUser,
-    groupId: s.selectedGroup,
+    userId: accountId,
+    groupId,
     cookie: (
-      (accountId === config.spoofing.selectedUser ? s.cookie : '') ||
-      secrets.cookie ||
+      (accountId === config.spoofing.selectedUser ? config.spoofing.cookie : '') ||
+      accountSecrets[accountId]?.cookie ||
       ''
     ).trim(),
     apiKey: auth.apiKey,
     uploadAuthMethod: auth.method,
     accountName: account?.name || cachedUser?.displayName || cachedUser?.name || 'Sem perfil',
-    groupName: isGroup ? group?.name || `Grupo ${s.selectedGroup}` : null,
+    groupName: isGroup ? group?.name || `Grupo ${groupId}` : null,
   };
 }
 
@@ -482,6 +480,8 @@ export type RunResult =
     };
 
 export interface RunOptions {
+  /** An MCP override applies only to the job that requested it. */
+  autoApply?: boolean;
   jobId?: string;
   studioSessionId?: string;
   downloadPath?: string;
@@ -511,6 +511,100 @@ interface RetryContext {
   recovery: boolean;
 }
 
+function transferSettings(advanced: AppConfig['advanced']) {
+  return {
+    concurrent: advanced.concurrentSpoofing,
+    concurrentDownloading: advanced.concurrentDownloading,
+    maxConcurrency: advanced.maxConcurrency,
+    maxDownloadConcurrency: advanced.maxDownloadConcurrency,
+    operationPollIntervalMs: advanced.operationPollIntervalMs ?? 250,
+    proxyUrl: advanced.proxyUrl || null,
+  };
+}
+
+/** Retain the destination and job kind for retries without retaining credentials. */
+export function lastJobTarget(target: JobTarget | null): LastJobTarget | null {
+  if (!target) return null;
+  return {
+    studioSessionId: target.studioSessionId,
+    animationMode: target.animationMode,
+    kind: target.kind,
+    publishFiles: target.publishFiles,
+    studioPathMap: target.studioPathMap,
+    grantPermissions: target.grantPermissions,
+    userId: target.userId,
+    groupId: target.groupId,
+  };
+}
+
+function permissionAsset(id: string) {
+  return { id, name: `Asset ${id}`, type: 'permission' };
+}
+
+function queueJob(
+  jobId: string,
+  jobTarget: JobTarget,
+  assets: { id: string; name: string; type: string }[],
+  spoofingLogs: string[] = [],
+) {
+  const assetMetadataMap = Object.fromEntries(
+    assets.map(({ id, name, type }) => [id, { name, type }]),
+  );
+  // Publish one complete queue. Per-asset updates copy the entire status map each time.
+  useSpooferStore.setState({
+    studioPushError: null,
+    jobStatus: 'queued',
+    activeSpooferJobId: jobId,
+    isSpoofing: true,
+    isJobPaused: false,
+    spoofStartTime: Date.now(),
+    spoofProgress: 0,
+    spoofStatusText: '',
+    spoofCurrentCount: 0,
+    spoofTotalCount: assets.length,
+    assetMetadataMap,
+    lastJobStats: null,
+    sessionUploadPacing: null,
+    lastSessionUploadStats: null,
+    assetStatuses: Object.fromEntries(assets.map(({ id }) => [id, { stage: 'queued' as const }])),
+    spoofingLogs,
+    jobTarget,
+    lastJobSource: jobTarget.source,
+    lastJobTarget: jobTarget.previousResults ? lastJobTarget(jobTarget) : null,
+    lastAssetResults:
+      jobTarget.previousResults?.filter((r) => r.id && !Object.hasOwn(assetMetadataMap, r.id)) ??
+      [],
+  });
+}
+
+function failJobLaunch(jobId: string, message: string) {
+  const { activeSpooferJobId, assetMetadataMap, jobTarget } = useSpooferStore.getState();
+  if (activeSpooferJobId !== jobId) return;
+  const failures = Object.entries(assetMetadataMap).map(([id, metadata]) => ({
+    id,
+    ...metadata,
+    success: false,
+    errorReason: message,
+  }));
+  useSpooferStore.setState({
+    isSpoofing: false,
+    isJobPaused: false,
+    jobStatus: 'failed',
+    lastJobId: jobId,
+    activeSpooferJobId: null,
+    lastJobTarget: lastJobTarget(jobTarget),
+    jobTarget: null,
+    assetStatuses: Object.fromEntries(
+      failures.map(({ id }) => [id, { stage: 'error' as const, message }]),
+    ),
+    lastAssetResults: mergeJobResults(jobTarget?.previousResults ?? [], failures),
+    spoofStartTime: null,
+    spoofStatusText: message,
+    spoofCurrentCount: failures.length,
+    spoofProgress: 100,
+  });
+}
+
 type ApiKeyOwner = { ok: boolean; ownerUserId?: string | null; message?: string };
 
 export function parseAudioQuota(payload: unknown): { remaining: number; total: number } | null {
@@ -537,8 +631,9 @@ export function parseAudioQuota(payload: unknown): { remaining: number; total: n
   return { remaining: Math.max(0, total - usage), total };
 }
 
-export async function getAudioQuota(): Promise<{ remaining: number; total?: number } | null> {
-  const { cookie } = getActiveTarget();
+export async function getAudioQuota(
+  cookie = getActiveTarget().cookie,
+): Promise<{ remaining: number; total?: number } | null> {
   if (!cookie || !isTauriRuntime()) return null;
   try {
     const payload = await invoke<unknown>('fetch_audio_quota', { cookie, autoDetect: false });
@@ -610,8 +705,10 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
   }
   if (!downloadOnly) {
     try {
-      const profile = await validateCookieProfile(target.cookie);
-      if (String(profile.user.id) !== target.userId) {
+      // Verify the session on every launch. Profile details and avatars are
+      // refreshed by account management and are not required for publication.
+      const userId = await invoke<string>('get_authenticated_user_id', { cookie: target.cookie });
+      if (userId !== target.userId) {
         return {
           ok: false,
           reason: 'bad_cookie',
@@ -628,17 +725,15 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
     }
   }
 
-  const ids = Array.from(
-    new Set(
-      (
-        options.assetIds ??
-        session.assets
-          .filter((asset) => session.selected.has(asset.id) && session.typeFilter.has(asset.type))
-          .map((asset) => asset.id)
-      ).filter((id) => /^[1-9]\d{0,19}$/.test(id)),
-    ),
+  const ids = new Set(
+    (
+      options.assetIds ??
+      session.assets
+        .filter((asset) => session.selected.has(asset.id) && session.typeFilter.has(asset.type))
+        .map((asset) => asset.id)
+    ).filter((id) => /^[1-9]\d{0,19}$/.test(id)),
   );
-  if (ids.length === 0) {
+  if (ids.size === 0) {
     return {
       ok: false,
       reason: 'no_assets',
@@ -647,7 +742,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
   }
 
   const byId = new Map(session.assets.map((a) => [a.id, a]));
-  const payload = ids.map((id) => {
+  const payload = Array.from(ids, (id) => {
     const asset = byId.get(id);
     const override = options.assetTypes?.[id];
     const type =
@@ -663,7 +758,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
   if (!options.ignoreQuota && !downloadOnly) {
     const audioCount = payload.filter((p) => p.type === 'audio').length;
     if (audioCount > 0) {
-      const quota = await getAudioQuota();
+      const quota = await getAudioQuota(target.cookie);
       if (quota && audioCount > quota.remaining) {
         return {
           ok: false,
@@ -675,7 +770,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
     }
   }
 
-  if (!downloadOnly && target.apiKey.trim() && isTauriRuntime()) {
+  if (!downloadOnly && target.apiKey && isTauriRuntime()) {
     try {
       const owner = await invoke<ApiKeyOwner>('detect_opencloud_api_key_owner', {
         key: target.apiKey,
@@ -703,23 +798,21 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
   }
 
   const jobId = options.jobId ?? crypto.randomUUID();
-  useSpooferStore.setState({
-    studioPushError: null,
-    jobStatus: 'queued',
-    activeSpooferJobId: jobId,
-    assetStatuses: {},
-    lastAssetResults: retry?.results ?? [],
-    lastJobStats: null,
-    isJobPaused: false,
-    spoofStartTime: Date.now(),
-    lastJobTarget: retry?.target ?? null,
-    lastJobSource: source,
-    jobTarget: {
+  const permissionAssetIds =
+    !downloadOnly && options.permissionAssetIds?.length
+      ? [...new Set(options.permissionAssetIds)]
+      : undefined;
+  const queue = permissionAssetIds
+    ? [...payload, ...permissionAssetIds.filter((id) => !ids.has(id)).map(permissionAsset)]
+    : payload;
+  queueJob(
+    jobId,
+    {
       source,
       studioSessionId,
       animationMode,
       previousResults: retry?.results,
-      autoApply: !downloadOnly && (session.autoApplyOverride ?? config.general.autoApplyResults),
+      autoApply: !downloadOnly && (options.autoApply ?? config.general.autoApplyResults),
       userId: target.userId,
       groupId: target.groupId,
       cookie: target.cookie,
@@ -728,30 +821,13 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
       grantPermissions,
       kind: downloadOnly ? 'download' : 'spoof',
     },
-  });
-  useSessionStore.setState({ autoApplyOverride: null, lastFileWrite: null });
-  spoofer.setAssetMetadataMap(
-    Object.fromEntries([
-      ...payload.map((p) => [p.id, { name: p.name, type: p.type }]),
-      ...(options.permissionAssetIds ?? []).map((id) => [
-        id,
-        { name: `Asset ${id}`, type: 'permission' },
-      ]),
-    ]),
+    queue,
+    [
+      `[INFO] Job iniciado: ${queue.length} asset(s) -> ${target.groupName ?? target.accountName}\n`,
+      ...warnings.map((w) => `[WARN] ${w}\n`),
+    ],
   );
-  spoofer.setSpoofingLogs([
-    `[INFO] Job iniciado: ${payload.length} asset(s) -> ${target.groupName ?? target.accountName}\n`,
-    ...warnings.map((w) => `[WARN] ${w}\n`),
-  ]);
-  spoofer.setSpoofProgress(0);
-  spoofer.setIsSpoofing(true);
-  spoofer.setSpoofTotalCount(payload.length);
-  spoofer.setSpoofCurrentCount(0);
-  useSpooferStore.setState({
-    assetStatuses: Object.fromEntries(
-      payload.map((item) => [item.id, { stage: 'queued' as const, message: 'Na fila...' }]),
-    ),
-  });
+  useSessionStore.setState({ lastFileWrite: null });
 
   try {
     const cachedUser = loadCachedUsers().find((u) => String(u.id) === target.userId);
@@ -816,10 +892,7 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
         overwriteDownloads: options.overwriteDownloads ?? false,
         openDownloadFolder: options.openDownloadFolder ?? true,
         placeName: source?.label ?? null,
-        concurrent: adv.concurrentSpoofing,
-        concurrentDownloading: adv.concurrentDownloading,
-        maxConcurrency: adv.maxConcurrency,
-        maxDownloadConcurrency: adv.maxDownloadConcurrency,
+        ...transferSettings(adv),
         skipOwned: !downloadOnly && (options.skipOwned ?? adv.skipOwned),
         excludedUserIds: adv.excludedUserIds,
         excludedGroupIds: adv.excludedGroupIds,
@@ -829,41 +902,17 @@ async function startSpoof(options: RunOptions, retry?: RetryContext): Promise<Ru
         group,
         preserveMetadata: options.keepNameAndDescription ?? config.spoofing.preserveMetadata,
         grantPermissions,
-        permissionAssetIds: downloadOnly ? undefined : options.permissionAssetIds,
+        permissionAssetIds,
         enableArchiveRecovery:
           options.enableArchiveRecovery ?? retry?.recovery ?? adv.enableArchiveRecovery,
-        proxyUrl: adv.proxyUrl,
-        operationPollIntervalMs: adv.operationPollIntervalMs || 250,
         forcePlaceIds: forcePlaceIds || null,
         assetForcePlaceIds: Object.keys(forced).length ? forced : null,
       },
     });
-    return { ok: true, count: payload.length, warnings };
+    return { ok: true, count: queue.length, warnings };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (useSpooferStore.getState().activeSpooferJobId === jobId) {
-      useSpooferStore.setState({
-        isSpoofing: false,
-        jobStatus: 'failed',
-        lastJobId: jobId,
-        activeSpooferJobId: null,
-        jobTarget: null,
-        assetStatuses: Object.fromEntries(
-          payload.map((asset) => [asset.id, { stage: 'error', message }]),
-        ),
-        lastAssetResults: mergeJobResults(
-          retry?.results ?? [],
-          payload.map((asset) => ({
-            ...asset,
-            success: false,
-            errorReason: message,
-          })),
-        ),
-        spoofStartTime: null,
-        spoofCurrentCount: payload.length,
-        spoofProgress: 100,
-      });
-    }
+    failJobLaunch(jobId, message);
     logIsm('error', serviceText('launchFailed', { error: message }), true);
     return { ok: false, reason: 'launch_failed', message };
   }
@@ -1016,15 +1065,29 @@ async function retryFailedAssets(recovery: boolean): Promise<RunResult> {
     };
   }
   const results = state.lastAssetResults;
-  const failed = results.filter((result) => stageFromResult(result) === 'error');
   const assetTypes: Record<string, string> = {};
   const ids: string[] = [];
-  for (const r of failed) {
+  for (const r of results) {
+    // A failed grant or moderation review can make a completed upload an error.
+    // This retry path starts fresh uploads, so only failed transfers belong here.
+    if (
+      r.success !== false ||
+      r.cancelled ||
+      r.skipped ||
+      r.moderation ||
+      r.permission?.status === 'failed' ||
+      (r.type ?? r.assetType) === 'permission' ||
+      publishedAssetId(r)
+    )
+      continue;
     const id = String(r.id ?? '');
-    if (!/^\d{5,20}$/.test(id)) continue;
+    if (!/^[1-9]\d{0,19}$/.test(id)) continue;
     ids.push(id);
     const type = String(r.type || r.assetType || '');
     if (type) assetTypes[id] = type;
+  }
+  if (!ids.length || (state.lastJobTarget?.kind && state.lastJobTarget.kind !== 'spoof')) {
+    return { ok: false, reason: 'no_assets', message: serviceText('noAssets') };
   }
   return launchSpoof(
     { assetIds: ids, assetTypes, ignoreQuota: true },
@@ -1208,38 +1271,24 @@ export async function runAssetAction(
   );
   const files = options.files?.length ? options.files : undefined;
   const permissionIds = [...new Set(options.assetIds ?? [])];
-  const ids = [...(files?.map((file) => file.path) ?? []), ...permissionIds];
-  if (!ids.length) throw new Error(serviceText('noAssets'));
+  const queue = [
+    ...(files ?? []).map((file) => ({
+      id: file.path,
+      name: file.name ?? file.path,
+      type: file.type?.toLowerCase() ?? 'asset',
+    })),
+    ...permissionIds.map(permissionAsset),
+  ];
+  if (!queue.length) throw new Error(serviceText('noAssets'));
   const studioSessionId = options.pushToStudio
     ? requireStudioSession(options.studioSessionId)
     : null;
   const config = useConfigStore.getState().config;
   const jobId = crypto.randomUUID();
   const kind = files ? 'publish' : 'permissions';
-  const metadata = Object.fromEntries(
-    ids.map((id, index) => [
-      id,
-      {
-        name: files?.[index]?.name ?? id,
-        type: files?.[index]?.type?.toLowerCase() ?? 'asset',
-      },
-    ]),
-  );
-  useSpooferStore.setState({
-    studioPushError: null,
-    jobStatus: 'queued',
-    activeSpooferJobId: jobId,
-    isSpoofing: true,
-    isJobPaused: false,
-    spoofStartTime: Date.now(),
-    spoofProgress: 0,
-    spoofCurrentCount: 0,
-    spoofTotalCount: ids.length,
-    lastAssetResults: [],
-    assetStatuses: Object.fromEntries(ids.map((id) => [id, { stage: 'queued' as const }])),
-    assetMetadataMap: metadata,
-    spoofingLogs: [],
-    jobTarget: {
+  queueJob(
+    jobId,
+    {
       kind,
       publishFiles: files,
       grantPermissions,
@@ -1254,7 +1303,8 @@ export async function runAssetAction(
       apiKey: target.apiKey,
       permissions: permissionConfig(grantPermissions),
     },
-  });
+    queue,
+  );
   try {
     await invoke('run_spoofer_action', {
       data: {
@@ -1270,22 +1320,14 @@ export async function runAssetAction(
         groupId: target.groupId === 'none' ? null : target.groupId,
         account: { id: target.userId, name: target.accountName },
         group: target.groupId === 'none' ? null : { id: target.groupId, name: target.groupName },
-        proxyUrl: config.advanced.proxyUrl || null,
-        operationPollIntervalMs: config.advanced.operationPollIntervalMs,
+        ...transferSettings(config.advanced),
       },
     });
   } catch (error) {
-    useSpooferStore.setState({
-      isSpoofing: false,
-      jobStatus: 'failed',
-      lastJobId: jobId,
-      activeSpooferJobId: null,
-      jobTarget: null,
-      lastAssetResults: ids.map((id) => ({ id, success: false, errorReason: String(error) })),
-    });
+    failJobLaunch(jobId, String(error));
     throw error;
   }
-  return { jobId, assets: ids.length };
+  return { jobId, assets: queue.length };
 }
 
 export function localPathReplacements(

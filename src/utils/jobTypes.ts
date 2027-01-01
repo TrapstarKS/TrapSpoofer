@@ -1,3 +1,5 @@
+import type { SessionUploadStats } from '../types/tauriEvents';
+
 export interface SpoofJobAssetResult {
   id: string;
   type?: string;
@@ -63,8 +65,11 @@ export interface SpoofJob {
   account: { id: string; name: string; avatarUrl: string };
   group?: { id: string; name: string; iconUrl: string };
   assetResults: SpoofJobAssetResult[];
+  sessionUploadStats?: SessionUploadStats | null;
   config: SpoofJobConfig;
   logFilePath?: string;
+  uploadLogPath?: string | null;
+  uploadAuth?: 'session' | 'key' | null;
 }
 
 export interface PendingSpoofRetry {

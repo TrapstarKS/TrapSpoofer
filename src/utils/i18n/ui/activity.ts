@@ -17,6 +17,7 @@ export const en = {
     redoLabel: 'Redo from history',
     retryLabel: 'Retry from history',
     viewLog: 'Open log',
+    uploadLimits: 'Upload limits',
     delete: 'Delete',
     confirmDelete: 'Delete this history entry?',
     deleteDescription: 'This permanently removes the saved results for {name} from {date}.',
@@ -64,6 +65,7 @@ export const pt = {
     redoLabel: 'Refazer do histórico',
     retryLabel: 'Tentar de novo do histórico',
     viewLog: 'Abrir log',
+    uploadLimits: 'Cotas de upload',
     delete: 'Excluir',
     confirmDelete: 'Excluir esta entrada do histórico?',
     deleteDescription:

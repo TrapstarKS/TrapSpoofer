@@ -1,7 +1,11 @@
 import { create } from 'zustand';
 
 import type { GrantPermissions } from '../mcp/settings';
-import type { SpooferAssetResult } from '../types/tauriEvents';
+import type {
+  SessionUploadPacingPayload,
+  SessionUploadStats,
+  SpooferAssetResult,
+} from '../types/tauriEvents';
 
 export type AssetStage =
   | 'idle'
@@ -16,7 +20,7 @@ export type AssetStage =
   | 'done'
   | 'error'
   | 'skipped';
-import { createJobEventQueue, reduceJobEvents } from '../utils/jobProgress';
+import { countConfirmedUploads, createJobEventQueue, reduceJobEvents } from '../utils/jobProgress';
 import { notifyError } from '../utils/notifyError';
 import type { ParsedAssetRef, RbxInstance } from '../utils/robloxPlaceParser/types';
 import { appendSpoofingLog } from '../utils/spoofingLogs';
@@ -155,6 +159,8 @@ interface SpooferState {
 
   studioPushError: string | null;
   lastJobId: string | null;
+  lastSessionUploadStats: (SessionUploadStats & { jobId: string }) | null;
+  sessionUploadPacing: SessionUploadPacingPayload | null;
   activeSpooferJobId: string | null;
   setActiveSpooferJobId: (id: string | null) => void;
 
@@ -230,6 +236,18 @@ interface SpooferState {
 }
 
 const MAX_STORE_LOGS = 500;
+
+export function selectConfirmedUploads(state: SpooferState): number {
+  const kind = state.jobTarget?.kind;
+  if (
+    !state.isSpoofing ||
+    !state.activeSpooferJobId ||
+    kind === 'permissions' ||
+    kind === 'download'
+  )
+    return 0;
+  return countConfirmedUploads(state);
+}
 
 const loadSavedReplacements = (): Record<string, string> => {
   try {
@@ -381,6 +399,8 @@ export const useSpooferStore = create<SpooferState>((set) => ({
 
   studioPushError: null,
   lastJobId: null,
+  lastSessionUploadStats: null,
+  sessionUploadPacing: null,
   activeSpooferJobId: null,
   setActiveSpooferJobId: (id) => set({ activeSpooferJobId: id }),
 
@@ -438,9 +458,11 @@ export const useSpooferStore = create<SpooferState>((set) => ({
 
   assetStatuses: {},
   setAssetStatus: (assetId, status) =>
-    set((state) => ({
-      assetStatuses: { ...state.assetStatuses, [assetId]: status },
-    })),
+    set((state) => {
+      const current = state.assetStatuses[assetId];
+      if (current?.stage === status.stage && current.message === status.message) return state;
+      return { assetStatuses: { ...state.assetStatuses, [assetId]: status } };
+    }),
   clearAssetStatuses: () => set({ assetStatuses: {} }),
 
   toast: null,

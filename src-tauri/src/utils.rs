@@ -242,64 +242,58 @@ const fn system_proxy() -> Option<String> {
     None
 }
 
+fn http_date_seconds(value: &str) -> Option<u64> {
+    chrono::DateTime::parse_from_rfc2822(value).ok()?.timestamp().try_into().ok()
+}
+
+/// Milliseconds before the next request. Only a 429 without a usable deadline
+/// gets a synthetic backoff. Callers pass a zero-based retry count.
 #[must_use]
-pub fn extract_retry_after(response: &reqwest::Response, attempt: Option<u32>) -> Option<u64> {
-    let mut needs_wait = false;
+pub fn extract_retry_after(response: &Response, attempt: Option<u32>) -> Option<u64> {
+    let header = |name: &str| response.headers().get(name)?.to_str().ok().map(str::trim);
+    // Use the server's clock for absolute deadlines when available.
+    let now = || {
+        header("date")
+            .and_then(http_date_seconds)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp().try_into().unwrap_or_default())
+    };
+    // Bound pathological inputs before converting to milliseconds. Real
+    // server waits can exceed the two-minute cap on synthetic backoff.
+    let delay_ms = |seconds: u64| (seconds > 0).then_some(seconds.min(86_400) * 1000);
 
-    if let Some(remaining) = response.headers().get("x-ratelimit-remaining") {
-        if let Ok(rem_str) = remaining.to_str() {
-            if rem_str.parse::<i64>().is_ok_and(|n| n < 2) {
-                needs_wait = true;
-            }
+    // A successful response can also tell us when to poll an operation.
+    if let Some(value) = header("retry-after") {
+        let seconds = value
+            .parse::<u64>()
+            .ok()
+            .or_else(|| http_date_seconds(value).map(|deadline| deadline.saturating_sub(now())));
+        if let Some(ms) = seconds.and_then(delay_ms) {
+            return Some(ms);
         }
     }
 
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        needs_wait = true;
+    let throttled = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
+    let exhausted = header("x-ratelimit-remaining")
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|remaining| remaining <= 0);
+    if !throttled && !exhausted {
+        return None;
     }
 
-    if needs_wait {
-        const MAX_RETRY_AFTER_MS: u64 = 120_000;
-
-        if let Some(reset) = response.headers().get("x-ratelimit-reset") {
-            if let Ok(reset_str) = reset.to_str() {
-                if let Ok(reset_secs) = reset_str.parse::<u64>() {
-                    if let Ok(now) =
-                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    {
-                        let now_secs = now.as_secs();
-                        if reset_secs > now_secs {
-                            let ms = (reset_secs - now_secs).saturating_mul(1000);
-                            return Some(ms.min(MAX_RETRY_AFTER_MS));
-                        }
-
-                        return None;
-                    }
-                }
-            }
+    if let Some(reset) = header("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok()) {
+        // Roblox reports seconds remaining. Keep support for ten-digit
+        // Unix timestamps from endpoints using absolute reset times.
+        let seconds = if reset >= 1_000_000_000 { reset.saturating_sub(now()) } else { reset };
+        if let Some(ms) = delay_ms(seconds) {
+            return Some(ms);
         }
-
-        if let Some(retry) = response.headers().get("retry-after") {
-            if let Ok(retry_str) = retry.to_str() {
-                if let Ok(retry_secs) = retry_str.parse::<u64>() {
-                    if retry_secs == 0 {
-                        return None;
-                    }
-                    let ms = retry_secs.saturating_mul(1000);
-                    return Some(ms.min(MAX_RETRY_AFTER_MS));
-                }
-            }
-        }
-
-        let attempt = attempt.unwrap_or(1);
-        let base_ms = 30_000.0;
-        let exp_ms = base_ms * (1.5_f64).powi(attempt.saturating_sub(1) as i32);
-        let capped = exp_ms.min(120_000.0) as u64;
-        let jitter = rand::random::<u64>() % 2000;
-        return Some(capped + jitter);
     }
 
-    None
+    throttled.then(|| {
+        // Leave room for jitter even when repeated throttling hits the cap.
+        let base_ms = (2_000_u64 << attempt.unwrap_or(0).min(6)).min(96_000);
+        base_ms + rand::random_range(0..=base_ms / 4)
+    })
 }
 
 #[must_use]
@@ -462,6 +456,68 @@ fn extract_human_error_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response_with_headers(status: u16, headers: &[(&str, &str)]) -> Response {
+        let mut builder = axum::http::Response::builder().status(status);
+        for &(name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        Response::from(builder.body("").expect("test response"))
+    }
+
+    #[test]
+    fn retry_after_takes_priority_including_on_pending_operations() {
+        for status in [200, 202, 429, 503] {
+            let response = response_with_headers(
+                status,
+                &[("retry-after", " 180 "), ("x-ratelimit-reset", "10")],
+            );
+            assert_eq!(extract_retry_after(&response, None), Some(180_000));
+        }
+    }
+
+    #[test]
+    fn absolute_retry_deadlines_use_the_response_clock() {
+        let date = ("date", "Sun, 02 Oct 2016 14:44:11 GMT");
+        let response =
+            response_with_headers(503, &[date, ("retry-after", "Sun, 02 Oct 2016 14:44:22 GMT")]);
+        assert_eq!(extract_retry_after(&response, None), Some(11_000));
+
+        let response = response_with_headers(429, &[date, ("x-ratelimit-reset", "1475419460")]);
+        assert_eq!(extract_retry_after(&response, None), Some(9_000));
+    }
+
+    #[test]
+    fn roblox_reset_is_relative_and_applies_only_to_exhausted_quota_or_429() {
+        let reset = ("x-ratelimit-reset", "20");
+        for (remaining, expected) in [("1", None), ("0", Some(20_000))] {
+            let response =
+                response_with_headers(200, &[("x-ratelimit-remaining", remaining), reset]);
+            assert_eq!(extract_retry_after(&response, None), expected);
+        }
+        let response = response_with_headers(200, &[("x-ratelimit-remaining", "0")]);
+        assert_eq!(extract_retry_after(&response, None), None);
+        let date = ("date", "Sun, 02 Oct 2016 14:45:00 GMT");
+        for invalid in ["0", "invalid", "Sun, 02 Oct 2016 14:44:11 GMT"] {
+            let response = response_with_headers(429, &[date, ("retry-after", invalid), reset]);
+            assert_eq!(extract_retry_after(&response, None), Some(20_000));
+        }
+    }
+
+    #[test]
+    fn missing_deadlines_back_off_only_on_429_and_stay_bounded() {
+        let response = response_with_headers(503, &[]);
+        assert_eq!(extract_retry_after(&response, None), None);
+        let response = response_with_headers(429, &[("x-ratelimit-reset", "0")]);
+        for (attempt, range) in
+            [(0, 2_000..=2_500), (1, 4_000..=5_000), (u32::MAX, 96_000..=120_000)]
+        {
+            let delay = extract_retry_after(&response, Some(attempt)).expect("429 backoff");
+            assert!(range.contains(&delay));
+        }
+        let response = response_with_headers(429, &[("retry-after", "18446744073709551615")]);
+        assert_eq!(extract_retry_after(&response, None), Some(86_400_000));
+    }
 
     #[test]
     fn test_sanitize_filename() {

@@ -104,7 +104,19 @@ Asset owners are cached on disk for seven days, up to 50,000 entries. Successful
 
 **Optional API keys:** Personal and group uploads can use the validated Roblox session. In Accounts or the Send step, **Use Roblox session, even with saved keys** keeps the profile's keys saved while excluding them from uploads. With this option off, a group upload uses the saved group key, then the personal key if there is no group key, then the session if neither key is available. Personal uploads never use the group key. The authentication notice shows the exact method selected and the required creator permissions. A rejected key can be replaced, cleared, or left saved while using session mode.
 
-API keys do not guarantee shorter upload times. Both paths are subject to Roblox request limits and asset processing. Rate-limit notices report the actual authentication method and retry wait; the app does not invent a speed penalty for publishing without a key.
+**Upload speed.** The running panel shows confirmed uploads per second since the job started, including pauses and processing time. It excludes cache hits, skipped items, downloads, permission-only work and failed results. The app logs the create quota when Roblox returns it. A quota without an explicit time window is shown without a requests-per-second estimate.
+
+**Automatic session pacing.** The first upload supplies the initial feedback. No extra test assets are created. The running panel distinguishes the target in POSTs per second from confirmed uploads per second. For an explicit short window, the scheduler aims for 99% of the most restrictive reported rate. The app-wide creation limit still applies to every attempt, including retries. The default is 100 attempts per rolling minute, configurable up to 120. A short burst can exceed that average and then pause. It also accounts for remaining capacity, resets, concurrent requests and retries. A long usage quota is enforced as a count. Recent pacing information stays in memory for five idle minutes per signed-in account. Credentials and receipts are never stored in this cache.
+
+When the service omits the window length, the app shows an estimate, starts conservatively and increases its target only after sustained successful uploads. An HTTP 429 pauses the queue and reduces the target before a gradual recovery. [Roblox may apply additional limits](https://create.roblox.com/docs/cloud/reference/rate-limits), so throttling remains possible. Existing concurrency settings still cap simultaneous transfers.
+
+**Session measurements.** Choose **Use Roblox session, even with saved keys** and publish an ordinary batch of your own assets. Expand the job in **History** to see the number of create attempts, accepted receipts, confirmed IDs, HTTP 429 responses and quotas reported by Roblox. Confirmations are counted when a new POST returns a valid asset ID or its operation completes. Cache hits, previously accepted operations, status checks and permission grants do not count. The upload average uses the time from the first POST to the last upload response or confirmation, so it can differ from the whole-job rate. The peak counts confirmations in a sliding second. The best rolling minute appears only after 60 seconds of upload observations. Neither measurement establishes the server's maximum.
+
+**Upload limits** opens a separate local text file for the job. Each create response, including retries, contributes one JSON line with only `auth` (`session` or `key`), `status`, `limit`, `remaining` and `reset`. Unavailable values are null. A numeric limit with an explicit `w` window can be converted to average requests per second. The reset countdown alone does not specify the window length. The session queue accounts for outstanding uploads against the remaining allowance and waits for a reset when necessary. A cache-only job produces no response file. Older history entries keep their original authentication information, if any. The normal 30-day log cleanup applies. Share only the separate upload limits file when troubleshooting quotas.
+
+The [Roblox Assets API](https://create.roblox.com/docs/cloud/reference/features/assets.md) lists 120 create requests per minute (2/s on average) and 300 operation checks per minute (5/s) per Open Cloud key owner and per IP. [Keys with the same owner share a quota](https://create.roblox.com/docs/cloud/reference/rate-limits). Three checks per asset would limit sustained throughput to about 1.67 assets/s before retries. Short batches can finish faster. The session route has no published equivalent in that reference.
+
+The app budgets creates and operation checks separately across jobs. Uploads through either authentication method respect server cooldowns. Local publishing prepares up to four files at a time. Once a file has an operation receipt, processing can continue without holding a creation slot. After a conflict, connection loss or server error, check Creator Hub before manually resubmitting an uncertain upload.
 
 **Native animation clips:** Settings → Upload behavior lets you update the Animation ID normally, replace the Animation with its editable KeyframeSequence/CurveAnimation, or add that native clip as its parent while retaining the Animation. The Studio plugin downloads the original clip through AnimationClipProvider, preserves its keyframes/curves and playback metadata, and leaves the original instance intact if loading fails. The clip format is preserved, not converted. Normal ID replacement is the default. Game code that expects an Animation at the original path must be adapted when using either native clip mode. File mode continues to update IDs only.
 
@@ -183,11 +195,17 @@ The job history survives restarts. To reset development data explicitly, run
 | `bun run rust:test`    | Run the Rust tests                           |
 | `bun run bump [patch]` | Bump the version everywhere before a release |
 
+### Measuring upload throughput
+
+Run `cargo test --manifest-path src-tauri/Cargo.toml --lib local_upload_throughput -- --ignored --nocapture` on a machine with the native build prerequisites. The benchmark runs the local publishing queue, file staging and SQLite receipt cache against a loopback server. For each concurrency setting (1, 2 and 4), it reports the median of three batches of 32 synthetic 64 KiB files. The server waits 40 ms per POST and responds with a unique ID and approval. This measures the local pipeline. To measure sustained Roblox throughput, use ordinary authorized jobs over multiple minute windows with similar file sizes, authentication and types.
+
 </details>
 
 ### Releasing
 
 Run `bun run bump` and `bun run check`, commit the version changes and tag the commit with the matching `vX.Y.Z` tag. Push `main` and the tag to GitLab. The tag starts the Windows x64 and macOS Apple Silicon builds. Once both succeed, CI publishes the installers, Studio plugin and signed updater artifacts and refreshes `latest.json`. Run `node --test scripts/updater-manifest.node.mjs` to validate the manifest generator.
+
+To publish directly from the protected default branch, start a GitLab API pipeline on that branch with the full reviewed commit SHA as the `release_sha` input. The build uses the same jobs and signing configuration. The publish job verifies the branch has not moved and the version is untagged, then creates the release and its tag at that SHA. Ordinary branch pushes do not publish.
 
 ---
 

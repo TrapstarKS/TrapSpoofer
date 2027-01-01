@@ -15,7 +15,7 @@ import {
 import * as spoofer from '../services/spoofer';
 import * as studioAccounts from '../services/studioAccounts';
 import { useConfigStore } from '../stores/configStore';
-import { useSessionStore } from '../stores/sessionStore';
+import { isOwnedBy, useSessionStore } from '../stores/sessionStore';
 import { useSpooferStore } from '../stores/spooferStore';
 import { type StudioSession, useStudioSessionsStore } from '../stores/studioSessionsStore';
 import type { PublishFileInspection, SpooferJobStatus } from '../types/bindings';
@@ -356,7 +356,10 @@ function safeDestination(options: { profile?: string; groupId?: string | null } 
   };
 }
 
-async function publishAssets(request: z.infer<typeof publishSchema>) {
+async function publishAssets(
+  request: z.infer<typeof publishSchema>,
+  destination = safeDestination(request),
+) {
   const { assetType, ...input } = {
     ...request,
     // A per-file type wins; otherwise the call-wide assetType must match each file.
@@ -364,7 +367,6 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
       file.type || !request.assetType ? file : { ...file, type: request.assetType },
     ),
   };
-  const destination = safeDestination(input);
   const hasMesh = input.files.some((file) =>
     file.type ? file.type === 'Mesh' : /\.(mesh|fbx|obj|gltf|glb)$/i.test(file.path),
   );
@@ -374,6 +376,7 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
           'Use meshId from get_job for MeshPart.MeshId. Multi-mesh GLBs return meshes with name, meshId and textureId per node. The assetId identifies the Model. In Studio, render the original and published meshes from the front on clones with the same size and rotation. Draco vertices alone cannot verify orientation.',
       }
     : {};
+  // The publisher already validates, hashes and prepares each file as it goes.
   if (input.dry_run) {
     const files = await invoke<PublishFileInspection[]>('inspect_publish_files', {
       files: input.files,
@@ -428,7 +431,13 @@ async function publishAssets(request: z.infer<typeof publishSchema>) {
   }
   return {
     started: true,
-    ...(await spoofer.runAssetAction({ ...input, studioPathMap })),
+    // A folder listing or Studio scan can outlive the active profile selection.
+    ...(await spoofer.runAssetAction({
+      ...input,
+      profile: destination.profile,
+      groupId: destination.groupId,
+      studioPathMap,
+    })),
     destination,
     ...guidance,
     next: 'Call get_job with jobId and waitSeconds for moderation, assetId, meshes, meshId, imageId, permission results and pathMappings.',
@@ -676,18 +685,18 @@ export const handlers: Record<string, ToolHandler> = {
       })
       .strict()
       .parse(args);
-    const { assets } = useSessionStore.getState();
-    const skipOwned = input.skipOwned ?? getSettings().skipOwned;
+    const { assets, owners } = useSessionStore.getState();
+    const { advanced, spoofing } = useConfigStore.getState().config;
+    const skipOwned = input.skipOwned ?? advanced.skipOwned;
     const types = new Set(toTypes(input.types) ?? ['animation', 'audio']);
     const ids = [
-      ...new Set(
-        input.assetIds ??
-          assets
-            .filter((a) => types.has(a.type) && (!skipOwned || spoofer.ownershipOf(a.id) !== true))
-            .map((a) => a.id),
-      ),
+      ...new Set(input.assetIds ?? assets.filter((a) => types.has(a.type)).map((a) => a.id)),
     ];
-    const selected = ids.filter((id) => !skipOwned || spoofer.ownershipOf(id) !== true);
+    const selected = skipOwned
+      ? ids.filter(
+          (id) => isOwnedBy(owners[id], spoofing.selectedUser, spoofing.selectedGroup) !== true,
+        )
+      : ids;
     if (input.dry_run) {
       const byId = new Map(assets.map((asset) => [asset.id, asset.type]));
       return {
@@ -709,9 +718,9 @@ export const handlers: Record<string, ToolHandler> = {
         },
       };
     }
-    useSessionStore.setState({ autoApplyOverride: input.autoPush ?? null });
     const result = await spoofer.runSpoof({
-      assetIds: ids,
+      autoApply: input.autoPush,
+      assetIds: selected,
       ignoreQuota: false,
       skipOwned: input.skipOwned,
       keepNameAndDescription: input.keepNameAndDescription,
@@ -740,6 +749,7 @@ export const handlers: Record<string, ToolHandler> = {
       })
       .strict()
       .parse(args);
+    const destination = safeDestination(input);
     const files = await invoke<spoofer.AssetActionOptions['files']>('list_publish_folder', {
       directory: input.dir,
       recursive: input.recursive,
@@ -747,7 +757,7 @@ export const handlers: Record<string, ToolHandler> = {
       assetType: input.assetType ?? null,
     });
     const { dir: _dir, recursive: _recursive, glob: _glob, ...options } = input;
-    return publishAssets({ ...options, files: files ?? [] });
+    return publishAssets({ ...options, files: files ?? [] }, destination);
   },
 
   async grant_permissions(args) {
@@ -949,31 +959,34 @@ export const handlers: Record<string, ToolHandler> = {
         'Repeat download_assets with the same outputDir to retry downloads, or export_scene_bundle with a new outputDir for a fresh capture.',
       );
     }
-    const account = job.account as { id?: string } | undefined;
+    const account = job.account as { id?: string | number } | undefined;
+    const profile = account?.id == null ? undefined : String(account.id);
     const groupId = typeof config.groupId === 'string' ? config.groupId : null;
     const grant = config.grantPermissions
       ? grantPermissionsSchema.parse(config.grantPermissions)
       : undefined;
-    const failedGrants = new Set<string>();
+    const permissionTargets = new Set<string>();
     const uploadFailures: SpooferAssetResult[] = [];
     for (const result of failed) {
-      const id =
-        result.meshId ??
-        result.imageId ??
-        result.newId ??
-        (config.kind === 'permissions' ? result.id : undefined);
+      const permissionOnly = config.kind === 'permissions' || result.type === 'permission';
+      const permissionFailed = permissionOnly || result.permission?.status === 'failed';
+      const uploadedId = result.meshId ?? result.imageId ?? result.newId;
+      const targetId = permissionOnly ? (uploadedId ?? result.assetId ?? result.id) : uploadedId;
+      if (permissionFailed && !grant?.enabled)
+        throw new Error('This historical job does not contain its permission recipients');
       if (result.permission?.status === 'failed' && result.permission.failedAssetIds?.length) {
-        for (const meshId of result.permission.failedAssetIds) failedGrants.add(meshId);
-      } else if (id && (result.permission?.status === 'failed' || config.kind === 'permissions')) {
-        failedGrants.add(id);
+        for (const meshId of result.permission.failedAssetIds) permissionTargets.add(meshId);
+      } else if (permissionFailed && targetId && !result.meshMetadataError) {
+        permissionTargets.add(targetId);
       } else {
+        // A mesh with missing bounds still needs to resume its cached upload.
         uploadFailures.push(result);
       }
     }
-    const permissionIds = [...failedGrants];
+    const permissionIds = [...permissionTargets];
     if (config.kind === 'publish') {
       const files = (config.publishFiles ?? []) as NonNullable<spoofer.AssetActionOptions['files']>;
-      const paths = new Set(uploadFailures.map((result) => result.id));
+      const paths = new Set(uploadFailures.map((result) => result.path ?? result.id));
       return {
         started: true,
         ...(await spoofer.runAssetAction({
@@ -983,26 +996,25 @@ export const handlers: Record<string, ToolHandler> = {
             ? { bundleMeshes: bundleMeshesSchema.parse(config.bundleMeshes) }
             : {}),
           assetIds: permissionIds,
-          profile: account?.id,
+          profile,
           groupId,
           grantPermissions: grant,
         })),
       };
     }
     if (config.kind === 'permissions' || !uploadFailures.length) {
-      if (!grant) throw new Error('This historical job does not contain its permission recipients');
       return {
         started: true,
         ...(await spoofer.runAssetAction({
           assetIds: permissionIds,
-          profile: account?.id,
+          profile,
           groupId,
           grantPermissions: grant,
         })),
       };
     }
-    useSessionStore.setState({ autoApplyOverride: false });
     const result = await spoofer.runSpoof({
+      autoApply: false,
       assetIds: uploadFailures
         .filter((r) => !r.success)
         .map((r) => r.id!)
@@ -1011,7 +1023,7 @@ export const handlers: Record<string, ToolHandler> = {
       assetTypes: Object.fromEntries(
         uploadFailures.map((r) => [r.id, r.type ?? r.assetType ?? 'animation']),
       ),
-      profile: account?.id,
+      profile,
       groupId,
       grantPermissions: grant,
       enableArchiveRecovery: true,

@@ -24,6 +24,8 @@ struct Local {
     description: String,
     nodes: Vec<String>,
     receipt: CachedUpload,
+    /// Only the completed create or poll response can skip this run's GET.
+    approved: bool,
     staged: Option<TempPath>,
     size: usize,
     result: Value,
@@ -113,7 +115,9 @@ impl Publisher<'_> {
         let staged = if receipt.occupied() {
             None
         } else {
-            Some(stage_file(&source, bytes, self.staging).await?)
+            let (staged, ()) =
+                tokio::join!(stage_file(&source, bytes, self.staging), self.api.initial_csrf(),);
+            Some(staged?)
         };
         Ok(Local {
             index,
@@ -123,6 +127,7 @@ impl Publisher<'_> {
             description: file.description.unwrap_or_default(),
             nodes: local.nodes,
             receipt,
+            approved: false,
             staged,
             size,
             result,
@@ -267,11 +272,13 @@ impl Publisher<'_> {
             Failure::Uncertain(error) | Failure::Technical(error) | Failure::Definite(error) => {
                 (error, false)
             }
-            Failure::Rejected { reason, asset_id } => {
-                if let Some(id) = asset_id {
-                    for item in &mut batch {
+            Failure::Rejected { reason, asset_id, moderation_text } => {
+                for item in &mut batch {
+                    if let Some(id) = &asset_id {
                         item.receipt.asset_id = Some(id.clone());
                     }
+                    item.result["moderationText"] = json!(moderation_text);
+                    item.receipt.moderation_text.clone_from(&moderation_text);
                 }
                 (reason, true)
             }
@@ -315,6 +322,7 @@ impl Publisher<'_> {
             return Err(Failure::Rejected {
                 reason: reason.clone(),
                 asset_id: first.asset_id.clone(),
+                moderation_text: first.moderation_text.clone(),
             });
         }
         if first.asset_id.is_some() {
@@ -323,7 +331,9 @@ impl Publisher<'_> {
         if first.uncertain && first.operation_path.is_none() {
             return Err(Failure::Uncertain("An earlier upload has an uncertain outcome and no operation ID. Check Creator Hub before retrying to avoid a duplicate".into()));
         }
-        if first.operation_path.is_none() {
+        let new_upload = first.operation_path.is_none();
+        let mut initial_delay = None;
+        if new_upload {
             let combined = if batch.len() > 1 {
                 Some(self.combine(batch).await?)
             } else {
@@ -355,8 +365,14 @@ impl Publisher<'_> {
                 .await?;
             for item in batch.iter_mut() {
                 match &accepted {
-                    Accepted::Asset(id) => item.receipt.asset_id = Some(id.clone()),
-                    Accepted::Operation(path) => item.receipt.operation_path = Some(path.clone()),
+                    Accepted::Asset(asset) => {
+                        item.receipt.asset_id = Some(asset.id.clone());
+                        item.approved = asset.approved;
+                    }
+                    Accepted::Operation { path, initial_delay: delay } => {
+                        item.receipt.operation_path = Some(path.clone());
+                        initial_delay = *delay;
+                    }
                 }
             }
             self.save(batch).map_err(Failure::Uncertain)?;
@@ -370,11 +386,11 @@ impl Publisher<'_> {
         if let Some(operation) = batch[0].receipt.operation_path.as_deref() {
             let poll = tokio::time::timeout(
                 Duration::from_secs(PUBLISH_STAGE_TIMEOUT_SECS),
-                self.api.poll(operation),
+                self.api.poll(operation, initial_delay),
             )
             .await;
-            let id = match poll {
-                Ok(Ok(id)) => id,
+            let asset = match poll {
+                Ok(Ok(asset)) => asset,
                 Ok(Err(failure)) => {
                     if matches!(failure, Failure::Technical(_) | Failure::Definite(_)) {
                         // Only a definitive terminal failure invalidates this receipt.
@@ -392,10 +408,16 @@ impl Publisher<'_> {
                 }
             };
             for item in batch.iter_mut() {
-                item.receipt.asset_id = Some(id.clone());
+                item.receipt.asset_id = Some(asset.id.clone());
+                item.approved = asset.approved;
                 item.receipt.uncertain = false;
             }
             self.save(batch).map_err(Failure::Uncertain)?;
+        }
+        // An accepted bundle is one creation even when several input files
+        // share it. Never count a cached asset or an operation from a prior job.
+        if new_upload {
+            self.api.upload_job.confirmed();
         }
         Ok(())
     }
@@ -461,7 +483,11 @@ impl Publisher<'_> {
             }
             super::super::state::mark_progress(self.api.job_id);
         }
-        let (moderation, raw) = wait_for_moderation(&self.api, &id).await;
+        let (moderation, raw) = if first.approved {
+            ("approved".to_owned(), None)
+        } else {
+            wait_for_moderation(&self.api, &id).await
+        };
         for item in batch.iter_mut() {
             item.result["assetId"] = json!(id);
             item.result["moderation"] = json!(moderation);
@@ -471,6 +497,7 @@ impl Publisher<'_> {
             for item in batch.iter_mut() {
                 let reason = "Roblox moderation rejected this asset";
                 item.receipt.rejected = Some(reason.into());
+                item.receipt.moderation_text.clone_from(&raw);
                 item.result["errorReason"] = json!(reason);
             }
             self.save(batch)?;
@@ -584,8 +611,7 @@ impl Publisher<'_> {
         };
         let statuses = stream::iter(ids)
             .map(|id| async move {
-                let status =
-                    permission_status(app, &id, grant, self.api.cookie, self.api.api_key).await;
+                let status = self.api.permissions().status(app, &id, grant, None).await;
                 (id, status)
             })
             .buffered(request_concurrency())

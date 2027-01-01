@@ -20,6 +20,9 @@ pub enum AppError {
 
     #[error("{0}")]
     Custom(String),
+
+    #[error("{0}")]
+    UploadAuthorization(String),
 }
 
 impl From<&str> for AppError {

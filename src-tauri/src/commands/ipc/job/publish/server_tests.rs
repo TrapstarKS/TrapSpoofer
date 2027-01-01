@@ -2,7 +2,7 @@
 //! loopback. No Roblox account, Studio session or Tauri runtime is needed.
 use super::http::Api;
 use super::pipeline::Publisher;
-use super::{PublishFile, SpooferActionRequest};
+use super::{PublishFile, SpooferActionRequest, UploadJob};
 use crate::commands::spoofer::{
     mesh::{bundle_glbs, convert_to_glb, glb_node_names, orientation_tests::binary_mesh},
     publish_limit::Limiter,
@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 
+#[path = "benchmark.rs"]
+mod benchmark;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
@@ -34,6 +37,9 @@ enum Mode {
     SplitPoll,
     Interrupt,
     Benchmark,
+    FastBenchmark,
+    Session,
+    MetadataLimited,
 }
 
 #[derive(Default)]
@@ -41,6 +47,7 @@ struct Log {
     posts: Vec<(Vec<String>, Instant)>,
     accepted: HashMap<u32, Vec<String>>,
     polls: HashMap<String, usize>,
+    metadata_checks: usize,
     creating: usize,
     polling: usize,
     max_creating: usize,
@@ -84,7 +91,12 @@ fn payload(body: &[u8]) -> Vec<String> {
 }
 
 async fn create(State(server): State<Arc<Service>>, headers: HeaderMap, body: Bytes) -> Response {
-    assert_eq!(headers["x-api-key"], "test-key");
+    if server.mode == Mode::Session {
+        assert!(!headers.contains_key("x-api-key"));
+        assert!(headers.contains_key("cookie"));
+    } else {
+        assert_eq!(headers["x-api-key"], "test-key");
+    }
     let names = payload(&body);
     let id = {
         let mut log = server.log.lock().expect("log");
@@ -117,11 +129,15 @@ async fn create(State(server): State<Arc<Service>>, headers: HeaderMap, body: By
     };
     match server.mode {
         Mode::Benchmark => sleep(Duration::from_millis(100)).await,
-        Mode::Parallel => sleep(Duration::from_millis(40)).await,
+        Mode::FastBenchmark | Mode::Parallel => sleep(Duration::from_millis(40)).await,
         Mode::Network if names[0] == "lost" => sleep(Duration::from_secs(2)).await,
         _ => {}
     }
     server.log.lock().expect("log").creating -= 1;
+    if server.mode == Mode::FastBenchmark || (server.mode == Mode::Session && names[0] == "inline")
+    {
+        return Json(json!({"done":true,"response":{"assetId":id,"moderationResult":{"moderationState":"Approved"}}})).into_response();
+    }
     if server.mode == Mode::Network && names[0] == "known" {
         return (
             StatusCode::REQUEST_TIMEOUT,
@@ -167,6 +183,9 @@ async fn poll(State(server): State<Arc<Service>>, Path(id): Path<u32>) -> Respon
     if server.mode == Mode::RejectInline {
         return Json(json!({"done":true, "response":{"assetId":id, "moderationResult":{"moderationState":"MODERATION_STATE_DENIED"}}})).into_response();
     }
+    if server.mode == Mode::Session {
+        return Json(json!({"done":true,"response":{"assetId":id,"moderationResult":{"moderationState":"MODERATION_STATE_APPROVED"}}})).into_response();
+    }
     if server.mode == Mode::RejectPoll {
         return Json(json!({"done":true, "error":{"message":"GLB rejected by moderation"}}))
             .into_response();
@@ -178,12 +197,16 @@ async fn poll(State(server): State<Arc<Service>>, Path(id): Path<u32>) -> Respon
     Json(json!({"done":true,"response":{"assetId":id.to_string()}})).into_response()
 }
 
-async fn metadata(State(server): State<Arc<Service>>) -> Json<Value> {
+async fn metadata(State(server): State<Arc<Service>>) -> Response {
+    server.log.lock().expect("log").metadata_checks += 1;
+    if server.mode == Mode::MetadataLimited {
+        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")]).into_response();
+    }
     if server.mode == Mode::Benchmark {
         sleep(Duration::from_millis(300)).await;
     }
     let state = if server.mode == Mode::RejectModeration { "Rejected" } else { "Approved" };
-    Json(json!({"moderationResult":{"moderationState":state}}))
+    Json(json!({"moderationResult":{"moderationState":state}})).into_response()
 }
 
 async fn delivery(State(server): State<Arc<Service>>, Path(id): Path<u32>) -> Vec<u8> {
@@ -216,6 +239,7 @@ struct Fixture {
     client: reqwest::Client,
     create_limit: Limiter,
     poll_limit: Limiter,
+    metadata_limit: Limiter,
     data: SpooferActionRequest,
 }
 
@@ -230,6 +254,9 @@ impl Fixture {
             .route("/assets/v1/assets", post(create))
             .route("/assets/v1/operations/:id", get(poll))
             .route("/assets/v1/assets/:id", get(metadata))
+            .route("/assets/user-auth/v1/assets", post(create))
+            .route("/assets/user-auth/v1/operations/:id", get(poll))
+            .route("/assets/user-auth/v1/assets/:id", get(metadata))
             .route("/asset-delivery-api/v1/assetId/:id", get(delivery))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -246,24 +273,33 @@ impl Fixture {
             client: reqwest::Client::builder().no_proxy().build().expect("client"),
             create_limit: Limiter::new(concurrency, 100),
             poll_limit: Limiter::new(concurrency, 300),
+            metadata_limit: Limiter::new(8, 600),
             data: serde_json::from_value(options).expect("options"),
         }
     }
 
     fn publisher(&self) -> Publisher<'_> {
+        let (cookie, api_key) = if self.state.mode == Mode::Session {
+            ("synthetic-session", "")
+        } else {
+            ("", "test-key")
+        };
         Publisher {
             api: Api {
                 app: None,
                 client: self.client.clone(),
-                cookie: "",
-                api_key: "test-key",
-                csrf: "",
+                cookie,
+                api_key,
+                csrf: tokio::sync::OnceCell::new(),
+                upload_job: UploadJob::new(&self.root.path().join("test.log"), api_key, None),
+                permission_session: std::sync::OnceLock::new(),
                 user_id: Some("123"),
                 group_id: None,
                 poll_interval_ms: Some(100),
                 job_id: "test",
                 create_limit: &self.create_limit,
                 poll_limit: &self.poll_limit,
+                metadata_limit: &self.metadata_limit,
                 base_url: Some(self.url.clone()),
                 timeout: (self.state.mode == Mode::Network).then_some(Duration::from_millis(400)),
             },
@@ -305,6 +341,47 @@ impl Fixture {
         }
         results
     }
+}
+
+#[tokio::test]
+async fn session_counts_new_creations_once_and_reuses_explicit_moderation() {
+    let fixture = Fixture::new(Mode::Session, json!({})).await;
+    let files = [fixture.image("inline"), fixture.image("polled"), fixture.image("inline")];
+    let publisher = fixture.publisher();
+    let (results, cancelled) = publisher.run(&files, |_| {}).await;
+    assert!(!cancelled);
+    assert!(
+        results.iter().all(|r| r["success"] == true && r["moderation"] == "approved"),
+        "{results:?}"
+    );
+    assert_eq!(results[2]["cacheHit"], true);
+    let report = publisher.api.upload_job.finish();
+    assert_eq!(json!(report.auth), "session");
+    let stats = json!(report.stats);
+    assert_eq!(stats["attempts"], 2);
+    assert_eq!(stats["accepted"], 2);
+    assert_eq!(stats["confirmed"], 2);
+    assert_eq!(fixture.state.log.lock().expect("log").metadata_checks, 0);
+    let cached = fixture.publisher();
+    let (results, _) = cached.run(&files, |_| {}).await;
+    assert!(results.iter().all(|r| r["cacheHit"] == true));
+    assert!(cached.api.upload_job.finish().stats.is_none());
+    let log = fixture.state.log.lock().expect("log");
+    assert_eq!(log.posts.len(), 2);
+    assert_eq!(log.metadata_checks, 2);
+}
+
+#[tokio::test]
+async fn limited_moderation_stays_pending_without_blocking_other_uploads() {
+    let fixture = Fixture::new(Mode::MetadataLimited, json!({})).await;
+    for name in ["a", "b"] {
+        let results = fixture.run(&[fixture.image(name)]).await;
+        assert_eq!(results[0]["moderation"], "pending");
+        assert_eq!(results[0]["success"], true);
+    }
+    let log = fixture.state.log.lock().expect("log");
+    assert_eq!(log.posts.len(), 2);
+    assert_eq!(log.metadata_checks, 1);
 }
 
 #[tokio::test]
@@ -474,6 +551,9 @@ async fn moderation_rejection_never_splits_or_reuploads_the_bundle() {
             let results = fixture.run(&files).await;
             if matches!(mode, Mode::RejectInline | Mode::RejectModeration) {
                 assert!(results.iter().all(|r| r["assetId"] == "1001"));
+                assert!(results.iter().all(|r| r["moderationText"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("moderationState"))));
             }
             assert!(
                 results.iter().all(|r| r["success"] == false && r["moderation"] == "rejected"),

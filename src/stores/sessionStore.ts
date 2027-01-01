@@ -44,8 +44,6 @@ interface SessionState {
   scanProgress: { scanned: number; total: number; service: string } | null;
   lastFileWrite: FileWriteResult | null;
   mcpActivity: McpActivity[];
-  /** One-shot override of config.general.autoApplyResults for the next job (MCP). */
-  autoApplyOverride: boolean | null;
 
   setSource: (source: SessionSource | null, assets: SpoofAsset[]) => void;
   addManualAssets: (assets: SpoofAsset[]) => void;
@@ -74,7 +72,6 @@ export const useSessionStore = create<SessionState>((set) => ({
   scanProgress: null,
   lastFileWrite: null,
   mcpActivity: [],
-  autoApplyOverride: null,
 
   setSource: (source, assets) =>
     set({

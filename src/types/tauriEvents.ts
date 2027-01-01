@@ -64,6 +64,24 @@ export type SpooferAssetResult = {
   reason?: string;
 };
 
+export type SessionUploadPacingPayload = {
+  jobId: string;
+  mode: 'learning' | 'reported' | 'estimated' | 'cooldown';
+  targetPerSecond: number | null;
+};
+
+export type SessionUploadStats = {
+  attempts: number;
+  accepted: number;
+  confirmed: number;
+  throttled: number;
+  observedSeconds?: number;
+  peakConfirmedPerSecond: number;
+  bestConfirmedPerSecond60s: number | null;
+  limits: { requests: number; windowSeconds: number }[];
+  unspecifiedLimit?: number | null;
+};
+
 export type SpooferResultPayload = {
   jobId?: string;
   success?: boolean;
@@ -75,6 +93,7 @@ export type SpooferResultPayload = {
   results?: SpooferAssetResult[];
   replacements?: Record<string, string>;
   keyframe_warnings?: number;
+  sessionUploadStats?: SessionUploadStats | null;
 };
 
 export type SpooferStartedPayload = {

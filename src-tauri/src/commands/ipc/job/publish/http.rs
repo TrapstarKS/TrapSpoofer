@@ -1,9 +1,10 @@
 //! Local publishes separate acceptance from processing so that the caller can
 //! durably record the operation before doing any more network I/O.
-use super::{moderation_from_value, numeric_id, wait_if_paused};
+use super::{moderation_from_value, numeric_id, wait_if_paused, PermissionSession, UploadJob};
 use crate::commands::spoofer::{
     permissions::sanitize_response,
     publish_limit::{Limiter, Permit},
+    upload::acquire_create,
     upload_auth::UploadAuth,
 };
 use crate::utils::{check_for_roblosecurity_update, extract_human_error, sanitize_filename};
@@ -18,13 +19,16 @@ pub(super) struct Api<'a> {
     pub client: reqwest::Client,
     pub cookie: &'a str,
     pub api_key: &'a str,
-    pub csrf: &'a str,
+    pub csrf: tokio::sync::OnceCell<String>,
+    pub upload_job: std::sync::Arc<UploadJob>,
+    pub permission_session: std::sync::OnceLock<PermissionSession<'a>>,
     pub user_id: Option<&'a str>,
     pub group_id: Option<&'a str>,
     pub poll_interval_ms: Option<u32>,
     pub job_id: &'a str,
     pub create_limit: &'a Limiter,
     pub poll_limit: &'a Limiter,
+    pub metadata_limit: &'a Limiter,
     #[cfg(test)]
     pub base_url: Option<String>,
     #[cfg(test)]
@@ -32,9 +36,15 @@ pub(super) struct Api<'a> {
 }
 
 #[derive(Debug)]
+pub(super) struct Created {
+    pub id: String,
+    pub approved: bool,
+}
+
+#[derive(Debug)]
 pub(super) enum Accepted {
-    Asset(String),
-    Operation(String),
+    Asset(Created),
+    Operation { path: String, initial_delay: Option<Duration> },
 }
 
 #[derive(Debug)]
@@ -44,6 +54,7 @@ pub(super) enum Failure {
     Rejected {
         reason: String,
         asset_id: Option<String>,
+        moderation_text: Option<String>,
     },
     Definite(String),
     /// Keep the saved operation (if any) or the in-flight marker.
@@ -97,7 +108,32 @@ async fn envelope(response: reqwest::Response) -> Value {
     }
 }
 
-impl Api<'_> {
+impl<'a> Api<'a> {
+    // Cached files and resumed operations only need GETs. Fetch a token
+    // once per session job while its first new payload is being staged.
+    pub(super) async fn initial_csrf(&self) {
+        self.csrf
+            .get_or_init(|| async {
+                let Some(app) = self.app else { return String::new() };
+                if self.cookie.trim().is_empty() || !self.api_key.trim().is_empty() {
+                    return String::new();
+                }
+                crate::commands::auth::get_csrf_token(app.clone(), self.cookie.into())
+                    .await
+                    .unwrap_or_default()
+            })
+            .await;
+    }
+
+    pub(super) fn current_csrf(&self) -> String {
+        self.upload_job.current_csrf(self.csrf.get().map_or("", String::as_str))
+    }
+
+    pub(super) fn permissions(&self) -> &PermissionSession<'a> {
+        self.permission_session
+            .get_or_init(|| PermissionSession::new(self.cookie, self.api_key, &self.current_csrf()))
+    }
+
     #[cfg(not(test))]
     pub(super) const fn url(&self, url: String) -> String {
         url
@@ -127,7 +163,7 @@ impl Api<'_> {
         Ok(())
     }
 
-    pub(super) async fn acquire<'a>(&self, limiter: &'a Limiter) -> Result<Permit<'a>, String> {
+    pub(super) async fn acquire<'b>(&self, limiter: &'b Limiter) -> Result<Permit<'b>, String> {
         loop {
             self.ready().await?;
             let permit = limiter.acquire().await;
@@ -178,6 +214,7 @@ impl Api<'_> {
             return Failure::Rejected {
                 reason: format!("Roblox moderation rejected this asset: {reason}"),
                 asset_id: asset_id(value),
+                moderation_text: Some(reason),
             };
         }
         let restricted = contains(&[
@@ -217,23 +254,36 @@ impl Api<'_> {
         Failure::Definite(format!("Roblox upload failed: {reason}"))
     }
 
-    fn completed(&self, value: &Value) -> Result<Option<String>, Failure> {
-        if moderation_from_value(value) == "rejected"
-            || moderation_from_value(&value["response"]) == "rejected"
+    fn completed(&self, value: &Value) -> Result<Option<Created>, Failure> {
+        let asset = value.get("response").unwrap_or(value);
+        if let Some(rejected) =
+            [asset, value].into_iter().find(|v| moderation_from_value(v) == "rejected")
         {
             return Err(Failure::Rejected {
                 reason: "Roblox moderation rejected this asset".into(),
                 asset_id: asset_id(value),
+                moderation_text: rejected.get("moderationResult").map(Value::to_string),
             });
         }
         if value["done"] == false {
             return Ok(None);
         }
-        if let Some(id) = asset_id(value) {
-            return Ok(Some(id));
+        if !value["error"].is_null() || !asset["error"].is_null() {
+            let error = if value["error"].is_null() { asset } else { value };
+            let failure = self.error(error, None);
+            // An ambiguous response carrying an ID must never cause a bundle
+            // split or another create attempt.
+            if matches!(failure, Failure::Rejected { .. })
+                || (value["done"] == true && asset_id(value).is_none())
+            {
+                return Err(failure);
+            }
+            return Err(upload_unknown("Conflicting upload response"));
         }
-        if value["done"] == true && !value["error"].is_null() {
-            return Err(self.error(value, None));
+        if let Some(id) = asset_id(value) {
+            // Approval is only authoritative on the exact asset carrying
+            // this ID. An outer operation's status cannot approve an asset.
+            return Ok(Some(Created { id, approved: moderation_from_value(asset) == "approved" }));
         }
         Ok(None)
     }
@@ -246,7 +296,7 @@ impl Api<'_> {
         kind: &str,
         before_send: impl Fn(bool) -> Result<(), String>,
     ) -> Result<Accepted, Failure> {
-        let mut auth = UploadAuth::new(Some(self.api_key), self.cookie, self.csrf)
+        let mut auth = UploadAuth::new(Some(self.api_key), self.cookie, &self.current_csrf())
             .map_err(Failure::Definite)?;
         let creator = match (self.group_id, self.user_id) {
             (Some(id), _) if numeric_id(id) => json!({"groupId": id}),
@@ -285,16 +335,25 @@ impl Api<'_> {
                 .map_err(|_| Failure::Definite("Invalid upload MIME type".into()))?;
             let form =
                 multipart::Form::new().text("request", metadata.clone()).part("fileContent", part);
+            let mut permit = acquire_create(
+                self.app,
+                self.app.map(|_| self.job_id),
+                Some(&self.upload_job),
+                &mut auth,
+                self.create_limit,
+            )
+            .await
+            .ok_or_else(|| Failure::Definite("Job cancelled before upload".into()))?;
             let request = auth
                 .apply(self.client.post(&url))
                 .timeout(self.timeout(60))
                 .multipart(form)
                 .build()
                 .map_err(|_| Failure::Definite("Invalid upload request".into()))?;
-            let permit = self.acquire(self.create_limit).await.map_err(Failure::Definite)?;
             // A failed reservation may mean another job already owns this
             // receipt. Never clear that job's in-flight marker on our way out.
             before_send(true).map_err(Failure::Uncertain)?;
+            permit.sent();
             let response = self.client.execute(request).await.map_err(|error| {
                 upload_unknown(if error.is_timeout() {
                     "Upload timed out"
@@ -305,10 +364,10 @@ impl Api<'_> {
             if let (Some(app), UploadAuth::Cookie { .. }) = (self.app, &auth) {
                 check_for_roblosecurity_update(app, &response, self.cookie);
             }
-            permit.observe(response.headers());
+            let retry_ms = permit.observe(&response, throttles);
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let delay = permit.throttled(response.headers(), throttles);
+                let delay = Duration::from_millis(retry_ms.unwrap_or(2_000));
                 self.rate_notice("upload", &auth, delay);
                 before_send(false).map_err(Failure::Uncertain)?;
                 throttles += 1;
@@ -319,14 +378,14 @@ impl Api<'_> {
                 }
                 continue;
             }
-            if csrf_retries < 2 && auth.refresh_csrf(&response) {
+            if csrf_retries < 2 && self.upload_job.refresh_csrf(&mut auth, &response) {
                 before_send(false).map_err(Failure::Uncertain)?;
                 csrf_retries += 1;
                 continue;
             }
             let result = self.receipt(&auth, response).await;
-            if status.is_success() {
-                permit.succeeded();
+            if result.is_ok() {
+                permit.accepted();
             }
             if matches!(result, Err(Failure::Definite(_) | Failure::Technical(_))) {
                 before_send(false).map_err(Failure::Uncertain)?;
@@ -341,25 +400,37 @@ impl Api<'_> {
         response: reqwest::Response,
     ) -> Result<Accepted, Failure> {
         let status = response.status();
+        let initial_delay = if response.headers().contains_key("retry-after") {
+            crate::utils::extract_retry_after(&response, None).map(Duration::from_millis)
+        } else {
+            None
+        };
         let location = ["operation-location", "location"].iter().find_map(|&header| {
             operation_path(auth, response.headers().get(header)?.to_str().ok()?)
         });
         if matches!(status.as_u16(), 202 | 408 | 504) {
             if let Some(path) = location {
-                return Ok(Accepted::Operation(path));
+                return Ok(Accepted::Operation { path, initial_delay });
             }
         }
         let value = envelope(response).await;
         if status.is_success() {
-            if let Some(id) = self.completed(&value)? {
-                return Ok(Accepted::Asset(id));
+            if let Some(asset) = self.completed(&value)? {
+                return Ok(Accepted::Asset(asset));
             }
         }
         // Even a timeout or truncated body can carry an operation receipt.
-        if let Some(path) =
-            value["path"].as_str().and_then(|path| operation_path(auth, path)).or(location)
+        if let Some(path) = value["path"]
+            .as_str()
+            .and_then(|path| operation_path(auth, path))
+            .or_else(|| {
+                value["operationId"]
+                    .as_str()
+                    .and_then(|id| operation_path(auth, &format!("operations/{id}")))
+            })
+            .or(location)
         {
-            return Ok(Accepted::Operation(path));
+            return Ok(Accepted::Operation { path, initial_delay });
         }
         let code = status.as_u16();
         if status.is_client_error() && !matches!(code, 408 | 409) {
@@ -372,16 +443,28 @@ impl Api<'_> {
         Err(upload_unknown(&format!("No upload receipt from Roblox (HTTP {status})")))
     }
 
-    pub(super) async fn poll(&self, path: &str) -> Result<String, Failure> {
-        let mut auth = UploadAuth::new(Some(self.api_key), self.cookie, self.csrf)
+    pub(super) async fn poll(
+        &self,
+        path: &str,
+        initial_delay: Option<Duration>,
+    ) -> Result<Created, Failure> {
+        let mut auth = UploadAuth::new(Some(self.api_key), self.cookie, &self.current_csrf())
             .map_err(Failure::Uncertain)?;
         let url = self.url(auth.operation_url(path).map_err(Failure::Uncertain)?);
         let interval = u64::from(self.poll_interval_ms.unwrap_or(250).clamp(100, 2000));
         let mut throttles = 0;
+        let mut delay = initial_delay.unwrap_or_default();
         for attempt in 0..150 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(interval)).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
+            delay = Duration::from_millis(interval.max(if attempt >= 30 {
+                1500
+            } else if attempt >= 10 {
+                500
+            } else {
+                100
+            }));
             let permit = self.acquire(self.poll_limit).await.map_err(Failure::Uncertain)?;
             let Ok(response) =
                 auth.apply(self.client.get(&url)).timeout(self.timeout(15)).send().await
@@ -395,6 +478,9 @@ impl Api<'_> {
                 self.rate_notice("operation polling", &auth, delay);
                 throttles += 1;
                 continue;
+            }
+            if let Some(ms) = crate::utils::extract_retry_after(&response, None) {
+                delay = delay.max(Duration::from_millis(ms));
             }
             if auth.refresh_csrf(&response)
                 || status.is_server_error()
@@ -418,8 +504,8 @@ impl Api<'_> {
             let Ok(value) = response.json::<Value>().await else { continue };
             permit.succeeded();
             throttles = 0;
-            if let Some(id) = self.completed(&value)? {
-                return Ok(id);
+            if let Some(asset) = self.completed(&value)? {
+                return Ok(asset);
             }
         }
         Err(Failure::Uncertain(
@@ -431,7 +517,7 @@ impl Api<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::spoofer::publish_limit::{POLL, PUBLISH};
+    use crate::commands::spoofer::publish_limit::{METADATA, POLL, PUBLISH};
 
     #[test]
     fn operation_locations_are_validated_before_being_saved() {
@@ -452,13 +538,16 @@ mod tests {
             client: reqwest::Client::new(),
             cookie: "",
             api_key: "synthetic-key",
-            csrf: "",
+            csrf: tokio::sync::OnceCell::new(),
+            upload_job: UploadJob::new(Path::new("test.log"), "synthetic-key", None),
+            permission_session: std::sync::OnceLock::new(),
             user_id: Some("12"),
             group_id: None,
             job_id: "test",
             poll_interval_ms: None,
             create_limit: &PUBLISH,
             poll_limit: &POLL,
+            metadata_limit: &METADATA,
             base_url: None,
             timeout: None,
         };
@@ -484,11 +573,20 @@ mod tests {
             "moderationState":"MODERATION_STATE_DENIED"
         }}});
         assert!(matches!(api.completed(&rejected), Err(Failure::Rejected { .. })));
-        assert_eq!(
-            api.completed(&json!({"done": true, "response":{"assetId": 12}}))
-                .expect("asset")
-                .as_deref(),
-            Some("12")
-        );
+        for value in [
+            json!({"done": true, "response":{"assetId": 12}}),
+            json!({"moderationResult":{"moderationState":"Approved"}, "response":{"assetId":12}}),
+            json!({"response":{"assetId":12,"moderationResult":{"moderationState":"Reviewing"}}}),
+        ] {
+            let created = api.completed(&value).expect("success").expect("asset");
+            assert_eq!(created.id, "12");
+            assert!(!created.approved);
+        }
+        assert!(matches!(
+            api.completed(
+                &json!({"done":true, "response":{"assetId":12, "error":{"message":"Invalid GLB"}}})
+            ),
+            Err(Failure::Uncertain(_))
+        ));
     }
 }

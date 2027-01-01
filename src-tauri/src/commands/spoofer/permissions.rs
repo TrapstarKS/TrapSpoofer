@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::Emitter;
 
@@ -177,6 +178,24 @@ fn backoff_ms(attempt: u32, retry_after: Option<u64>) -> u64 {
 /// Prefix of errors that exhausted 429 retries; callers map it to RATE_LIMITED.
 pub const RATE_LIMITED_PREFIX: &str = "RATE_LIMITED";
 
+#[derive(Default)]
+struct PermissionCsrf(Mutex<String>);
+
+impl PermissionCsrf {
+    fn current(&self) -> String {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn refresh(&self, sent: &str, token: &str) -> bool {
+        let mut current = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A concurrent request may already have refreshed this job's token.
+        if current.as_str() == sent && !token.is_empty() && token != sent {
+            token.clone_into(&mut current);
+        }
+        current.as_str() != sent
+    }
+}
+
 async fn request_with_retry(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -184,14 +203,16 @@ async fn request_with_retry(
     body: Option<&Value>,
     cookie: Option<&str>,
     api_key: Option<&str>,
-    csrf: &mut String,
+    csrf: &PermissionCsrf,
 ) -> Result<Value, String> {
     let attempts = MAX_ATTEMPTS.load(Ordering::Relaxed).max(1);
     for attempt in 0..attempts {
         let last = attempt + 1 == attempts;
         let slot = acquire_slot().await;
-        let mut builder = authenticated(client.request(method.clone(), url), cookie, api_key, csrf)
-            .timeout(Duration::from_secs(30));
+        let sent_csrf = csrf.current();
+        let mut builder =
+            authenticated(client.request(method.clone(), url), cookie, api_key, &sent_csrf)
+                .timeout(Duration::from_secs(30));
         if let Some(body) = body {
             builder = builder.header("content-type", "application/json-patch+json").json(body);
         }
@@ -214,16 +235,13 @@ async fn request_with_retry(
         let status = response.status();
         if status == reqwest::StatusCode::FORBIDDEN
             && api_key.filter(|key| !key.is_empty()).is_none()
-        {
-            if let Some(token) = response
+            && response
                 .headers()
                 .get("x-csrf-token")
                 .and_then(|value| value.to_str().ok())
-                .filter(|token| *token != csrf.as_str())
-            {
-                *csrf = token.to_owned();
-                continue;
-            }
+                .is_some_and(|token| csrf.refresh(&sent_csrf, token))
+        {
+            continue;
         }
         let retry_after = crate::utils::extract_retry_after(&response, Some(attempt));
         let throttled = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
@@ -295,47 +313,136 @@ pub async fn batch_grant_asset_permissions(
     app: tauri::AppHandle,
     req: BatchGrantPermissionsRequest,
 ) -> crate::error::Result<BatchGrantPermissionsResponse> {
-    validate_permission_targets(&req.subject_type, &req.subject_ids)?;
-    if req.action != "Use" {
+    let session = PermissionSession::new(
+        req.cookie.as_deref().unwrap_or_default(),
+        req.api_key.as_deref().unwrap_or_default(),
+        "",
+    );
+    grant_permissions(
+        &app,
+        &session,
+        &req.asset_ids,
+        &req.subject_type,
+        &req.subject_ids,
+        &req.action,
+        None,
+    )
+    .await
+}
+
+/// Shared by concurrent grants with the same job credentials.
+pub(crate) struct PermissionSession<'a> {
+    cookie: Option<&'a str>,
+    api_key: Option<&'a str>,
+    csrf: PermissionCsrf,
+}
+
+impl<'a> PermissionSession<'a> {
+    pub(crate) fn new(cookie: &'a str, api_key: &'a str, csrf: &str) -> Self {
+        let cookie = (!cookie.trim().is_empty()).then_some(cookie);
+        let api_key = (!api_key.trim().is_empty()).then_some(api_key);
+        let token = if cookie.is_some() && api_key.is_none() { csrf } else { "" };
+        Self { cookie, api_key, csrf: PermissionCsrf(Mutex::new(token.into())) }
+    }
+
+    async fn universe_for_place(
+        client: &reqwest::Client,
+        place_id: &str,
+    ) -> Result<String, String> {
+        if let Some(universe_id) = place_universes().get(place_id) {
+            return Ok(universe_id.value().clone());
+        }
+        // Public lookups must neither send nor overwrite the session's PATCH token.
+        let value = request_with_retry(
+            client,
+            reqwest::Method::GET,
+            &format!("https://apis.roblox.com/universes/v1/places/{place_id}/universe"),
+            None,
+            None,
+            None,
+            &PermissionCsrf::default(),
+        )
+        .await?;
+        let universe_id = value
+            .get("universeId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .ok_or("Could not resolve Place ID to a Universe ID")?
+            .to_string();
+        place_universes().insert(place_id.to_owned(), universe_id.clone());
+        Ok(universe_id)
+    }
+
+    pub(crate) async fn status(
+        &self,
+        app: &tauri::AppHandle,
+        asset_id: &str,
+        grant: &crate::commands::ipc::job::publish::GrantPermissions,
+        granted_universe: Option<&str>,
+    ) -> Value {
+        if !grant.enabled {
+            return json!({"status":"not_requested"});
+        }
+        let Ok(asset_id) = asset_id.parse::<u64>() else {
+            return json!({"status":"failed","reason":"Invalid asset ID"});
+        };
+        let result = grant_permissions(
+            app,
+            self,
+            &[asset_id],
+            &grant.subject_type,
+            &grant.ids,
+            "Use",
+            granted_universe.map(|universe| (asset_id, universe)),
+        )
+        .await;
+        let reason = match result {
+            Ok(response) if response.failed_asset_ids.is_empty() => {
+                return json!({"status":"granted"})
+            }
+            Ok(response) => response.errors.join("; "),
+            Err(error) => sanitize_response(&error.to_string(), self.cookie, self.api_key),
+        };
+        failed_status(&reason)
+    }
+}
+
+fn automatic_grant_covers(
+    granted: Option<(u64, &str)>,
+    asset_id: u64,
+    kind: &str,
+    subjects: &[String],
+) -> bool {
+    matches!((kind, subjects), ("Universe", [id]) if granted == Some((asset_id, id.as_str())))
+}
+
+async fn grant_permissions(
+    app: &tauri::AppHandle,
+    session: &PermissionSession<'_>,
+    asset_ids: &[u64],
+    subject_type: &str,
+    subject_ids: &[String],
+    action: &str,
+    granted: Option<(u64, &str)>,
+) -> crate::error::Result<BatchGrantPermissionsResponse> {
+    validate_permission_targets(subject_type, subject_ids)?;
+    if action != "Use" {
         return Err("Only the Use permission is supported".into());
     }
-    if req.asset_ids.contains(&0) {
+    if asset_ids.contains(&0) {
         return Err("Asset IDs must be positive numeric IDs".into());
     }
-    let (kind, places) = subject_kind(&req.subject_type)?;
-    let cookie = req.cookie.as_deref().filter(|value| !value.trim().is_empty());
-    let api_key = req.api_key.as_deref().filter(|value| !value.trim().is_empty());
+    let (kind, places) = subject_kind(subject_type)?;
+    let cookie = session.cookie;
+    let api_key = session.api_key;
     if cookie.is_none() && api_key.is_none() {
         return Err("Sign in or provide an API key to update asset permissions".into());
     }
     let client = crate::utils::get_http_client();
-    let mut csrf = String::new();
     let mut subjects = Vec::new();
-    for id in req.subject_ids.iter().flat_map(|id| id.split(',')).map(str::trim) {
+    for id in subject_ids.iter().flat_map(|id| id.split(',')).map(str::trim) {
         let id = if places {
-            let cached = place_universes().get(id).map(|entry| entry.value().clone());
-            if let Some(universe_id) = cached {
-                universe_id
-            } else {
-                let value = request_with_retry(
-                    &client,
-                    reqwest::Method::GET,
-                    &format!("https://apis.roblox.com/universes/v1/places/{id}/universe"),
-                    None,
-                    None,
-                    None,
-                    &mut csrf,
-                )
-                .await?;
-                let universe_id = value
-                    .get("universeId")
-                    .and_then(Value::as_u64)
-                    .filter(|id| *id > 0)
-                    .ok_or("Could not resolve Place ID to a Universe ID")?
-                    .to_string();
-                place_universes().insert(id.to_owned(), universe_id.clone());
-                universe_id
-            }
+            PermissionSession::universe_for_place(&client, id).await?
         } else {
             id.to_owned()
         };
@@ -345,10 +452,15 @@ pub async fn batch_grant_asset_permissions(
     }
     let mut results = Vec::new();
     let mut seen = HashSet::new();
-    for asset_id in req.asset_ids.iter().copied().filter(|id| seen.insert(*id)) {
-        let _ = app.emit("asset-permissions-progress", json!({"current":results.len()+1,"total":req.asset_ids.len(),"assetId":asset_id.to_string()}));
+    for asset_id in asset_ids.iter().copied().filter(|id| seen.insert(*id)) {
+        let _ = app.emit("asset-permissions-progress", json!({"current":results.len()+1,"total":asset_ids.len(),"assetId":asset_id.to_string()}));
         let mut reason = None;
-        for subject in &subjects {
+        let targets = if automatic_grant_covers(granted, asset_id, kind, &subjects) {
+            &[][..]
+        } else {
+            subjects.as_slice()
+        };
+        for subject in targets {
             let body = json!({"subjectType":kind,"subjectId":subject,"action":"Use","requests":[{"assetId":asset_id,"grantToDependencies":false}]});
             match request_with_retry(
                 &client,
@@ -357,7 +469,7 @@ pub async fn batch_grant_asset_permissions(
                 Some(&body),
                 cookie,
                 api_key,
-                &mut csrf,
+                &session.csrf,
             )
             .await
             .and_then(|value| parse_grant_response(&value, asset_id))
@@ -392,7 +504,7 @@ pub async fn batch_grant_asset_permissions(
         })
         .collect();
     emit_perm_log(
-        &app,
+        app,
         if failed_asset_ids.is_empty() { "info" } else { "warn" },
         &format!(
             "Permissions finished: {} granted, {} failed",
@@ -401,39 +513,6 @@ pub async fn batch_grant_asset_permissions(
         ),
     );
     Ok(BatchGrantPermissionsResponse { success_asset_ids, failed_asset_ids, errors, results })
-}
-
-pub async fn permission_status(
-    app: &tauri::AppHandle,
-    asset_id: &str,
-    grant: &crate::commands::ipc::job::publish::GrantPermissions,
-    cookie: &str,
-    api_key: &str,
-) -> Value {
-    if !grant.enabled {
-        return json!({"status":"not_requested"});
-    }
-    let Ok(asset_id) = asset_id.parse::<u64>() else {
-        return json!({"status":"failed","reason":"Invalid asset ID"});
-    };
-    let result = batch_grant_asset_permissions(
-        app.clone(),
-        BatchGrantPermissionsRequest {
-            asset_ids: vec![asset_id],
-            subject_type: grant.subject_type.clone(),
-            subject_ids: grant.ids.clone(),
-            action: "Use".into(),
-            cookie: Some(cookie.into()),
-            api_key: Some(api_key.into()),
-        },
-    )
-    .await;
-    let reason = match result {
-        Ok(response) if response.failed_asset_ids.is_empty() => return json!({"status":"granted"}),
-        Ok(response) => response.errors.join("; "),
-        Err(error) => sanitize_response(&error.to_string(), Some(cookie), Some(api_key)),
-    };
-    failed_status(&reason)
 }
 
 fn failed_status(reason: &str) -> Value {
@@ -545,7 +624,7 @@ async fn fetch_asset_permissions(
     base_url: &str,
     cookie: Option<&str>,
     api_key: Option<&str>,
-    csrf: &mut String,
+    csrf: &PermissionCsrf,
 ) -> Result<Vec<AssetPermission>, String> {
     let mut url = reqwest::Url::parse(base_url).map_err(|_| "Invalid permissions endpoint")?;
     let mut permissions = Vec::new();
@@ -602,7 +681,7 @@ pub async fn get_asset_permissions(
         return Err("Asset IDs must be positive numeric IDs".into());
     }
     let client = crate::utils::get_http_client();
-    let mut csrf = String::new();
+    let csrf = PermissionCsrf::default();
     let mut results = Vec::new();
     for id in req.asset_ids {
         let response = fetch_asset_permissions(
@@ -610,7 +689,7 @@ pub async fn get_asset_permissions(
             &format!("https://apis.roblox.com/asset-permissions-api/v1/assets/{id}/permissions"),
             req.cookie.as_deref(),
             req.api_key.as_deref(),
-            &mut csrf,
+            &csrf,
         )
         .await;
         match response {
@@ -642,7 +721,7 @@ pub async fn patch_asset_permissions(
     if !valid_id(&asset_id) || !valid_id(&universe_id) {
         return Err("Invalid asset or universe ID".into());
     }
-    let mut csrf = csrf_token;
+    let csrf = PermissionCsrf(Mutex::new(csrf_token));
     let asset_id = asset_id.parse::<u64>().map_err(|_| "Invalid asset ID")?;
     let body = json!({"subjectType":"Universe","subjectId":universe_id,"action":"Use","requests":[{"assetId":asset_id,"grantToDependencies":false}]});
     let response = request_with_retry(
@@ -652,7 +731,7 @@ pub async fn patch_asset_permissions(
         Some(&body),
         Some(&cookie),
         None,
-        &mut csrf,
+        &csrf,
     )
     .await?;
     parse_grant_response(&response, asset_id)?;
@@ -702,6 +781,72 @@ pub async fn set_asset_privacy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_grant_for_the_same_asset_and_single_universe_is_reusable() {
+        let granted = Some((5, "7"));
+        let targets = ["7".into()];
+        assert!(automatic_grant_covers(granted, 5, "Universe", &targets));
+        assert!(!automatic_grant_covers(None, 5, "Universe", &targets));
+        assert!(!automatic_grant_covers(granted, 6, "Universe", &targets));
+        assert!(!automatic_grant_covers(granted, 5, "Universe", &["8".into()]));
+        assert!(!automatic_grant_covers(granted, 5, "Universe", &["7".into(), "8".into()]));
+        assert!(!automatic_grant_covers(granted, 5, "Group", &targets));
+        assert!(!automatic_grant_covers(granted, 5, "User", &targets));
+    }
+
+    #[test]
+    fn permission_tokens_are_scoped_to_the_cookie_job() {
+        let session = PermissionSession::new("test-cookie", "", "initial");
+        assert_eq!(session.csrf.current(), "initial");
+        assert!(session.csrf.refresh("initial", "renewed"));
+        assert!(session.csrf.refresh("initial", "stale"));
+        assert_eq!(session.csrf.current(), "renewed");
+        assert!(!session.csrf.refresh("renewed", "renewed"));
+        let other = PermissionSession::new("test-cookie", "test-key", "unused");
+        assert!(other.csrf.current().is_empty());
+        assert!(PermissionSession::new("", "", "unused").csrf.current().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refreshed_permission_token_is_used_for_the_next_asset() {
+        use axum::{http::HeaderMap, http::StatusCode, routing::patch, Router};
+        let _lock = TEST_BUDGET.lock().await;
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&requests);
+        let application = Router::new().route(
+            "/grant",
+            patch(move |headers: HeaderMap| async move {
+                let token = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+                recorded.lock().expect("requests").push(token.to_owned());
+                let status =
+                    if token == "renewed" { StatusCode::OK } else { StatusCode::FORBIDDEN };
+                (status, [("x-csrf-token", "renewed")], "{}")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server =
+            tokio::spawn(async move { axum::serve(listener, application).await.expect("server") });
+        let client = reqwest::Client::builder().no_proxy().build().expect("local client");
+        let session = PermissionSession::new("test-cookie", "", "initial");
+        for _ in 0..2 {
+            request_with_retry(
+                &client,
+                reqwest::Method::PATCH,
+                &format!("http://{address}/grant"),
+                None,
+                session.cookie,
+                session.api_key,
+                &session.csrf,
+            )
+            .await
+            .expect("local permission request");
+        }
+        server.abort();
+        assert_eq!(*requests.lock().expect("requests"), ["initial", "renewed", "renewed"]);
+    }
+
     #[test]
     fn parses_creator_dashboard_results_and_rejects_unknown_envelopes() {
         let value = json!({"results":[{"subjectType":"Group","subjectId":"764544807","action":"Use","permissionLevel":"Granted","permissionSource":"Direct"}]});
@@ -748,13 +893,13 @@ mod tests {
         let server =
             tokio::spawn(async move { axum::serve(listener, application).await.expect("server") });
         let client = reqwest::Client::new();
-        let mut csrf = String::new();
+        let csrf = PermissionCsrf::default();
         let permissions = fetch_asset_permissions(
             &client,
             &format!("http://{address}/permissions"),
             None,
             None,
-            &mut csrf,
+            &csrf,
         )
         .await
         .expect("both pages");
@@ -764,7 +909,7 @@ mod tests {
             &format!("http://{address}/repeated"),
             None,
             None,
-            &mut csrf,
+            &csrf,
         )
         .await
         .expect_err("repeated token");
@@ -809,11 +954,14 @@ mod rate_limit_tests {
         assert!(backoff_ms(0, Some(5000)) >= 5000);
     }
 
-    #[test]
-    fn place_universe_answers_are_reused() {
+    #[tokio::test]
+    async fn place_universe_answers_are_reused() {
         place_universes().insert("9900000000001".into(), "42".into());
-        let cached = place_universes().get("9900000000001").map(|entry| entry.value().clone());
-        assert_eq!(cached.as_deref(), Some("42"));
+        let cached =
+            PermissionSession::universe_for_place(&reqwest::Client::new(), "9900000000001")
+                .await
+                .expect("cached universe");
+        assert_eq!(cached, "42");
         assert!(place_universes().get("9900000000002").is_none());
     }
 }
